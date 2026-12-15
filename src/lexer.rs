@@ -15,6 +15,9 @@ pub struct Lexer<'a> {
     pos: usize,
     line: u32,
     col: u32,
+    /// False until the first real token: `#!` lines (shebang plus
+    /// `#!@flag:...` directives) are skipped only in this leading region.
+    seen_token: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -24,6 +27,7 @@ impl<'a> Lexer<'a> {
             pos: 0,
             line: 1,
             col: 1,
+            seen_token: false,
         }
     }
 
@@ -40,6 +44,7 @@ impl<'a> Lexer<'a> {
                 });
                 return Ok(tokens);
             };
+            self.seen_token = true;
 
             let kind = match c {
                 '(' => TokenKind::LParen,
@@ -196,9 +201,21 @@ impl<'a> Lexer<'a> {
     // ---- sub-lexers -----------------------------------------------------
 
     /// Skip whitespace, `// line` comments and `/* block */` comments.
+    /// `#!...` lines are also skipped, but only before the first token
+    /// (the shebang line plus any `#!@flag:...` directive lines, so
+    /// `chmod +x script.ntek` + `./script.ntek` works on Unix); a `#`
+    /// anywhere else is a lex error.
     fn skip_trivia(&mut self) -> Result<()> {
         loop {
             match self.peek() {
+                Some('#') if !self.seen_token && self.peek_next() == Some('!') => {
+                    while let Some(c) = self.peek() {
+                        if c == '\n' {
+                            break;
+                        }
+                        self.bump();
+                    }
+                }
                 Some(c) if c.is_whitespace() => {
                     self.bump();
                 }

@@ -31,6 +31,10 @@ pub enum StmtKind {
     Fn(FnDecl),
     Expr(Expr),
     Return(Option<Expr>),
+    /// `break;` — exit the innermost loop.
+    Break,
+    /// `continue;` — skip to the next loop iteration.
+    Continue,
     If(IfStmt),
     While {
         cond: Expr,
@@ -211,6 +215,26 @@ pub enum TypeExprKind {
     Vec(Box<TypeExpr>),
     Option(Box<TypeExpr>),
     Result(Box<TypeExpr>, Box<TypeExpr>),
+    /// `fn(param, ...) -> ret` function type.
+    Function {
+        params: Vec<TypeExpr>,
+        ret: Box<TypeExpr>,
+    },
+}
+
+/// One parameter of a lambda: `name` with an optional type annotation
+/// (filled from the expected function type when omitted).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LambdaParam {
+    pub name: Ident,
+    pub ty: Option<TypeExpr>,
+}
+
+/// Lambda body: a single expression, or a statement block.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LambdaBody {
+    Expr(Box<Expr>),
+    Block(Block),
 }
 
 // ---- expressions ---------------------------------------------------------
@@ -283,6 +307,29 @@ pub enum ExprKind {
         ty: TypeExpr,
         arg: Box<Expr>,
     },
+    /// Postfix `expr?`: unwraps a `result`/`option`, or returns early
+    /// from the enclosing function with the error/none (Rust-style `?`).
+    Question(Box<Expr>),
+    /// `|params| body` — an anonymous function capturing its environment.
+    Lambda {
+        params: Vec<LambdaParam>,
+        body: LambdaBody,
+    },
+    /// `ok(expr)` / `err(expr)` / `some(expr)` constructors.
+    Construct {
+        kind: CtorKind,
+        arg: Box<Expr>,
+    },
+    /// `try expr` — evaluate, converting a raised error into `err(message)`.
+    Try(Box<Expr>),
+}
+
+/// Which result/option constructor an expression builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CtorKind {
+    Ok,
+    Err,
+    Some,
 }
 
 #[derive(Debug, Clone, PartialEq)]

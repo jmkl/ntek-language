@@ -1,0 +1,126 @@
+#!/usr/bin/env ntek
+// Turn-based Snake for the ntek CLI — no raw terminal needed.
+// Steer with w/a/s/d (one move per line, Enter to keep going
+// straight), q quits. Eat '*' to grow. '@' head, 'o' body.
+//
+// This is the turn-based variant (one move per line, no terminal
+// feature needed). For instant keys see examples/snake.ntek.
+
+const W: int = 16;
+const H: int = 12;
+
+// The snake body is a vec of cell indexes (y * W + x), tail first,
+// head last.
+fn idx(x: int, y: int): int { return y * W + x; }
+
+fn contains_cell(body: vec<int>, cell: int): bool {
+    for c in body {
+        if c == cell {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Pick a free cell at random.
+fn spawn_food(body: vec<int>): int {
+    let cell: int = rand_int(W * H);
+    let tries: int = 0;
+    while contains_cell(body, cell) && tries < 200 {
+        cell = rand_int(W * H);
+        tries += 1;
+    }
+    return cell;
+}
+
+fn draw(body: vec<int>, food: int, score: int) {
+    let head: int = body[body.len() - 1];
+    let board: str = "";
+    for y in 0..H {
+        let row: str = "";
+        for x in 0..W {
+            let cell: int = idx(x, y);
+            let in_body: bool = contains_cell(body, cell);
+            let ch: str = cell == food ? "*"
+                : cell == head ? "@"
+                : in_body ? "o"
+                : ".";
+            row += ch;
+        }
+        board += row + "\n";
+    }
+    print("score: {}\n{}", score, board);
+}
+
+let body: vec<int> = [idx(4, 6), idx(5, 6), idx(6, 6)];
+let food: int = spawn_food(body);
+let dx: int = 1;
+let dy: int = 0;
+let score: int = 0;
+let alive: bool = true;
+
+while alive {
+    draw(body, food, score);
+
+    let line: option<str> = read_line();
+    let cmd: str = match line {
+        some(s) => s.trim().to_lower(),
+        none => "q",
+    };
+
+    if cmd == "q" {
+        print("bye! score: {}", score);
+        alive = false;
+    } else {
+        if cmd == "w" && dy != 1 {
+            dx = 0;
+            dy = -1;
+        }
+        if cmd == "s" && dy != -1 {
+            dx = 0;
+            dy = 1;
+        }
+        if cmd == "a" && dx != 1 {
+            dx = -1;
+            dy = 0;
+        }
+        if cmd == "d" && dx != -1 {
+            dx = 1;
+            dy = 0;
+        }
+
+        let head: int = body[body.len() - 1];
+        let nx: int = head % W + dx;
+        let ny: int = head / W + dy;
+
+        if nx < 0 || nx >= W || ny < 0 || ny >= H {
+            print("game over — you hit the wall. score: {}", score);
+            alive = false;
+        } else {
+            let nh: int = idx(nx, ny);
+            let eating: bool = nh == food;
+            // The tail cell vacates this turn (unless eating), so
+            // moving into it is legal; any other body cell is death.
+            let start: int = eating ? 0 : 1;
+            let hit: bool = false;
+            for i in start..body.len() {
+                if body[i] == nh {
+                    hit = true;
+                }
+            }
+            if hit {
+                print("game over — you bit yourself. score: {}", score);
+                alive = false;
+            } else {
+                body.push(nh);
+                if eating {
+                    score += 1;
+                    food = spawn_food(body);
+                    print("yum! score: {}", score);
+                } else {
+                    body.remove(0);
+                }
+            }
+        }
+    }
+}

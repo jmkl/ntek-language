@@ -1,12 +1,12 @@
 //! The embedding API (spec §15): the one type host applications touch.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::ast::{Program, Stmt, StmtKind};
 use crate::check::{self, TypeInfo};
 use crate::error::{Error, ErrorKind, Result};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::host::{HostFunction, HostRegistry, IntoHostFn};
 use crate::interp::Interpreter;
@@ -24,16 +24,54 @@ pub struct Script {
 }
 
 /// Finds the source of `import a::b;` given the module path `"a::b"`.
-type ModuleLoader = Box<dyn Fn(&str) -> std::result::Result<String, String>>;
+type ModuleLoader =
+    Arc<dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync>;
 
 /// At most this many imported modules per script.
 const MAX_MODULES: usize = 256;
 
+/// The per-user global module directory: personal libraries placed here
+/// (`import fancylib;`) resolve from any script, after the script's own
+/// directory. `$NTEK_MODULE_DIR` overrides; otherwise `%APPDATA%\ntek` on
+/// Windows and `$XDG_CONFIG_HOME/ntek` (or `~/.config/ntek`) elsewhere.
+/// Engines snapshot this at construction (see
+/// [`Engine::set_module_fallback_dirs`]); the LSP reads it fresh.
+pub(crate) fn global_module_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("NTEK_MODULE_DIR") {
+        if !dir.is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return Some(PathBuf::from(appdata).join("ntek"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            return Some(PathBuf::from(xdg).join("ntek"));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return Some(PathBuf::from(home).join(".config").join("ntek"));
+        }
+    }
+    None
+}
+
+/// The embedding engine. `Send + Sync`: one instance can be shared as
+/// `Arc<Engine>` across threads (`compile`/`call_fn` take `&self`);
+/// registration (`register_fn` & friends) needs `&mut`.
 pub struct Engine {
     host: HostRegistry,
-    print: Box<dyn Fn(&str)>,
+    print: Arc<dyn Fn(&str) + Send + Sync>,
     limits: Limits,
     loader: Option<ModuleLoader>,
+    abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Extra `import` resolution directories for disk loading
+    /// ([`Engine::compile_file`]), after the script's own directory.
+    module_fallback_dirs: Vec<PathBuf>,
 }
 
 impl Default for Engine {
@@ -46,9 +84,11 @@ impl Engine {
     pub fn new() -> Self {
         Self {
             host: HostRegistry::default(),
-            print: Box::new(|line: &str| println!("{line}")),
+            print: Arc::new(|line: &str| println!("{line}")),
             limits: Limits::default(),
             loader: None,
+            abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            module_fallback_dirs: global_module_dir().into_iter().collect(),
         }
     }
 
@@ -58,9 +98,20 @@ impl Engine {
     /// [`Engine::compile_file`] reads modules from disk instead.
     pub fn set_module_loader(
         &mut self,
-        loader: impl Fn(&str) -> std::result::Result<String, String> + 'static,
+        loader: impl Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static,
     ) -> &mut Self {
-        self.loader = Some(Box::new(loader));
+        self.loader = Some(Arc::new(loader));
+        self
+    }
+
+    /// Replace the fallback `import` directories used by disk loading
+    /// ([`Engine::compile_file`]/[`Engine::compile_at`]), after the script's
+    /// own directory. Defaults to the per-user global module directory
+    /// ([`global_module_dir`]); pass an empty vec to disable the fallback,
+    /// or custom dirs (e.g. in tests). Host loaders set via
+    /// [`Engine::set_module_loader`] are unaffected.
+    pub fn set_module_fallback_dirs(&mut self, dirs: Vec<PathBuf>) -> &mut Self {
+        self.module_fallback_dirs = dirs;
         self
     }
 
@@ -76,8 +127,8 @@ impl Engine {
     }
 
     /// Redirect `print(...)` output (defaults to stdout).
-    pub fn on_print(&mut self, f: impl Fn(&str) + 'static) -> &mut Self {
-        self.print = Box::new(f);
+    pub fn on_print(&mut self, f: impl Fn(&str) + Send + Sync + 'static) -> &mut Self {
+        self.print = Arc::new(f);
         self
     }
 
@@ -109,7 +160,7 @@ impl Engine {
             name: name.to_string(),
             params,
             ret,
-            callback: Rc::new(move |_args: &[Value]| -> Result<Value> {
+            callback: Arc::new(move |_args: &[Value]| -> Result<Value> {
                 Err(Error::host(format!(
                     "host function `{label}` is declared but not implemented"
                 )))
@@ -127,19 +178,29 @@ impl Engine {
         name: &str,
         params: Vec<Type>,
         ret: Type,
-        f: impl Fn(&[Value]) -> Result<Value> + 'static,
+        f: impl Fn(&[Value]) -> Result<Value> + Send + Sync + 'static,
     ) -> &mut Self {
         self.host.insert(HostFunction {
             name: name.to_string(),
             params,
             ret,
-            callback: Rc::new(f),
+            callback: Arc::new(f),
         });
         self
     }
 
     pub fn has_fn(&self, name: &str) -> bool {
         self.host.get(name).is_some()
+    }
+
+    /// Every registered or declared host function, sorted by name.
+    /// Hosts use this to emit editor declarations (e.g. an LSP
+    /// `ntek-lsp.json` manifest) generated from the actual registrations,
+    /// so editor signatures cannot drift from runtime ones.
+    pub fn host_signatures(&self) -> Vec<HostFunction> {
+        let mut out: Vec<HostFunction> = self.host.iter().cloned().collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
     }
 
     /// Call a registered host function directly (handy for host-side tests).
@@ -156,7 +217,9 @@ impl Engine {
     }
 
     /// Compile a script file. `import a::b;` loads `a/b.ntek` relative to the
-    /// directory of this file.
+    /// directory of this file, falling back to [`global_module_dir`]
+    /// (the per-user library directory) when no such file sits next to the
+    /// script, so `import fancylib;` works from any script.
     pub fn compile_file(&self, path: &Path) -> Result<Script> {
         let source = std::fs::read_to_string(path)
             .map_err(|e| Error::host(format!("cannot read `{}`: {e}", path.display())))?;
@@ -165,16 +228,11 @@ impl Engine {
 
     /// Like [`Engine::compile_file`] for source text you already read from `path`.
     pub fn compile_at(&self, source: &str, path: &Path) -> Result<Script> {
-        let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let loader = move |module: &str| -> std::result::Result<String, String> {
-            let mut file = base.clone();
-            for part in module.split("::") {
-                file.push(part);
-            }
-            file.set_extension("ntek");
-            std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))
-        };
-        self.compile_with(source, &path.display().to_string(), Some(&loader))
+        self.compile_with(
+            source,
+            &path.display().to_string(),
+            Some(&self.file_loader(path)),
+        )
     }
 
     /// Compile and run a script file (see [`Engine::compile_file`]).
@@ -187,31 +245,107 @@ impl Engine {
         &self,
         source: &str,
         name: &str,
-        loader: Option<&dyn Fn(&str) -> std::result::Result<String, String>>,
+        loader: Option<&(dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync)>,
     ) -> Result<Script> {
         // files[0] is the script itself; imported modules are appended.
         let mut files: Vec<(String, String)> = vec![(name.to_string(), source.to_string())];
         match self.build(&mut files, loader) {
             Ok(script) => Ok(script),
-            Err(mut e) => {
-                // Errors inside an imported module remember which one.
-                if let Some(span) = e.span {
-                    if span.file != 0 {
-                        if let Some((module, text)) = files.get(span.file as usize) {
-                            e.module = Some((module.clone(), text.clone()));
-                        }
-                    }
+            Err(e) => Err(Self::attribute(e, &files)),
+        }
+    }
+
+    /// Type-check without executing, collecting one error per broken
+    /// top-level declaration (empty vec = clean). Lex/parse/import
+    /// failures still produce a single error. [`Engine::compile`]
+    /// keeps first-error semantics.
+    pub fn check_all(&self, source: &str) -> Vec<Error> {
+        self.check_with(source, "<script>", self.loader.as_deref())
+    }
+
+    /// Like [`Engine::check_all`] for source text read from `path`
+    /// (`import` resolves like [`Engine::compile_at`]).
+    pub fn check_at(&self, source: &str, path: &Path) -> Vec<Error> {
+        self.check_with(
+            source,
+            &path.display().to_string(),
+            Some(&self.file_loader(path)),
+        )
+    }
+
+    fn check_with(
+        &self,
+        source: &str,
+        name: &str,
+        loader: Option<&(dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync)>,
+    ) -> Vec<Error> {
+        let mut files: Vec<(String, String)> = vec![(name.to_string(), source.to_string())];
+        match self.prepare(&mut files, loader) {
+            Ok((_, _, errors)) => errors.into_iter().map(|e| Self::attribute(e, &files)).collect(),
+            Err(e) => vec![Self::attribute(e, &files)],
+        }
+    }
+
+    /// Errors inside an imported module remember which one.
+    fn attribute(mut e: Error, files: &[(String, String)]) -> Error {
+        if let Some(span) = e.span {
+            if span.file != 0 {
+                if let Some((module, text)) = files.get(span.file as usize) {
+                    e.module = Some((module.clone(), text.clone()));
                 }
-                Err(e)
             }
+        }
+        e
+    }
+
+    fn file_loader(
+        &self,
+        path: &Path,
+    ) -> impl Fn(&str) -> std::result::Result<String, String> + Send + Sync {
+        let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut dirs = vec![base];
+        for fallback in &self.module_fallback_dirs {
+            if !dirs.contains(fallback) {
+                dirs.push(fallback.clone());
+            }
+        }
+        move |module: &str| -> std::result::Result<String, String> {
+            let mut last = String::new();
+            for dir in &dirs {
+                let mut file = dir.clone();
+                for part in module.split("::") {
+                    file.push(part);
+                }
+                file.set_extension("ntek");
+                match std::fs::read_to_string(&file) {
+                    Ok(source) => return Ok(source),
+                    Err(e) => last = format!("{}: {e}", file.display()),
+                }
+            }
+            Err(last)
         }
     }
 
     fn build(
         &self,
         files: &mut Vec<(String, String)>,
-        loader: Option<&dyn Fn(&str) -> std::result::Result<String, String>>,
+        loader: Option<&(dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync)>,
     ) -> Result<Script> {
+        let (program, info, errors) = self.prepare(files, loader)?;
+        match errors.into_iter().next() {
+            Some(e) => Err(e),
+            None => Ok(Script { program, info }),
+        }
+    }
+
+    /// Lex/parse, expand imports, and type-check collecting errors.
+    /// Only lex/parse/import failures are `Err` (single); type errors
+    /// come back in the vec from `check::check_all`.
+    fn prepare(
+        &self,
+        files: &mut Vec<(String, String)>,
+        loader: Option<&(dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync)>,
+    ) -> Result<(Program, TypeInfo, Vec<Error>)> {
         let source = files[0].1.clone();
         self.check_source_len(&source)?;
         let tokens = Lexer::new(&source).tokenize()?;
@@ -222,8 +356,8 @@ impl Engine {
         let items = self.expand_imports(program, 0, files, &mut loaded, &mut stack, loader)?;
         let program = Program { items };
 
-        let info = check::check(&program, &self.host)?;
-        Ok(Script { program, info })
+        let (info, errors) = check::check_all(&program, &self.host);
+        Ok((program, info, errors))
     }
 
     fn check_source_len(&self, source: &str) -> Result<()> {
@@ -251,7 +385,7 @@ impl Engine {
         files: &mut Vec<(String, String)>,
         loaded: &mut HashMap<String, u16>,
         stack: &mut Vec<String>,
-        loader: Option<&dyn Fn(&str) -> std::result::Result<String, String>>,
+        loader: Option<&(dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync)>,
     ) -> Result<Vec<Stmt>> {
         let mut imported: Vec<Stmt> = Vec::new();
         let mut own: Vec<Stmt> = Vec::new();
@@ -337,9 +471,23 @@ impl Engine {
         Ok(imported)
     }
 
+    /// A cooperative cancellation token for this engine: dropping
+    /// [`AbortHandle::abort`] makes running evaluations fail at their
+    /// next interpreter tick with a "cancelled by host" runtime error.
+    /// The flag is per-engine (shared by concurrent runs on a shared
+    /// `Arc<Engine>`) and sticky until [`AbortHandle::reset`]. Checks
+    /// happen at the same tick points as the step/time limits, so a
+    /// host function blocked in its own work (e.g. `sleep_ms`, `exec`)
+    /// is not interrupted mid-call.
+    pub fn abort_handle(&self) -> AbortHandle {
+        AbortHandle(self.abort.clone())
+    }
+
     /// Execute an already-compiled script.
     pub fn execute(&self, script: &Script) -> Result<Value> {
-        Interpreter::new(&self.host, &*self.print, script, self.limits).run()
+        Interpreter::new(&self.host, &*self.print, script, self.limits)
+            .with_abort(self.abort.clone())
+            .run()
     }
 
     /// Compile and execute in one step.
@@ -351,7 +499,31 @@ impl Engine {
     /// Call a script-defined function from Rust. Top-level `let`/`const`
     /// declarations are initialised first; other top-level statements are not run.
     pub fn call_fn(&self, script: &Script, name: &str, args: Vec<Value>) -> Result<Value> {
-        Interpreter::new(&self.host, &*self.print, script, self.limits).call_fn(name, args)
+        Interpreter::new(&self.host, &*self.print, script, self.limits)
+            .with_abort(self.abort.clone())
+            .call_fn(name, args)
+    }
+}
+
+/// Cooperative cancellation token for an [`Engine`] (see
+/// [`Engine::abort_handle`]). Cheap to clone and share across threads.
+#[derive(Debug, Clone)]
+pub struct AbortHandle(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl AbortHandle {
+    /// Ask running evaluations to stop at their next tick.
+    pub fn abort(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Clear the abort flag so the engine can run evaluations again.
+    pub fn reset(&self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether abort has been requested (and not yet reset).
+    pub fn is_aborted(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -384,5 +556,44 @@ mod tests {
         );
         let e = engine.call_fn(&script, "bad", vec![]).unwrap_err();
         assert!(e.message.contains("nope"), "{e}");
+    }
+
+    #[test]
+    fn host_signatures_list_registrations_sorted() {
+        let mut engine = Engine::new();
+        engine.register_fn("add", |a: i64, b: i64| a + b);
+        engine.declare_host_fn("send", vec![Type::Str], Type::Bool);
+        engine.register_raw_fn("aaa_raw", vec![], Type::Str, |_| Ok(Value::Str("x".into())));
+        let sigs = engine.host_signatures();
+        let names: Vec<&str> = sigs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["aaa_raw", "add", "send"]);
+        let add = &sigs[1];
+        assert_eq!(add.params, vec![Type::Int, Type::Int]);
+        assert_eq!(add.ret, Type::Int);
+    }
+
+    #[test]
+    fn engine_and_script_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Engine>();
+        assert_send_sync::<Script>();
+    }
+
+    #[test]
+    fn one_engine_shared_across_threads() {
+        let mut engine = Engine::new();
+        engine.register_fn("add", |a: i64, b: i64| a + b);
+        let engine = std::sync::Arc::new(engine);
+        let script = engine.compile("fn get(a: int): int { return add(a, 1); }").unwrap();
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let engine = std::sync::Arc::clone(&engine);
+                let script = &script;
+                scope.spawn(move || {
+                    let v = engine.call_fn(script, "get", vec![Value::Int(n)]).unwrap();
+                    assert_eq!(v, Value::Int(n + 1));
+                });
+            }
+        });
     }
 }

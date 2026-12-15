@@ -31,7 +31,10 @@ pub fn expr_key(e: &Expr) -> ExprKey {
 /// Names that user code may not define as functions.
 /// Built-ins a script may shadow with its own function (or the app with a
 /// host function of the same name).
-pub const SOFT_BUILTINS: &[&str] = &["abs", "min", "max", "floor", "ceil", "round", "sqrt", "pow"];
+pub const SOFT_BUILTINS: &[&str] = &[
+    "abs", "min", "max", "floor", "ceil", "round", "sqrt", "pow", "sin", "cos", "atan2", "rand",
+    "rand_int", "map", "filter", "fold", "sort_by",
+];
 
 const BUILTIN_FNS: &[&str] = &[
     "format",
@@ -63,29 +66,73 @@ pub struct TypeInfo {
     pub null_as_none: HashSet<ExprKey>,
     /// Expressions of type `T` that flow into an `option<T>` slot (wrapped in `some`).
     pub wrap_some: HashSet<ExprKey>,
+    /// Expressions of type `T` that flow into a `result<T, E>` slot (wrapped in `ok`).
+    pub wrap_ok: HashSet<ExprKey>,
+    /// Resolved signature of each lambda expression, keyed by span.
+    pub fn_types: HashMap<ExprKey, Type>,
     /// `for i, x in vec` statements (index/element) as opposed to
     /// `for key, value in json` (keyed by the statement's source range).
     pub foreach_indexed: HashSet<ExprKey>,
 }
 
 pub fn check(program: &Program, host: &HostRegistry) -> Result<TypeInfo> {
+    let (info, errors) = check_all(program, host);
+    match errors.into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(info),
+    }
+}
+
+/// Like [`check`], but recovers between top-level declarations: one
+/// error is collected per broken declaration/statement instead of
+/// bailing on the first. Errors *within* a declaration still stop at
+/// the first problem inside it. Used by the LSP and `ntek check`;
+/// plain compilation keeps first-error semantics via [`check`].
+pub fn check_all(program: &Program, host: &HostRegistry) -> (TypeInfo, Vec<Error>) {
     let mut c = Checker {
         host,
         info: TypeInfo::default(),
         scopes: vec![HashMap::new()],
         ret: None,
+        loop_depth: 0,
+        errors: Vec::new(),
     };
-    c.collect_enums(program)?;
-    c.collect_objects(program)?;
-    c.collect_functions(program)?;
+    c.collect_enums(program);
+    c.collect_objects(program);
+    c.collect_functions(program);
     for stmt in &program.items {
         match &stmt.kind {
             StmtKind::Object(_) | StmtKind::Enum(_) => {}
-            StmtKind::Fn(f) => c.check_fn(f)?,
-            _ => c.check_stmt(stmt)?,
+            StmtKind::Fn(f) => {
+                if let Err(e) = c.check_fn(f) {
+                    c.errors.push(e);
+                    c.reset_item_state();
+                }
+            }
+            StmtKind::Var(v) => {
+                if let Err(e) = c.check_stmt(stmt) {
+                    c.errors.push(e);
+                    c.reset_item_state();
+                    // Bind the name anyway (as dynamic json) so later
+                    // uses don't cascade "unknown variable" errors.
+                    c.scopes[0]
+                        .entry(v.name.name.clone())
+                        .or_insert(VarInfo {
+                            ty: Type::Json,
+                            mutable: v.mutable,
+                        });
+                }
+            }
+            _ => {
+                if let Err(e) = c.check_stmt(stmt) {
+                    c.errors.push(e);
+                    c.reset_item_state();
+                }
+            }
         }
     }
-    Ok(c.info)
+    let errors = std::mem::take(&mut c.errors);
+    (c.info, errors)
 }
 
 /// Resolve a syntactic type to a semantic one.
@@ -108,6 +155,13 @@ pub fn resolve_type(te: &TypeExpr, info: &TypeInfo) -> Result<Type> {
             Box::new(resolve_type(ok, info)?),
             Box::new(resolve_type(err, info)?),
         )),
+        TypeExprKind::Function { params, ret } => Ok(Type::Function(
+            params
+                .iter()
+                .map(|p| resolve_type(p, info))
+                .collect::<Result<Vec<_>>>()?,
+            Box::new(resolve_type(ret, info)?),
+        )),
     }
 }
 
@@ -124,6 +178,10 @@ struct Checker<'a> {
     scopes: Vec<HashMap<String, VarInfo>>,
     /// `Some(ret)` while checking a function body, `None` at script level.
     ret: Option<Type>,
+    /// Nesting depth of loops currently being checked (`break`/`continue`).
+    loop_depth: usize,
+    /// Collected errors (one per broken declaration; see [`check_all`]).
+    errors: Vec<Error>,
 }
 
 fn terr(message: impl Into<String>, span: Span) -> Error {
@@ -133,23 +191,25 @@ fn terr(message: impl Into<String>, span: Span) -> Error {
 impl<'a> Checker<'a> {
     // ---- pass 1 & 2: declarations ----------------------------------------
 
-    fn collect_enums(&mut self, program: &Program) -> Result<()> {
+    fn collect_enums(&mut self, program: &Program) {
         for stmt in &program.items {
             if let StmtKind::Enum(en) = &stmt.kind {
                 let name = &en.name.name;
                 if Type::from_primitive_name(name).is_some()
                     || matches!(name.as_str(), "vec" | "option" | "result")
                 {
-                    return Err(terr(
+                    self.errors.push(terr(
                         format!("`{name}` is a reserved type name"),
                         en.name.span,
                     ));
+                    continue;
                 }
                 if self.info.enums.contains_key(name) {
-                    return Err(terr(
+                    self.errors.push(terr(
                         format!("type `{name}` is already declared"),
                         en.name.span,
                     ));
+                    continue;
                 }
                 self.info.enums.insert(
                     name.clone(),
@@ -160,10 +220,9 @@ impl<'a> Checker<'a> {
                 );
             }
         }
-        Ok(())
     }
 
-    fn collect_objects(&mut self, program: &Program) -> Result<()> {
+    fn collect_objects(&mut self, program: &Program) {
         // Register every name first so schemas can reference each other.
         for stmt in &program.items {
             if let StmtKind::Object(o) = &stmt.kind {
@@ -171,16 +230,18 @@ impl<'a> Checker<'a> {
                 if Type::from_primitive_name(name).is_some()
                     || matches!(name.as_str(), "vec" | "option" | "result")
                 {
-                    return Err(terr(
+                    self.errors.push(terr(
                         format!("`{name}` is a reserved type name"),
                         o.name.span,
                     ));
+                    continue;
                 }
                 if self.info.objects.contains_key(name) || self.info.enums.contains_key(name) {
-                    return Err(terr(
+                    self.errors.push(terr(
                         format!("type `{name}` is already declared"),
                         o.name.span,
                     ));
+                    continue;
                 }
                 self.info.objects.insert(
                     name.clone(),
@@ -191,56 +252,73 @@ impl<'a> Checker<'a> {
                 );
             }
         }
-        // Then resolve field types.
+        // Then resolve field types (failed fields become dynamic json
+        // so the schema stays usable and errors do not cascade).
         for stmt in &program.items {
             if let StmtKind::Object(o) = &stmt.kind {
                 let mut fields: Vec<(String, Type)> = Vec::new();
                 for f in &o.fields {
                     if fields.iter().any(|(n, _)| *n == f.name.name) {
-                        return Err(terr(
+                        self.errors.push(terr(
                             format!("duplicate field `{}` in `{}`", f.name.name, o.name.name),
                             f.name.span,
                         ));
+                        continue;
                     }
-                    let ty = self.resolve_value(&f.ty)?;
-                    fields.push((f.name.name.clone(), ty));
+                    match self.resolve_value(&f.ty) {
+                        Ok(ty) => fields.push((f.name.name.clone(), ty)),
+                        Err(e) => {
+                            self.errors.push(e);
+                            fields.push((f.name.name.clone(), Type::Json));
+                        }
+                    }
                 }
                 if let Some(schema) = self.info.objects.get_mut(&o.name.name) {
                     schema.fields = fields;
                 }
             }
         }
-        Ok(())
     }
 
-    fn collect_functions(&mut self, program: &Program) -> Result<()> {
+    fn collect_functions(&mut self, program: &Program) {
         for stmt in &program.items {
             let StmtKind::Fn(f) = &stmt.kind else {
                 continue;
             };
             let name = &f.name.name;
             if BUILTIN_FNS.contains(&name.as_str()) || self.host.get(name).is_some() {
-                return Err(terr(
+                self.errors.push(terr(
                     format!("`{name}` conflicts with a built-in or host function"),
                     f.name.span,
                 ));
+                continue;
             }
             if self.info.functions.contains_key(name) {
-                return Err(terr(
+                self.errors.push(terr(
                     format!("function `{name}` is already declared"),
                     f.name.span,
                 ));
+                continue;
             }
 
+            // Failed pieces become dynamic json placeholders so the
+            // signature (and parameter count) stays aligned for the
+            // body check and for callers, without cascading errors.
             let mut params: Vec<ParamSig> = Vec::new();
             for p in &f.params {
                 if params.iter().any(|q| q.name == p.name.name) {
-                    return Err(terr(
+                    self.errors.push(terr(
                         format!("duplicate parameter `{}`", p.name.name),
                         p.name.span,
                     ));
                 }
-                let ty = self.resolve_value(&p.ty)?;
+                let ty = match self.resolve_value(&p.ty) {
+                    Ok(ty) => ty,
+                    Err(e) => {
+                        self.errors.push(e);
+                        Type::Json
+                    }
+                };
                 params.push(ParamSig {
                     name: p.name.name.clone(),
                     ty,
@@ -248,13 +326,20 @@ impl<'a> Checker<'a> {
                 });
             }
             let ret = match &f.ret {
-                Some(t) => {
-                    let ty = resolve_type(t, &self.info)?;
-                    if ty != Type::Void && contains_void(&ty) {
-                        return Err(terr("`void` cannot be nested inside another type", t.span));
+                Some(t) => match resolve_type(t, &self.info) {
+                    Ok(ty) if ty == Type::Void || !contains_void(&ty) => ty,
+                    Ok(_) => {
+                        self.errors.push(terr(
+                            "`void` cannot be nested inside another type",
+                            t.span,
+                        ));
+                        Type::Json
                     }
-                    ty
-                }
+                    Err(e) => {
+                        self.errors.push(e);
+                        Type::Json
+                    }
+                },
                 None => Type::Void,
             };
             self.info.functions.insert(
@@ -266,7 +351,6 @@ impl<'a> Checker<'a> {
                 },
             );
         }
-        Ok(())
     }
 
     /// A type that may describe a stored value (anything but `void`).
@@ -326,6 +410,14 @@ impl<'a> Checker<'a> {
 
     fn lookup(&self, name: &str) -> Option<&VarInfo> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+
+    /// Undo per-item checking state after an error, keeping the global
+    /// scope (top-level bindings declared so far) intact.
+    fn reset_item_state(&mut self) {
+        self.scopes.truncate(1);
+        self.ret = None;
+        self.loop_depth = 0;
     }
 
     fn declare(&mut self, ident: &Ident, ty: Type, mutable: bool) -> Result<()> {
@@ -437,10 +529,28 @@ impl<'a> Checker<'a> {
                 Ok(())
             }
             StmtKind::Return(e) => self.check_return(stmt.span, e.as_ref()),
+            StmtKind::Break => {
+                if self.loop_depth == 0 {
+                    return Err(terr("`break` can only be used inside a loop", stmt.span));
+                }
+                Ok(())
+            }
+            StmtKind::Continue => {
+                if self.loop_depth == 0 {
+                    return Err(terr(
+                        "`continue` can only be used inside a loop",
+                        stmt.span,
+                    ));
+                }
+                Ok(())
+            }
             StmtKind::If(i) => self.check_if(i),
             StmtKind::While { cond, body } => {
                 self.check_cond(cond)?;
-                self.check_block(body)
+                self.loop_depth += 1;
+                let r = self.check_block(body);
+                self.loop_depth -= 1;
+                r
             }
             StmtKind::For { var, range, body } => {
                 for bound in [&range.start, &range.end] {
@@ -452,7 +562,10 @@ impl<'a> Checker<'a> {
                         ));
                     }
                 }
-                self.check_block_binding(body, var, Type::Int, false)
+                self.loop_depth += 1;
+                let r = self.check_block_binding(body, var, Type::Int, false);
+                self.loop_depth -= 1;
+                r
             }
             StmtKind::ForEach { vars, iter, body } => {
                 let it = self.check_expr(iter, None)?;
@@ -481,7 +594,10 @@ impl<'a> Checker<'a> {
                         ));
                     }
                 };
-                self.check_block_bindings(body, bindings, false)
+                self.loop_depth += 1;
+                let r = self.check_block_bindings(body, bindings, false);
+                self.loop_depth -= 1;
+                r
             }
             StmtKind::Block(b) => self.check_block(b),
         }
@@ -501,6 +617,144 @@ impl<'a> Checker<'a> {
                 format!("expected a return value of type `{ret}`"),
                 span,
             )),
+        }
+    }
+
+    /// Check a lambda body against resolved parameter types (from an
+    /// expected function type or a builtin's element type) and an
+    /// optional expected return type; records and returns the signature.
+    /// The lambda gets a fresh `ret`/loop context: `return`, `?`, and
+    /// `break`/`continue` inside it refer to the lambda itself.
+    fn check_lambda(
+        &mut self,
+        e: &Expr,
+        params: &[LambdaParam],
+        body: &LambdaBody,
+        param_tys: Option<&[Type]>,
+        ret_hint: Option<&Type>,
+    ) -> Result<Type> {
+        if let Some(pt) = param_tys {
+            if pt.len() != params.len() {
+                return Err(terr(
+                    format!(
+                        "function value expects {} parameter(s), got {}",
+                        pt.len(),
+                        params.len()
+                    ),
+                    e.span,
+                ));
+            }
+        }
+        let mut tys = Vec::with_capacity(params.len());
+        for (i, p) in params.iter().enumerate() {
+            let declared = match &p.ty {
+                Some(te) => Some(resolve_type(te, &self.info)?),
+                None => None,
+            };
+            let hinted = param_tys.and_then(|pt| pt.get(i).cloned());
+            match (declared, hinted) {
+                (Some(d), Some(h)) if d != h => {
+                    return Err(terr(
+                        format!(
+                            "lambda parameter `{}` declared as `{d}` but expected `{h}`",
+                            p.name.name
+                        ),
+                        p.name.span,
+                    ));
+                }
+                (Some(d), _) => tys.push(d),
+                (None, Some(h)) => tys.push(h),
+                (None, None) => {
+                    return Err(terr(
+                        format!(
+                            "lambda parameter `{}` needs a type annotation (no expected function type)",
+                            p.name.name
+                        ),
+                        p.name.span,
+                    ));
+                }
+            }
+        }
+
+        let saved_ret = self.ret.take();
+        let saved_loops = self.loop_depth;
+        self.loop_depth = 0;
+        self.scopes.push(HashMap::new());
+        let mut result: Result<Type> = Ok(Type::Void);
+        let mut failed = false;
+        for (p, ty) in params.iter().zip(&tys) {
+            if let Err(err) = self.declare(&p.name, ty.clone(), true) {
+                result = Err(err);
+                failed = true;
+                break;
+            }
+        }
+        if !failed {
+            result = match body {
+                LambdaBody::Expr(inner) => {
+                    self.ret = ret_hint.cloned();
+                    match self.check_expr(inner, ret_hint) {
+                        Ok(bt) => match ret_hint {
+                            Some(r) => match self.coerce(inner, &bt, r, "lambda return") {
+                                Ok(()) => Ok(r.clone()),
+                                Err(err) => Err(err),
+                            },
+                            None => Ok(bt),
+                        },
+                        Err(err) => Err(err),
+                    }
+                }
+                LambdaBody::Block(b) => {
+                    let ret = ret_hint.cloned().unwrap_or(Type::Void);
+                    self.ret = Some(ret.clone());
+                    match self.check_block(b) {
+                        Ok(()) => Ok(ret),
+                        Err(err) => Err(err),
+                    }
+                }
+            };
+        }
+        self.scopes.pop();
+        self.ret = saved_ret;
+        self.loop_depth = saved_loops;
+        let ret = result?;
+        let sig = Type::Function(tys, Box::new(ret));
+        self.info.fn_types.insert(expr_key(e), sig.clone());
+        Ok(sig)
+    }
+
+    /// Check a lambda (or fn-typed expression) against expected parameter
+    /// types for a higher-order builtin; returns the resolved signature.
+    fn check_lambda_arg(
+        &mut self,
+        e: &Expr,
+        param_tys: &[Type],
+        ret_hint: Option<&Type>,
+        what: &str,
+    ) -> Result<Type> {
+        if let ExprKind::Lambda { params, body } = &e.kind {
+            return self.check_lambda(e, params, body, Some(param_tys), ret_hint);
+        }
+        let want = Type::Function(
+            param_tys.to_vec(),
+            Box::new(ret_hint.cloned().unwrap_or(Type::Json)),
+        );
+        let t = self.check_expr(e, Some(&want))?;
+        if t == want || t == Type::Json {
+            Ok(want)
+        } else {
+            Err(terr(
+                format!("`{what}` expects a function `{want}`, found `{t}`"),
+                e.span,
+            ))
+        }
+    }
+
+    fn vec_elem_type(&mut self, e: &Expr, what: &str) -> Result<Type> {
+        match self.check_expr(e, None)? {
+            Type::Vec(t) => Ok(*t),
+            Type::Json => Ok(Type::Json),
+            t => Err(terr(format!("`{what}` expects a vector, found `{t}`"), e.span)),
         }
     }
 
@@ -540,10 +794,16 @@ impl<'a> Checker<'a> {
 
     /// Check `e` and require it to be storable in a slot of type `target`.
     fn check_expr_to(&mut self, e: &Expr, target: &Type, what: &str) -> Result<()> {
-        // For an `option<T>` slot, literals are shaped like `T`.
-        let hint: &Type = match target {
-            Type::Option(inner) => &**inner,
-            other => other,
+        // For an `option<T>`/`result<T, E>` slot, literals are shaped like `T` —
+        // except constructors (`ok(..)` etc.), which need the full slot type.
+        let hint: &Type = if matches!(e.kind, ExprKind::Construct { .. }) {
+            target
+        } else {
+            match target {
+                Type::Option(inner) => &**inner,
+                Type::Result(inner, _) => &**inner,
+                other => other,
+            }
         };
         let got = self.check_expr(e, Some(hint))?;
         self.coerce(e, &got, target, what)
@@ -561,6 +821,14 @@ impl<'a> Checker<'a> {
             if !target.accepts(got) && !matches!(got, Type::Option(_)) && inner.accepts(got) {
                 self.coerce(e, got, inner, what)?;
                 self.info.wrap_some.insert(expr_key(e));
+                return Ok(());
+            }
+        }
+        if let Type::Result(inner, _) = target {
+            // A plain `T` is accepted for a `result<T, E>` and becomes `ok(..)`.
+            if !target.accepts(got) && !matches!(got, Type::Result(..)) && inner.accepts(got) {
+                self.coerce(e, got, inner, what)?;
+                self.info.wrap_ok.insert(expr_key(e));
                 return Ok(());
             }
         }
@@ -642,6 +910,110 @@ impl<'a> Checker<'a> {
                 }
                 Ok(result)
             }
+            ExprKind::Question(inner) => {
+                let t = self.check_expr(inner, None)?;
+                let ret = self.ret.clone().ok_or_else(|| {
+                    terr(
+                        "`?` can only be used inside a function returning `result<…>` or `option<…>`",
+                        e.span,
+                    )
+                })?;
+                match (&t, &ret) {
+                    (Type::Result(ok, err), Type::Result(_, ret_err)) => {
+                        if err != ret_err {
+                            return Err(terr(
+                                format!(
+                                    "`?` error type `{err}` does not match the function's return error type `{ret_err}`"
+                                ),
+                                e.span,
+                            ));
+                        }
+                        Ok((**ok).clone())
+                    }
+                    (Type::Option(inner_t), Type::Option(_)) => Ok((**inner_t).clone()),
+                    (Type::Json, Type::Result(_, _) | Type::Option(_)) => Ok(Type::Json),
+                    _ => Err(terr(
+                        format!(
+                            "cannot use `?` on `{t}` in a function returning `{ret}` (operand must be a matching `result<…>` or `option<…>`)"
+                        ),
+                        e.span,
+                    )),
+                }
+            }
+            ExprKind::Construct { kind, arg } => match kind {
+                CtorKind::Some => match expected {
+                    Some(Type::Option(t)) => {
+                        self.check_expr_to(arg, t, "some value")?;
+                        Ok(Type::Option(t.clone()))
+                    }
+                    Some(Type::Json) => {
+                        self.check_expr(arg, None)?;
+                        Ok(Type::Json)
+                    }
+                    _ => {
+                        let t = self.check_expr(arg, None)?;
+                        Ok(Type::Option(Box::new(t)))
+                    }
+                },
+                CtorKind::Ok => match expected {
+                    Some(Type::Result(t, _)) => {
+                        self.check_expr_to(arg, t, "ok value")?;
+                        Ok(expected.cloned().unwrap())
+                    }
+                    Some(Type::Json) => {
+                        self.check_expr(arg, None)?;
+                        Ok(Type::Json)
+                    }
+                    _ => Err(terr(
+                        "`ok(..)` needs an expected `result<…>` type (annotate the slot)",
+                        e.span,
+                    )),
+                },
+                CtorKind::Err => match expected {
+                    Some(Type::Result(_, err_t)) => {
+                        self.check_expr_to(arg, err_t, "err value")?;
+                        Ok(expected.cloned().unwrap())
+                    }
+                    Some(Type::Json) => {
+                        self.check_expr(arg, None)?;
+                        Ok(Type::Json)
+                    }
+                    _ => Err(terr(
+                        "`err(..)` needs an expected `result<…>` type (annotate the slot)",
+                        e.span,
+                    )),
+                },
+            },
+            ExprKind::Try(inner) => {
+                let (inner_hint, result_ty) = match expected {
+                    Some(Type::Result(ok_t, err_t)) => {
+                        if **err_t != Type::Str {
+                            return Err(terr(
+                                format!(
+                                    "`try` produces `str` errors, but the expected error type is `{err_t}`"
+                                ),
+                                e.span,
+                            ));
+                        }
+                        (Some(&**ok_t), expected.cloned().unwrap())
+                    }
+                    _ => (None, Type::Result(Box::new(Type::Json), Box::new(Type::Str))),
+                };
+                let t = self.check_expr(inner, inner_hint)?;
+                if let Some(ok_t) = inner_hint {
+                    self.coerce(inner, &t, ok_t, "try value")?;
+                    Ok(result_ty)
+                } else {
+                    Ok(Type::Result(Box::new(t), Box::new(Type::Str)))
+                }
+            }
+            ExprKind::Lambda { params, body } => {
+                let (pt, rh) = match expected {
+                    Some(Type::Function(pt, rh)) => (Some(pt.as_slice()), Some(&**rh)),
+                    _ => (None, None),
+                };
+                self.check_lambda(e, params, body, pt, rh)
+            }
             ExprKind::Path { enum_name, variant } => match self.info.enums.get(&enum_name.name) {
                 Some(en) if en.variants.iter().any(|v| *v == variant.name) => {
                     Ok(Type::Enum(enum_name.name.clone()))
@@ -687,10 +1059,28 @@ impl<'a> Checker<'a> {
                 ExprKind::Field { target, name } => {
                     self.check_method_call(e, target, &name.name, args)
                 }
-                _ => Err(terr(
-                    "only named functions and methods can be called",
-                    callee.span,
-                )),
+                _ => {
+                    let ct = self.check_expr(callee, None)?;
+                    match ct {
+                        Type::Function(params, ret) => {
+                            expect_arity(e, "function value", args.len(), params.len())?;
+                            for (arg, ty) in args.iter().zip(&params) {
+                                self.check_expr_to(arg, ty, "argument")?;
+                            }
+                            Ok(*ret)
+                        }
+                        Type::Json => {
+                            for a in args {
+                                self.check_expr(a, None)?;
+                            }
+                            Ok(Type::Json)
+                        }
+                        _ => Err(terr(
+                            "only named functions and methods can be called",
+                            callee.span,
+                        )),
+                    }
+                }
             },
             ExprKind::Index { target, index } => {
                 let tt = self.check_expr(target, None)?;
@@ -897,19 +1287,29 @@ impl<'a> Checker<'a> {
     // ---- calls --------------------------------------------------------------
 
     fn check_named_call(&mut self, e: &Expr, name: &str, args: &[Expr]) -> Result<Type> {
-        if self.lookup(name).is_some() {
-            return Err(terr(
-                format!("`{name}` is a variable, not a function"),
-                e.span,
-            ));
+        if let Some(var_ty) = self.lookup(name).map(|v| v.ty.clone()) {
+            return match var_ty {
+                Type::Function(params, ret) => {
+                    expect_arity(e, name, args.len(), params.len())?;
+                    for (arg, ty) in args.iter().zip(&params) {
+                        self.check_expr_to(arg, ty, "argument")?;
+                    }
+                    Ok(*ret)
+                }
+                _ => Err(terr(
+                    format!("`{name}` is a variable, not a function"),
+                    e.span,
+                )),
+            };
         }
 
         let overridden = SOFT_BUILTINS.contains(&name)
             && (self.info.functions.contains_key(name) || self.host.get(name).is_some());
 
         match name {
-            "abs" | "min" | "max" | "floor" | "ceil" | "round" | "sqrt" | "pow" if !overridden => {
-                let want = if matches!(name, "min" | "max" | "pow") {
+            "abs" | "min" | "max" | "floor" | "ceil" | "round" | "sqrt" | "pow" | "sin" | "cos"
+            | "atan2" if !overridden => {
+                let want = if matches!(name, "min" | "max" | "pow" | "atan2") {
                     2
                 } else {
                     1
@@ -942,6 +1342,21 @@ impl<'a> Checker<'a> {
                     "floor" | "ceil" | "round" => Type::Int,
                     _ => Type::Float,
                 });
+            }
+            "rand" if !overridden => {
+                expect_arity(e, name, args.len(), 0)?;
+                return Ok(Type::Float);
+            }
+            "rand_int" if !overridden => {
+                expect_arity(e, name, args.len(), 1)?;
+                let t = self.check_expr(&args[0], None)?;
+                if t != Type::Int {
+                    return Err(terr(
+                        format!("`rand_int` expects an int max, found `{t}`"),
+                        args[0].span,
+                    ));
+                }
+                return Ok(Type::Int);
             }
             "str" => {
                 expect_arity(e, name, args.len(), 1)?;
@@ -984,6 +1399,44 @@ impl<'a> Checker<'a> {
                 expect_arity(e, name, args.len(), 1)?;
                 self.check_expr_to(&args[0], &Type::Json, "argument")?;
                 return Ok(Type::Str);
+            }
+            "map" if !overridden => {
+                expect_arity(e, name, args.len(), 2)?;
+                let elem = self.vec_elem_type(&args[0], name)?;
+                let sig = self.check_lambda_arg(&args[1], &[elem], None, name)?;
+                let Type::Function(_, ret) = sig else { unreachable!() };
+                return Ok(Type::Vec(ret));
+            }
+            "filter" if !overridden => {
+                expect_arity(e, name, args.len(), 2)?;
+                let elem = self.vec_elem_type(&args[0], name)?;
+                self.check_lambda_arg(&args[1], &[elem.clone()], Some(&Type::Bool), name)?;
+                return Ok(Type::Vec(Box::new(elem)));
+            }
+            "fold" if !overridden => {
+                expect_arity(e, name, args.len(), 3)?;
+                let elem = self.vec_elem_type(&args[0], name)?;
+                let init = self.check_expr(&args[1], None)?;
+                self.check_lambda_arg(&args[2], &[init.clone(), elem], Some(&init), name)?;
+                return Ok(init);
+            }
+            "sort_by" if !overridden => {
+                expect_arity(e, name, args.len(), 2)?;
+                let elem = self.vec_elem_type(&args[0], name)?;
+                let sig = self.check_lambda_arg(&args[1], &[elem.clone()], None, name)?;
+                let Type::Function(_, key) = &sig else { unreachable!() };
+                if !matches!(
+                    &**key,
+                    Type::Int | Type::Float | Type::Str | Type::Bool | Type::Json
+                ) {
+                    return Err(terr(
+                        format!(
+                            "`sort_by` keys must be `int`, `float`, `str` or `bool`, found `{key}`"
+                        ),
+                        args[1].span,
+                    ));
+                }
+                return Ok(Type::Vec(Box::new(elem)));
             }
             _ => {}
         }
@@ -1470,6 +1923,10 @@ impl<'a> Checker<'a> {
             "replace" => (vec![Type::Str, Type::Str], Type::Str),
             "slice" => (vec![Type::Int, Type::Int], Type::Str),
             "repeat" => (vec![Type::Int], Type::Str),
+            "find_pat" => (vec![Type::Str], Type::Option(Box::new(Type::Int))),
+            "match_pat" => (vec![Type::Str], Type::Option(Box::new(Type::Str))),
+            "captures" => (vec![Type::Str], Type::Vec(Box::new(Type::Str))),
+            "matches" => (vec![Type::Str], Type::Bool),
             _ => return Err(terr(format!("type `str` has no method `{name}`"), e.span)),
         };
         expect_arity(e, name, args.len(), arg_types.len())?;
@@ -1551,7 +2008,12 @@ fn contains_void(t: &Type) -> bool {
     match t {
         Type::Void => true,
         Type::Vec(i) | Type::Option(i) => contains_void(i),
-        Type::Result(a, b) => contains_void(a) || contains_void(b),
+        // `void` is allowed as a result's success type — that is the shape
+        // host signatures like `write_file(...): result<void, str>` have,
+        // so scripts must be able to spell it in annotations.
+        Type::Result(a, b) => {
+            (a.as_ref() != &Type::Void && contains_void(a)) || contains_void(b)
+        }
         _ => false,
     }
 }

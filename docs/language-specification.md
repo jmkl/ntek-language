@@ -16,23 +16,25 @@ The terms **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative.
 
 ## 1. Language fundamentals
 
-  Property                Specification
-  ----------------------- ---------------------------------------
-  Typing                  Static
-  Execution               Tree-walking interpreter
-  Variable declarations   Type annotation optional; inferred from the initializer
-  Mutability              `let` mutable, `const` immutable
-  Integer type            `int` --- signed 64-bit
-  Float type              `float` --- 64-bit floating point
-  String type             `str`
-  Boolean type            `bool`
-  Collections             `vec<T>`, dynamic `json` arrays/objects
-  Object types            Named schemas using `json`, plus the dynamic `json` type
-  Enums                   `enum` declarations, matched with `match`
-  Modules                 `import a::b;` loads `a/b.ntek` into a shared namespace
-  Functions               `fn`, with optional default arguments
-  Blocks                  `{ ... }`
-  Statement terminator    `;`
+Property Specification
+
+---
+
+Typing Static
+Execution Tree-walking interpreter
+Variable declarations Type annotation optional; inferred from the initializer
+Mutability `let` mutable, `const` immutable
+Integer type `int` --- signed 64-bit
+Float type `float` --- 64-bit floating point
+String type `str`
+Boolean type `bool`
+Collections `vec<T>`, dynamic `json` arrays/objects
+Object types Named schemas using `json`, plus the dynamic `json` type
+Enums `enum` declarations, matched with `match`
+Modules `import a::b;` loads `a/b.ntek` into a shared namespace
+Functions `fn`, with optional default arguments
+Blocks `{ ... }`
+Statement terminator `;`
 
 The interpreter MUST parse and perform static type checking before
 executing a program. Programs with syntax or type errors MUST NOT begin
@@ -45,8 +47,8 @@ digits, and underscores.
 
 Keywords:
 
-``` text
-let const fn return if else for in while json true false typeof
+```text
+let const fn return try if else for in while json true false typeof
 match enum import
 ```
 
@@ -54,7 +56,9 @@ The following words are ordinary identifiers that are resolved
 contextually, not keywords: the type names `int` `float` `bool` `str`
 `void` `vec` `option` `result` (the first four may also be used as
 values, e.g. `typeof(x) == int`); `null` (the JSON null value); `some`
-`ok` `err` `none` in patterns; and `decode`/`deserialize` when followed
+`ok` `err` `none` in patterns, `ok(..)`/`err(..)`/`some(..)` as
+constructor expressions when followed by `(`; and
+`decode`/`deserialize` when followed
 by `<Type>(...)`. The built-in names `print`, `format`, `serialize`,
 `serialize_pretty`, and `json_parse` are likewise contextual.
 
@@ -63,7 +67,7 @@ inside multiline string literals. Statements MUST end with `;`.
 
 Comments:
 
-``` rust
+```rust
 // Single-line comment
 
 /*
@@ -71,25 +75,39 @@ Comments:
 */
 ```
 
+Leading `#!...` lines (before the first token) are skipped: the
+shebang line plus any further `#!` lines (`#!/usr/bin/env ntek`
+plus `chmod +x` makes a script directly executable on Unix); a `#`
+anywhere else is an error. Limit flags written as tokens on those
+lines (`#!/usr/bin/env ntek --unlimited`, `--unlimited` or
+`--untrusted`) are honored by the `ntek` CLI when no explicit limit
+options were given — the CLI reads the lines itself, so this works
+identically where the OS ignores the shebang (Windows: `ntek
+associate` registers a per-user `.ntek` file association —
+double-click, `.\script.ntek`, and bare `script` via PATHEXT) and
+where `env` passes the flags as arguments (Unix).
+
 ## 3. Types
 
 ### 3.1 Primitive types
 
-  Type      Description             Runtime representation
-  --------- ----------------------- ------------------------
-  `int`     Signed integer          `i64`
-  `float`   Floating-point number   `f64`
-  `bool`    Boolean                 `bool`
-  `str`     UTF-8 string            Rust `String`
-  `void`    No return value         No value
-  `json`    Dynamic JSON value      JSON value (see Section 6.5)
+Type Description Runtime representation
+
+---
+
+`int` Signed integer `i64`
+`float` Floating-point number `f64`
+`bool` Boolean `bool`
+`str` UTF-8 string Rust `String`
+`void` No return value No value
+`json` Dynamic JSON value JSON value (see Section 6.5)
 
 `void` is only valid as a function return type. It MUST NOT be used as a
 variable type.
 
 ### 3.2 Generic types
 
-``` rust
+```rust
 vec<int>
 vec<str>
 vec<json>
@@ -97,9 +115,10 @@ vec<json>
 
 The initial generic types are:
 
--   `vec<T>` --- dynamically sized, homogeneous array.
--   `option<T>` --- optional value.
--   `result<T, E>` --- success or error value.
+- `vec<T>` --- dynamically sized, homogeneous array.
+- `option<T>` --- optional value.
+- `result<T, E>` --- success or error value.
+- `fn(T1, T2) -> R` --- a lambda (closure) value type (Section 10.6).
 
 `vec<T>` elements MUST have the declared element type. An empty vector
 requires an explicit element type.
@@ -110,7 +129,7 @@ A `let` or `const` declaration MAY omit its type annotation. The type
 is then inferred from the initializer and stays fixed for the lifetime
 of the binding; reassigning a value of another type is a type error.
 
-``` rust
+```rust
 let age: int = 25;      // annotated
 let name = "John";      // inferred: str
 let active = true;      // inferred: bool
@@ -130,7 +149,7 @@ fields of a `json` schema declaration.
 
 Automatic conversion from `int` to `float` is allowed.
 
-``` rust
+```rust
 let count: int = 10;
 let value: float = count;
 let result: float = count + 2.5;
@@ -138,7 +157,7 @@ let result: float = count + 2.5;
 
 Conversion from `float` to `int` MUST NOT happen implicitly.
 
-``` rust
+```rust
 let value: float = 10.5;
 let count: int = value; // Type error
 ```
@@ -159,7 +178,7 @@ involving at least one float produces a float.
 
 `let` declares a mutable variable.
 
-``` rust
+```rust
 let age: int = 20;
 age = 21;
 age += 1;
@@ -172,8 +191,8 @@ the permitted `int`-to-`float` conversion.
 
 `const` declares an immutable binding.
 
-``` rust
-const APP_NAME: str = "PhotoCraft";
+```rust
+const APP_NAME: str = "Ntek";
 const MAX_ITEMS: int = 100;
 ```
 
@@ -181,7 +200,7 @@ Reassignment to a constant MUST produce a compile-time error.
 
 ### 4.3 Assignment operators
 
-``` rust
+```rust
 x = 10;
 x += 5;
 x -= 2;
@@ -196,7 +215,7 @@ corresponding arithmetic operation.
 
 ### 5.1 Vector declaration
 
-``` rust
+```rust
 let names: vec<str> = ["John", "Jane"];
 let numbers: vec<int> = [10, 20, 30];
 let empty: vec<int> = [];
@@ -204,7 +223,7 @@ let empty: vec<int> = [];
 
 Vectors are zero-indexed.
 
-``` rust
+```rust
 let first: int = numbers[0];
 numbers[1] = 25;
 ```
@@ -216,18 +235,18 @@ behavior.
 
 The following built-in operations are defined:
 
-``` rust
+```rust
 numbers.push(40);
 let length: int = numbers.len();
 ```
 
--   `push(value)` appends an element.
--   `len()` returns the number of elements, `is_empty()` whether it is empty.
--   `pop()` removes and returns the last element as `option<T>`.
--   `insert(index, value)`, `remove(index)` (returns the element),
+- `push(value)` appends an element.
+- `len()` returns the number of elements, `is_empty()` whether it is empty.
+- `pop()` removes and returns the last element as `option<T>`.
+- `insert(index, value)`, `remove(index)` (returns the element),
   `extend(other)`, `reverse()`, `sort()` (int/float/str elements only),
   and `clear()` modify the vector.
--   `contains(x)`, `index_of(x)`, `first()`, `last()`, and `get(index)`
+- `contains(x)`, `index_of(x)`, `first()`, `last()`, and `get(index)`
   query the vector; `slice(start, end)` returns a sub-vector with
   clamped indexes, and `join(sep)` joins the elements into a string.
 
@@ -241,7 +260,7 @@ assignment and on function arguments (no aliasing).
 
 Named object types MUST use the `json` declaration form:
 
-``` rust
+```rust
 json Person = {
     name: str,
     age: int
@@ -253,7 +272,7 @@ create a runtime instance.
 
 ### 6.2 Object construction
 
-``` rust
+```rust
 let person: Person = {
     name: "John",
     age: 25
@@ -265,12 +284,12 @@ their declared types. Unknown fields MUST produce a type error.
 
 For a field of type `option<T>`, `null` means `none` and a plain `T`
 value is accepted as `some`. Object literals must still contain the
-field (write `zip: null`); a *missing* `option` field counts as `none`
+field (write `zip: null`); a _missing_ `option` field counts as `none`
 only when decoding JSON text (Section 6.7).
 
 ### 6.3 Field access and mutation
 
-``` rust
+```rust
 let name: str = person.name;
 person.age = 26;
 ```
@@ -280,7 +299,7 @@ of the containing binding.
 
 ### 6.4 Vectors of objects
 
-``` rust
+```rust
 let people: vec<Person> = [
     { name: "John", age: 25 },
     { name: "Jane", age: 30 }
@@ -292,7 +311,7 @@ let people: vec<Person> = [
 The `json` runtime type represents dynamic JSON data, distinct from a
 named object declaration.
 
-``` rust
+```rust
 let data: json = {
     name: "John",
     age: 25
@@ -307,7 +326,7 @@ literals). Object keys are stored sorted, so output is deterministic.
 New fields MAY be added by assignment, and nested assignment requires
 the parent values to exist:
 
-``` rust
+```rust
 let d: json = { name: "Ann", tags: ["a", 1, true] };
 d.email = "ann@example.com";
 d["tags"][0] = "z";
@@ -327,7 +346,7 @@ return `option<T>`). Mutating methods require a mutable binding.
 
 Enums are declared at the top level:
 
-``` rust
+```rust
 enum Color { Red, Green, Blue }
 
 let c = Color::Green;
@@ -355,13 +374,13 @@ missing field.
 
 ### 7.1 Arithmetic
 
-``` text
+```text
 +  -  *  /  %
 ```
 
 ### 7.2 Comparison
 
-``` text
+```text
 ==  !=  <  >  <=  >=
 ```
 
@@ -369,7 +388,7 @@ Comparison expressions return `bool`.
 
 ### 7.3 Logical operators
 
-``` text
+```text
 &&  ||  !
 ```
 
@@ -378,7 +397,7 @@ evaluation.
 
 ### 7.4 Ternary operator
 
-``` rust
+```rust
 let status: str = age >= 18 ? "adult" : "minor";
 ```
 
@@ -390,7 +409,9 @@ the common type of the branches.
 From highest to lowest:
 
     Precedence Operators
-  ------------ -------------------------
+
+---
+
              1 `()` `[]` `.`
              2 Unary `!` `-`
              3 `*` `/` `%`
@@ -415,7 +436,7 @@ be integers.
 
 ### 8.1 Standard strings
 
-``` rust
+```rust
 let message: str = "Hello World";
 let another: str = 'Hello World';
 ```
@@ -430,7 +451,7 @@ lex error.
 Backticks define multiline template strings. There is no
 triple-quoted (`"""`) string form.
 
-``` rust
+```rust
 let data = 12;
 let result = `
 console.log(${data})
@@ -457,7 +478,7 @@ but valid as `${1 + 2}` in a backtick template.
 
 ### 8.3 String concatenation and methods
 
-``` rust
+```rust
 let message: str = "Hello " + "World";
 ```
 
@@ -470,11 +491,28 @@ The methods available on `str` values are `len`, `is_empty`,
 `to_int`, and `to_float` (the last two return `option<..>`). Nothing
 mutates a string.
 
+Four more methods match [Lua-style patterns](https://www.lua.org/pil/20.1.html)
+against the string — a small backtracking matcher, not regular
+expressions: `find_pat(pat)` returns `option<int>` (character index of
+the first match), `match_pat(pat)` returns `option<str>` (the matched
+text), `captures(pat)` returns `vec<str>` (the `(...)` capture groups of
+the first match, or the whole match when the pattern has no groups;
+empty when nothing matches), and `matches(pat)` returns `bool`. Pattern
+syntax: literal characters, `.` (any char), `%a %c %d %l %p %s %u %w %x
+%z` classes (uppercase negates; `%` plus a non-alphanumeric character is
+that literal), `[...]` sets with ranges, `^`/`$` anchors, `(...)`
+captures, and the quantifiers `*` (greedy 0+), `+` (greedy 1+), `-`
+(lazy 0+), `?` (0 or 1) applied to the preceding atom (a quantifier with
+no preceding atom is a literal character). Invalid patterns are runtime
+errors, and matching is capped by a step limit derived from the
+execution limits, so pathological patterns fail fast instead of hanging.
+There are no backreferences and no balanced-match/frontier patterns.
+
 ## 9. Control flow
 
 ### 9.1 If / else
 
-``` rust
+```rust
 if age >= 18 {
     print("Adult");
 } else if age >= 13 {
@@ -488,7 +526,7 @@ if age >= 18 {
 
 ### 9.2 While loops
 
-``` rust
+```rust
 let count: int = 0;
 
 while count < 10 {
@@ -498,11 +536,19 @@ while count < 10 {
 
 The condition is evaluated before every iteration.
 
+`break;` exits the innermost enclosing loop, and `continue;` skips to
+its next iteration. Both are statements usable in `while`, range-`for`,
+and collection-`for` bodies (including inside nested blocks and `match`
+arms in the body), and MUST NOT appear outside a loop — a function or
+lambda body starts a fresh loop context, so a `break` there does not
+refer to a caller's loop. `break`/`continue` do not affect `return` or
+`?` propagation, which still exit the enclosing function.
+
 ### 9.3 For loops
 
 The language supports range-based iteration.
 
-``` rust
+```rust
 for x in 0..10 {
     print("{}", x);
 }
@@ -510,7 +556,7 @@ for x in 0..10 {
 
 `..` defines an exclusive upper bound.
 
-``` rust
+```rust
 for x in 0..=10 {
     print("{}", x);
 }
@@ -523,7 +569,7 @@ within the loop body.
 
 Collections may also be iterated:
 
-``` rust
+```rust
 for x in vec { }
 for i, x in vec { }        // index, element
 for x in json_array { }
@@ -539,7 +585,7 @@ modifying it in the body does not affect the iteration. Iterating a
 
 `if let` conditionally matches a value against a pattern.
 
-``` rust
+```rust
 if let some(name) = maybe_name {
     print("Hello {name}");
 }
@@ -547,7 +593,7 @@ if let some(name) = maybe_name {
 
 For result values:
 
-``` rust
+```rust
 if let ok(value) = operation() {
     print("{}", value);
 } else {
@@ -557,13 +603,15 @@ if let ok(value) = operation() {
 
 Supported patterns:
 
-  Pattern         Matches
-  --------------- --------------------------------
-  `some(value)`   `option<T>` containing a value
-  `none`          Empty `option<T>`
-  `ok(value)`     Successful `result<T, E>`
-  `err(error)`    Failed `result<T, E>`
-  `name`          Any value; binds it to `name`
+Pattern Matches
+
+---
+
+`some(value)` `option<T>` containing a value
+`none` Empty `option<T>`
+`ok(value)` Successful `result<T, E>`
+`err(error)` Failed `result<T, E>`
+`name` Any value; binds it to `name`
 
 The binding introduced by a successful pattern is scoped to its
 corresponding block.
@@ -576,7 +624,7 @@ A plain `str` or other ordinary value MUST NOT be matched with `ok()` or
 `match` may be used as a statement or as an expression. As an
 expression, every arm body MUST be an expression.
 
-``` rust
+```rust
 enum Color { Red, Green, Blue }
 
 fn name(c: Color): str {
@@ -600,7 +648,7 @@ is checked statically.
 
 ### 10.1 Function declaration
 
-``` rust
+```rust
 fn do_stuff() {
     print("void");
 }
@@ -612,7 +660,7 @@ A function that returns a value MUST declare its return type —
 returning a value from a function annotated `void` (explicitly or by
 omission) is a type error:
 
-``` rust
+```rust
 fn get_age(): int {
     return 18;
 }
@@ -622,7 +670,7 @@ fn get_age(): int {
 
 All function parameters MUST have explicit type annotations.
 
-``` rust
+```rust
 fn greet(name: str) {
     print("Hello {name}");
 }
@@ -632,7 +680,7 @@ fn greet(name: str) {
 
 Function parameters MAY specify default values.
 
-``` rust
+```rust
 fn greet(name: str, prefix: str = "Hello") {
     print("{prefix} {name}");
 }
@@ -640,7 +688,7 @@ fn greet(name: str, prefix: str = "Hello") {
 
 Calls:
 
-``` rust
+```rust
 greet("John");
 greet("John", "Welcome");
 ```
@@ -660,7 +708,7 @@ Rules:
 
 ### 10.4 Return values
 
-``` rust
+```rust
 fn get_message(): str {
     return "Hello";
 }
@@ -672,7 +720,7 @@ type error.
 
 ### 10.5 Function calls
 
-``` rust
+```rust
 let age: int = get_age();
 do_stuff();
 ```
@@ -686,6 +734,89 @@ level. Functions may be called before their declaration appears
 execution limits (Section 14.1). Values are copied into parameters.
 `main()` is not called automatically.
 
+### 10.6 Error propagation with `?`, and closures
+
+The postfix `?` operator unwraps a `result<T, E>` or `option<T>`
+operand (Rust-style propagation):
+
+```rust
+fn load(s: str): result<json, str> {
+    let v: json = json_parse(s)?;
+    return v;
+}
+```
+
+On `ok(value)`/`some(value)` the expression yields the inner value. On
+`err(e)` the enclosing function returns `err(e)` immediately (its
+declared return type MUST be a `result` with the same error type); on
+`none` it returns `none` (the declared return type MUST be an
+`option`). A plain `T` returned from a `result<T, E>` (or `option<T>`)
+function is wrapped as `ok(T)` (resp. `some(T)`), as in slots elsewhere.
+A `json` operand is checked dynamically: `?` on a non-result/non-option
+json value, or propagating `err` from an `option` function (resp.
+`none`/null from a `result` function), is a runtime error. At script
+top level `?` is a type error. Raised runtime errors (including host
+errors) are _not_ caught by `?` — they abort the evaluation.
+
+Scripts originate `result`/`option` values with the constructor
+expressions `ok(expr)`, `err(expr)`, and `some(expr)`. `some(..)` infers
+`option<T>` freely. `ok(..)` and `err(..)` are type-directed: they need
+an expected `result<T, E>` slot (an annotated variable, a return
+position, or a parameter), because the other type parameter cannot be
+inferred from the argument alone; using them without such a slot is a
+type error. Against a `json` slot they build the corresponding dynamic
+value.
+
+The prefix `try` expression converts a _raised_ error into a value:
+`try expr` evaluates `expr` and yields `result<T, str>` — `ok(value)`
+on success, `err(message)` when evaluation raises. It composes with
+`?`: `let text: str = (try read_file(p))?;`. Early returns (`?`, `return`)
+inside the operand are not caught. In an expected `result<T, str>` slot
+the operand is checked against `T`; `try` where the expected error type
+is not `str` is a type error. There are no `try/catch` statements
+(Section 18).
+
+Because the ternary operator also uses `?`, postfix `?` is only
+recognised when the following token cannot start a then-expression
+(binary operators other than unary `-`, `.`, closers, `,`, `;`, `:`, or
+a block-opening `{` as in `for x in f()? { ... }`). Continuations with
+`[`, `(`, or unary `-` — `opt?[0]`, `opt?()`, `opt? - 1` — therefore
+need parentheses around the `?` operand, e.g. `(opt?)[0]`; likewise a
+ternary whose then-branch is an object literal needs parens:
+`cond ? ({...}) : alt`.
+
+Lambda expressions create closure values:
+
+```rust
+let inc: fn(int) -> int = |x| x + 1;
+let add: fn(int, int) -> int = |a: int, b: int| a + b;
+let five = || 5;
+let apply: fn(fn(int) -> int, int) -> int = |f, x| f(x);
+```
+
+Parameter types may be omitted when an expected function type is known
+(an annotated slot, a parameter of fn type, or a higher-order builtin);
+otherwise every parameter MUST be annotated. The return type is the
+expected type's when known, else inferred from an expression body;
+block bodies (`|x: int| { ... }`) without an expected type return
+`void`. Variables visible at the creation point are captured **by
+value** as a snapshot: later mutation outside does not leak in, and
+mutation inside does not leak out. Inside a lambda, `return` and `?`
+refer to the lambda, and `break`/`continue` refer only to loops within
+its body. Function values are callable like named functions, may be
+stored in variables and passed as arguments, but cannot be serialized
+to JSON.
+
+The higher-order built-ins (soft built-ins, Section 11.3) take a
+vector and a lambda:
+
+- `map(vec, f)` — `f` applied to each element; returns a new vector.
+- `filter(vec, pred)` — elements where `pred` returns `true`.
+- `fold(vec, init, f)` — left fold: `f(acc, x)` per element from `init`.
+- `sort_by(vec, key)` — stable ascending sort by the lambda's key;
+  keys MUST be `int`, `float`, `str`, or `bool` (numbers compare across
+  int/float).
+
 ## 11. Built-in functions
 
 ### 11.1 Print and format
@@ -693,7 +824,7 @@ execution limits (Section 14.1). Values are copied into parameters.
 `print` and `format` take a string literal with Rust-style
 placeholders. The placeholders are checked when the script is compiled.
 
-``` rust
+```rust
 print("Hello World");
 print("Hello {name}");
 print("{} + {} = {}", 1, 2, 1 + 2);
@@ -726,7 +857,7 @@ let s = format("{name} is {n}");   // like print, but returns the string
 
 ### 11.2 Type inspection
 
-``` rust
+```rust
 if typeof(age) == int {
     print("Integer");
 }
@@ -746,10 +877,17 @@ accepts an int unchanged; `float(x)` converts an int or float;
 exist: `x.to_int()` and `x.to_float()` on strings return `option<..>`.
 
 The math functions are `abs`, `min`, `max`, `floor`, `ceil`, `round`,
-`sqrt`, and `pow`. The math names MAY be shadowed by user or host
-functions; `print`, `format`, `typeof`, `int`, `float`, `str`,
-`serialize`, `serialize_pretty`, `json_parse`, `decode`, and
-`deserialize` are reserved and MUST NOT be redefined.
+`sqrt`, `pow`, `sin`, `cos`, and `atan2(y, x)` (angle in radians).
+`rand()` returns a uniform float in [0, 1) and
+`rand_int(n)` a uniform int in [0, n) (`n` must be positive; a
+non-positive max is a runtime error). Both are soft built-ins backed
+by a small per-thread PRNG: not cryptographic, and not reproducible
+across runs. The higher-order functions `map`, `filter`, `fold`,
+and `sort_by` (Section 10.6) are likewise soft built-ins. The math and
+higher-order names MAY be shadowed by user or host functions; `print`,
+`format`, `typeof`, `int`, `float`, `str`, `serialize`,
+`serialize_pretty`, `json_parse`, `decode`, and `deserialize` are
+reserved and MUST NOT be redefined.
 
 ### 11.4 JSON functions
 
@@ -758,23 +896,114 @@ functions; `print`, `format`, `typeof`, `int`, `float`, `str`,
 `decode<T>(j)` are described in Section 6.7. `decode` and
 `deserialize` are the only names followed by a `<Type>` argument.
 
+### 11.5 IO functions (host-registered)
+
+The interpreter core is pure computation. Effectful functions are
+*host* functions, registered by the embedder — canonically by
+`ntek::register_io_fns` with `IoOptions` (used by the `ntek` CLI, which
+enables all of them). A script evaluated by an engine without them
+cannot call them (`unknown function` at compile time). Fallible IO
+functions return `result<_, str>` with the OS error in the message, so
+they compose with `?` (Section 10.6).
+
+| Function | Signature | Notes |
+|---|---|---|
+| `read_file(path)` | `result<str, str>` | Whole file as UTF-8 text |
+| `write_file(path, content)` | `result<void, str>` | Creates parent directories |
+| `append_file(path, content)` | `result<void, str>` | Creates the file if missing |
+| `read_lines(path)` | `result<vec<str>, str>` | Lines without terminators |
+| `list_dir(path)` | `result<vec<str>, str>` | Entry names, sorted |
+| `file_exists(path)` | `bool` | |
+| `is_dir(path)` | `bool` | |
+| `make_dir(path)` | `result<void, str>` | Recursive, like `mkdir -p` |
+| `remove_file(path)` | `result<void, str>` | |
+| `remove_dir(path)` | `result<void, str>` | Recursive delete |
+| `move_path(src, dst)` | `result<void, str>` | Rename a file or directory; creates the destination's parent |
+| `copy_file(src, dst)` | `result<void, str>` | Binary-safe file copy; creates the destination's parent |
+| `copy_dir(src, dst)` | `result<void, str>` | Recursive binary-safe directory copy |
+| `file_info(path)` | `result<json, str>` | `{size: int, modified_ms: int, is_dir: bool}` |
+| `touch(path)` | `result<void, str>` | Create if missing; update access/modified times |
+| `temp_dir()` | `result<str, str>` | New unique empty directory (under the IO root when set) |
+| `temp_file()` | `result<str, str>` | New unique empty file (under the IO root when set) |
+| `which(program)` | `option<str>` | Resolve a bare program name via `PATH` (with `PATHEXT` on Windows) |
+| `env(name)` | `option<str>` | `none` when unset (empty stays `some`) |
+| `cwd()` | `result<str, str>` | Current working directory (absolute) |
+| `args()` | `vec<str>` | Script arguments (host-supplied) |
+| `read_stdin()` | `str` | All of stdin to EOF |
+| `read_line()` | `option<str>` | One line, terminator stripped; `none` at EOF |
+| `eprint(text)` | `void` | Write text plus a newline to stderr |
+| `now_ms()` | `int` | Milliseconds since the Unix epoch |
+| `sleep_ms(ms)` | `void` | |
+| `exit(code)` | `void` (never returns) | Only when the host opts in |
+| `exec(argv)` | `result<str, str>` | Only when the host opts in; stdout on success, error text (exit code + stderr) otherwise; child stdin is empty |
+| `exec_with(argv, opts)` | `result<str, str>` | `exec` with an options object `{stdin: str, cwd: str, env: {str: str}}` (all optional; `env` merges over the parent environment, unknown keys are errors); `cwd` resolves inside the IO root |
+| `path_join(parts)` | `str` | Lexical join (pure, no IO root); `/`-separated output |
+| `path_dirname(path)` | `str` | Parent directory (`""` when none) |
+| `path_basename(path)` | `str` | Final component (`""` for root/empty) |
+| `path_ext(path)` | `str` | Extension without dot (`""` when none) |
+| `path_with_ext(path, ext)` | `str` | Replace/add extension (`""` removes it; leading dot optional) |
+| `glob(pattern)` | `result<vec<str>, str>` | `*`/`?` per segment, `**` any depth; sorted relative or absolute paths in the pattern's style; symlinked dirs not descended |
+| `now_iso()` | `str` | Current UTC time as `YYYY-MM-DDTHH:MM:SS.sssZ` |
+| `format_iso(ms)` | `str` | Epoch milliseconds formatted like `now_iso()` |
+| `parse_iso(text)` | `option<int>` | Parse ISO 8601 (`YYYY-MM-DDTHH:MM[:SS[.fff]](Z\|±HH:MM)`) to epoch ms; `none` when invalid; missing zone means UTC |
+
+When the host sets an IO root directory, every filesystem path above is
+resolved inside it (lexically normalised; escapes are errors, and
+existence checks outside the root read as absent; `temp_dir`/`temp_file`
+are created under the root). `which` is PATH metadata lookup and may
+return a host path outside the root, although file operations on that
+path are still resolved against the root. There is deliberately
+no `set_env`: scripts cannot mutate the host's environment.
+
+An opt-in _terminal_ host library exists behind the `terminal`
+Cargo feature (`register_terminal_fns`; default builds link no
+terminal crate). It registers `term_enter()` / `term_leave()`
+(`result<void, str>`; raw mode + alternate screen + hidden cursor,
+and the inverse restore), `term_clear()` (`result<void, str>`),
+`term_at(x, y, text)` (`result<void, str>`),
+`term_size()` (`result<vec<int>, str>`, `[cols, rows]`), and
+`key_in(timeout_ms)` (`option<str>`; key names such as `"w"`,
+`"up"`, `"enter"`, `"esc"`, `"ctrl-c"`, `none` on timeout). Scripts
+must call `term_leave()` on every exit path. Two ready-made select
+menus are included: `menu(title, items)` (`option<str>`) picks one
+item and `menu_multi(title, items)` (`option<vec<str>>`) toggles
+items with SPACE and confirms with Enter; arrows/j/k move, and
+q/esc/ctrl-c cancels to `none`.
+
+Editors always know this standard IO surface: the language server
+generates it from the same registry the `ntek` CLI registers, so it
+cannot drift. Host-_specific_ signatures (beyond the standard IO set)
+come from a `ntek-lsp.json` manifest (searched upward from the edited file)
+and/or editor `initializationOptions`, each optionally carrying a
+`hostFunctionsCommand` whose stdout is a declarations array (see
+Section 15); later declarations win name collisions. Hosts generate
+that array from their actual registry (`Engine::host_signatures`); the
+`ntek` CLI prints its IO declarations via `ntek dump-hosts`.
+
 ## 12. Scope and name resolution
 
--   Variables declared inside a block are scoped to that block.
--   Function parameters are scoped to the function body.
--   Inner scopes MAY shadow outer variables.
--   A variable MUST be declared before it is referenced.
--   Duplicate declarations in the same scope MUST produce a compile-time
-    error.
--   A function's local variables MUST NOT be accessible outside that
-    function. Top-level variables ARE visible (and, if `let`, mutable)
-    inside functions.
--   Loop variables are scoped to the loop body and are immutable.
+- Variables declared inside a block are scoped to that block.
+- Function parameters are scoped to the function body.
+- Inner scopes MAY shadow outer variables.
+- A variable MUST be declared before it is referenced.
+- Duplicate declarations in the same scope MUST produce a compile-time
+  error.
+- A function's local variables MUST NOT be accessible outside that
+  function. Top-level variables ARE visible (and, if `let`, mutable)
+  inside functions.
+- Loop variables are scoped to the loop body and are immutable.
 
 Modules: `import another;` loads `another.ntek`, and
 `import utils::strings;` loads `utils/strings.ntek`, resolved from the
-directory of the script being run (or a host-provided loader). An
-imported file MAY contain only `import`, `fn`, `json`, `enum`, `let`,
+directory of the script being run, falling back to the per-user global
+module directory (`%APPDATA%\ntek\` on Windows, `$XDG_CONFIG_HOME/ntek`
+or `~/.config/ntek` elsewhere; `$NTEK_MODULE_DIR` overrides the
+location) — so a personal library (`import fancylib;`) is importable
+from any script. Host-provided loaders (an embedding app's own module
+resolution, e.g. QuickRestore's) are unaffected by the global directory.
+Imports merge into the one shared namespace (there are no qualified
+calls). An imported file MAY contain only `import`, `fn`, `json`,
+`enum`, `let`,
 and `const` declarations. Everything a module declares joins one
 shared namespace; each file is loaded once, and declaring the same
 name twice is an error reported at the second declaration. Errors
@@ -784,23 +1013,26 @@ inside a module are reported with that module's name and location.
 
 The interpreter MUST validate:
 
--   Variable declarations and assignments.
--   Function argument counts and types, including defaults.
--   Function return types and return paths.
--   Object construction and field access.
--   Vector element types and indexing expressions.
--   Boolean conditions.
--   Operator operand compatibility.
--   `if let` pattern compatibility.
--   Type conversions.
--   Method existence, argument counts, and mutability of the receiver.
--   `print`/`format` placeholder counts and embedded paths.
--   `match` exhaustiveness and arm type compatibility.
--   Enum variants, and the `<Type>` argument of `decode`/`deserialize`.
--   Imports, and duplicate declarations across modules.
+- Variable declarations and assignments.
+- Function argument counts and types, including defaults.
+- Function return types and return paths.
+- Object construction and field access.
+- Vector element types and indexing expressions.
+- Boolean conditions.
+- Operator operand compatibility.
+- `if let` pattern compatibility.
+- Type conversions.
+- Method existence, argument counts, and mutability of the receiver.
+- `print`/`format` placeholder counts and embedded paths.
+- `match` exhaustiveness and arm type compatibility.
+- Enum variants, and the `<Type>` argument of `decode`/`deserialize`.
+- Imports, and duplicate declarations across modules.
 
 Type errors MUST be reported before program execution begins; nothing
-runs if type checking fails. The checker reports the first error only.
+runs if type checking fails. Compilation reports the first error
+only (recovery is per top-level declaration: editors and
+`ntek check` collect one error per broken declaration and report
+them all; errors within a declaration still stop at the first).
 
 The only implicit conversion is `int` to `float` (not inside generic
 types). A `json` slot accepts any value; per-field guarantees for
@@ -812,15 +1044,15 @@ The interpreter MUST avoid undefined behavior.
 
 Runtime errors include:
 
--   Out-of-range vector or JSON-array indexing.
--   Division by zero and integer overflow.
--   Missing fields in dynamic JSON, and invalid field/index access on
-    a `json` value of the wrong kind.
--   Calling a method on a value of the wrong kind (reachable through
-    dynamic `json`).
--   Call-stack overflow, and exceeding an execution limit (Section 14.1).
--   Calling a function with invalid runtime values through host-provided
-    APIs.
+- Out-of-range vector or JSON-array indexing.
+- Division by zero and integer overflow.
+- Missing fields in dynamic JSON, and invalid field/index access on
+  a `json` value of the wrong kind.
+- Calling a method on a value of the wrong kind (reachable through
+  dynamic `json`).
+- Call-stack overflow, and exceeding an execution limit (Section 14.1).
+- Calling a function with invalid runtime values through host-provided
+  APIs.
 
 Errors MUST include source location information (file, line, and
 column, rendered with a caret under the offending span). Errors are
@@ -833,17 +1065,19 @@ Every engine runs scripts under configurable `Limits`. A script that
 exceeds a limit stops with a runtime error instead of hanging or
 exhausting memory:
 
-  Limit               Default        Untrusted preset
-  ------------------- -------------- ------------------
-  `max_steps`         10,000,000     1,000,000
-  `max_duration`      (none)         1 s
-  `max_call_depth`    128            64
-  `max_string_len`    16 MiB         256 KiB
-  `max_collection_len` 1,000,000     10,000
-  `max_value_depth`   64             32
-  `max_output_bytes`  16 MiB         64 KiB
-  `max_source_len`    4 MiB          256 KiB
-  `max_nesting`       200            100
+Limit Default Untrusted preset
+
+---
+
+`max_steps` 10,000,000 1,000,000
+`max_duration` (none) 1 s
+`max_call_depth` 128 64
+`max_string_len` 16 MiB 256 KiB
+`max_collection_len` 1,000,000 10,000
+`max_value_depth` 64 32
+`max_output_bytes` 16 MiB 64 KiB
+`max_source_len` 4 MiB 256 KiB
+`max_nesting` 200 100
 
 The budgets are per run/call. In addition, JSON text is parsed with a
 depth limit, and hostile nesting in source text is a parse error, not
@@ -859,18 +1093,25 @@ The language is designed to be embedded in Rust applications.
 
 The host API (`Engine`) supports:
 
--   Registering Rust functions as script-callable functions
-    (`register_fn`, arity 0–4), taking/returning `i64`, `f64`, `bool`,
-    `String`, `Vec<T>`, `Option<T>`, `Result<T, E>`,
-    `HashMap<String, T>`, `BTreeMap<String, T>`, and `json` values.
--   Compiling source (`compile`), running it (`run`), and calling a
-    compiled script function from Rust (`call_fn`), including
-    file-based variants (`compile_file`/`run_file`) that resolve
-    `import`s from disk; in-memory scripts use a module loader.
--   Passing values between Rust and the interpreter (`Value`,
-    `Value::from_json`, `value.to_json()`), including whole JSON trees.
--   Setting execution `Limits`, and receiving printed output lines.
--   Receiving structured lex/parse/type/runtime errors (`ntek::Error`).
+- Registering Rust functions as script-callable functions
+  (`register_fn`, arity 0–4), taking/returning `i64`, `f64`, `bool`,
+  `String`, `Vec<T>`, `Option<T>`, `Result<T, E>`,
+  `HashMap<String, T>`, `BTreeMap<String, T>`, and `json` values.
+- Compiling source (`compile`), running it (`run`), and calling a
+  compiled script function from Rust (`call_fn`), including
+  file-based variants (`compile_file`/`run_file`) that resolve
+  `import`s from disk; in-memory scripts use a module loader.
+- Passing values between Rust and the interpreter (`Value`,
+  `Value::from_json`, `value.to_json()`), including whole JSON trees.
+- Setting execution `Limits`, and receiving printed output lines.
+- Cooperative cancellation of long-running evaluations beyond the
+  step/time limits: `engine.abort_handle()` returns a shareable
+  token; `abort()` makes running evaluations fail at their next
+  interpreter tick with a "cancelled by host" runtime error
+  (sticky until `reset()`; per-engine, so a shared engine's
+  concurrent runs cancel together; a host function blocked in its
+  own work is not interrupted mid-call).
+- Receiving structured lex/parse/type/runtime errors (`ntek::Error`).
 
 Host functions MUST declare their parameter and return types (inferred
 from the Rust closure signature). Host-provided values MUST be checked
@@ -888,7 +1129,7 @@ The following grammar defines the core syntax of the language as
 implemented. It is intentionally limited to the features specified
 above.
 
-``` ebnf
+```ebnf
 program          = { declaration | statement } ;
 
 declaration      = variable_decl
@@ -920,6 +1161,7 @@ parameter        = identifier ":" type [ "=" expression ] ;
 
 type             = primitive_type
                  | generic_type
+                 | function_type
                  | identifier ;
 
 primitive_type   = "int" | "float" | "bool" | "str"
@@ -929,9 +1171,13 @@ generic_type     = "vec" "<" type ">"
                  | "option" "<" type ">"
                  | "result" "<" type "," type ">" ;
 
+function_type    = "fn" "(" [ type { "," type } ] ")" "->" type ;
+
 statement        = variable_decl
                  | expression_stmt
                  | return_stmt
+                 | break_stmt
+                 | continue_stmt
                  | if_stmt
                  | while_stmt
                  | for_stmt
@@ -942,6 +1188,10 @@ expression_stmt = expression ";" ;
 
 return_stmt      = "return" [ expression ] ";" ;
 
+break_stmt       = "break" ";" ;
+
+continue_stmt    = "continue" ";" ;
+
 if_stmt          = "if" expression block
                    [ "else" ( block | if_stmt ) ]
                  | "if" "let" pattern "=" expression block
@@ -950,7 +1200,7 @@ if_stmt          = "if" expression block
 pattern          = pattern_alt { "|" pattern_alt } ;
 
 pattern_alt      = identifier
-                 | "_" 
+                 | "_"
                  | identifier "::" identifier
                  | integer_literal
                  | "-" integer_literal
@@ -1003,13 +1253,14 @@ additive         = multiplicative { ( "+" | "-" ) multiplicative } ;
 
 multiplicative   = unary { ( "*" | "/" | "%" ) unary } ;
 
-unary            = ( "!" | "-" ) unary
+unary            = ( "!" | "-" | "try" ) unary
                  | postfix ;
 
 postfix          = primary
                    { "(" [ arguments ] ")"
                    | "[" expression "]"
-                   | "." identifier } ;
+                   | "." identifier
+                   | "?" } ;
 
 arguments        = expression { "," expression } ;
 
@@ -1024,7 +1275,18 @@ primary          = integer_literal
                  | array_literal
                  | object_literal
                  | match_expr
-                 | decode_expr ;
+                 | lambda_expr
+                 | decode_expr
+                 | ( "ok" | "err" | "some" ) "(" expression ")" ;
+
+lambda_expr      = "|" [ lambda_params ] "|" lambda_body
+                 | "||" lambda_body ;
+
+lambda_params    = lambda_param { "," lambda_param } ;
+
+lambda_param     = identifier [ ":" type ] ;
+
+lambda_body      = block | binary_expr ;
 
 decode_expr      = ( "decode" | "deserialize" ) "<" type ">"
                    "(" expression ")" ;
@@ -1089,34 +1351,34 @@ satisfy these requirements:
 
 The following features are not part of the language:
 
--   Classes and inheritance.
--   Interfaces and traits.
--   Closures and anonymous functions; nested functions are rejected by
-    the checker (`fn`/`json`/`enum` are top-level only).
--   Async/await and concurrency.
--   Generators and coroutines.
--   Named function arguments.
--   Variadic function parameters.
--   Interpolation inside plain `"..."`/`'...'` strings (backtick
-    templates and `print`/`format` literals interpolate; see Sections
-    8.2 and 11.1), nested backtick templates inside an interpolation,
-    and `some(..)`/`ok(..)`/`err(..)` constructor expressions (`null`
-    is `none` where an `option<T>` is expected).
--   `break` and `continue`.
--   User-defined operator overloading.
--   Implicit `float`-to-`int` conversion.
--   C-style `for` loops.
--   Exception handling with `try/catch`.
--   Host-defined types usable inside scripts, and multiple type-error
-    diagnostics (the checker reports the first error only).
+- Classes and inheritance.
+- Interfaces and traits.
+- Nested named function declarations (`fn`/`json`/`enum` are
+  top-level only; lambdas are expressions, Section 10.6).
+- Async/await and concurrency.
+- Generators and coroutines.
+- Named function arguments.
+- Variadic function parameters.
+- Interpolation inside plain `"..."`/`'...'` strings (backtick
+  templates and `print`/`format` literals interpolate; see Sections
+  8.2 and 11.1), and nested backtick templates inside an interpolation
+  (`null` is `none` where an `option<T>` is expected).
+- User-defined operator overloading.
+- Implicit `float`-to-`int` conversion.
+- C-style `for` loops.
+- `try/catch` statements (the `try` _expression_ of Section 10.6 is the
+  error catcher; there is no catch block), and regular-expression
+  engines (the Lua-style patterns of Section 8.3 cover core matching;
+  a regex engine belongs in a host-registered library).
+- Host-defined types usable inside scripts.
 
 These features should not be added implicitly by an implementation
 claiming compatibility with this specification.
 
 ## 19. Canonical examples
 
-``` rust
-const APP_NAME: str = "PhotoCraft";
+```rust
+const APP_NAME: str = "Ntek";
 
 json Person = {
     name: str,

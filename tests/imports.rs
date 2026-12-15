@@ -1,8 +1,7 @@
 mod common;
 
-use std::cell::RefCell;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use common::{lines, run_with};
 use ntek::{Engine, ErrorKind};
@@ -138,12 +137,12 @@ fn import_works_with_files_next_to_the_script() {
     write("bad.ntek", "fn f(): int { return \"x\"; }\n");
     write("ghost_main.ntek", "import ghost;\n");
 
-    let out = Rc::new(RefCell::new(Vec::<String>::new()));
-    let sink = Rc::clone(&out);
+    let out = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&out);
     let mut engine = Engine::new();
-    engine.on_print(move |line| sink.borrow_mut().push(line.to_string()));
+    engine.on_print(move |line| sink.lock().unwrap().push(line.to_string()));
     engine.run_file(&dir.join("main.ntek")).unwrap();
-    assert_eq!(*out.borrow(), ["8 util"]);
+    assert_eq!(*out.lock().unwrap(), ["8 util"]);
 
     let e = engine.compile_file(&dir.join("bad_main.ntek")).unwrap_err();
     assert_eq!(e.module.as_ref().map(|m| m.0.as_str()), Some("bad"));
@@ -159,6 +158,38 @@ fn import_works_with_files_next_to_the_script() {
     assert!(e.message.contains("cannot read"), "{e}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn global_module_dir_is_the_fallback_after_the_script_dir() {
+    let base = std::env::temp_dir().join(format!("ntek-global-test-{}", std::process::id()));
+    let script_dir = base.join("scripts");
+    let global_dir = base.join("global");
+    std::fs::create_dir_all(&script_dir).unwrap();
+    std::fs::create_dir_all(&global_dir).unwrap();
+
+    let write = |dir: &PathBuf, name: &str, text: &str| {
+        std::fs::write(dir.join(name), text).unwrap()
+    };
+    write(&global_dir, "globonly.ntek", "fn glob_val(): int { return 7; }\n");
+    write(&script_dir, "shadow.ntek", "fn shadow_val(): int { return 1; }\n");
+    write(&global_dir, "shadow.ntek", "fn shadow_val(): int { return 2; }\n");
+    write(
+        &script_dir,
+        "main.ntek",
+        "import globonly;\nimport shadow;\nprint(\"{} {}\", glob_val(), shadow_val());\n",
+    );
+
+    let out = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&out);
+    let mut engine = Engine::new();
+    engine.set_module_fallback_dirs(vec![global_dir]);
+    engine.on_print(move |line| sink.lock().unwrap().push(line.to_string()));
+    engine.run_file(&script_dir.join("main.ntek")).unwrap();
+    // Global-only module resolves; next-to-script module shadows global.
+    assert_eq!(*out.lock().unwrap(), ["7 1"]);
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]

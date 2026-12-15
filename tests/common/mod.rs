@@ -1,7 +1,6 @@
 #![allow(dead_code)]
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use ntek::{Engine, Error, Value};
 
@@ -18,13 +17,13 @@ pub fn run_with(src: &str, setup: impl FnOnce(&mut Engine) + Send + 'static) -> 
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(move || -> Outcome {
-            let out = Rc::new(RefCell::new(Vec::<String>::new()));
-            let sink = Rc::clone(&out);
+            let out = Arc::new(Mutex::new(Vec::<String>::new()));
+            let sink = Arc::clone(&out);
             let mut engine = Engine::new();
-            engine.on_print(move |line| sink.borrow_mut().push(line.to_string()));
+            engine.on_print(move |line| sink.lock().unwrap().push(line.to_string()));
             setup(&mut engine);
             let value = engine.run(&src)?;
-            let lines = out.borrow().clone();
+            let lines = out.lock().unwrap().clone();
             Ok((value, lines))
         })
         .expect("failed to spawn interpreter thread")

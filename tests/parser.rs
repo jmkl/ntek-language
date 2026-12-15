@@ -26,9 +26,9 @@ fn err_message(src: &str) -> String {
 #[test]
 fn spec_canonical_example_parses() {
     let p = ok(include_str!("../examples/spec_example.ntek"));
-    // const, 2 top-level lets, 2 json decls, enum, 12 fns, and the
-    // trailing `main();`
-    assert_eq!(p.items.len(), 19);
+    // const, 2 top-level lets, 2 json decls, enum, 13 fns, the trailing
+    // `main();`, and the closing closures/`?` demo section (10 items).
+    assert_eq!(p.items.len(), 29);
 }
 
 #[test]

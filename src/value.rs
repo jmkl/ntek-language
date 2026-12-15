@@ -7,7 +7,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
+use crate::ast::LambdaBody;
 use crate::types::Type;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +30,19 @@ pub enum Value {
     Type(Type),
     /// A value of a user `enum`: (enum name, variant name).
     Enum(String, String),
+    /// A lambda closure: code plus the bindings it captured by value.
+    Function(Arc<Closure>),
+}
+
+/// A lambda's code and captured environment (by value, snapshot at
+/// creation). Parameter types and return type are the checker's
+/// resolved signature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Closure {
+    pub params: Vec<(String, Type)>,
+    pub ret: Type,
+    pub body: LambdaBody,
+    pub captured: Vec<(String, Value, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -80,6 +95,10 @@ impl Value {
             Value::Result(Err(e)) => Type::Result(Box::new(Type::Json), Box::new(e.type_of())),
             Value::Type(_) => Type::Descriptor,
             Value::Enum(name, _) => Type::Enum(name.clone()),
+            Value::Function(c) => Type::Function(
+                c.params.iter().map(|(_, t)| t.clone()).collect(),
+                Box::new(c.ret.clone()),
+            ),
         }
     }
 }
@@ -131,6 +150,7 @@ impl fmt::Display for Value {
             Value::Result(Err(e)) => write!(f, "err({e})"),
             Value::Type(t) => write!(f, "{t}"),
             Value::Enum(_, variant) => f.write_str(variant),
+            Value::Function(_) => f.write_str("<fn>"),
         }
     }
 }

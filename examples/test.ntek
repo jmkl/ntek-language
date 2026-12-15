@@ -1,13 +1,13 @@
-fn fibonaci(n:int):vec<int>{
-    let result = [0,1];
+fn fibonaci(n: int): vec<int> {
+    let result = [0, 1];
     for i in 2..n {
-        let next = result[i-1] + result[i-2];
+        let next = result[i - 1] + result[i - 2];
         result.push(next);
     }
     return result;
 }
 
-fn print_me(){
+fn print_me() {
     for i in 0..500 {
         print("counting: {}", i);
     }
@@ -16,7 +16,10 @@ fn print_me(){
     function something(){
         console.log(${data})
     }`;
-    print("{}",fibonaci(30));
+    print("{}", fibonaci(30));
     print(test);
 }
-print_me();
+
+let e = exec( ["git", "status"]);
+print("hello {}", e);
+// print_me();

@@ -9,6 +9,7 @@
 //! - Everything that can grow a string or a collection checks [`Limits`]
 //!   *before* allocating.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 
 use crate::error::{Error, Result};
@@ -67,6 +68,364 @@ pub(crate) fn values_equal(l: &Value, r: &Value) -> bool {
     }
 }
 
+// ---- Lua-style patterns ----------------------------------------------------
+//
+// A deliberately small subset of Lua patterns (no backreferences, no
+// balanced-match/frontier): literals, `.`, `%a %c %d %l %p %s %u %w %x %z`
+// classes (uppercase = negation), `[...]` sets with ranges, `^`/`$`
+// anchors, `(...)` captures, and greedy/lazy quantifiers `* + - ?`.
+// Matching is a backtracking search over chars with a step cap.
+
+#[derive(Clone)]
+enum PatToken {
+    Char(char),
+    Any,
+    Class(char),
+    Set {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+        classes: Vec<char>,
+    },
+    CaptureStart(usize),
+    CaptureEnd(usize),
+    AnchorStart,
+    AnchorEnd,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Quant {
+    One,
+    Opt,
+    Star,
+    Plus,
+    Lazy,
+}
+
+struct PatAtom {
+    token: PatToken,
+    quant: Quant,
+}
+
+fn class_code(c: char) -> std::result::Result<char, String> {
+    let lower = c.to_ascii_lowercase();
+    if "acdlnpsuwxz".contains(lower) {
+        Ok(c)
+    } else {
+        Err(format!("invalid pattern class `%{c}`"))
+    }
+}
+
+fn parse_pattern(pattern: &str) -> std::result::Result<(Vec<PatAtom>, usize), String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut atoms: Vec<PatAtom> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut ncaps = 0usize;
+    // A quantifier char applies to the preceding atom when there is one
+    // and it takes no quantifier yet; otherwise it is a literal (Lua-style).
+    fn apply_quant(atoms: &mut Vec<PatAtom>, q: Quant, literal: char) {
+        let quantifiable = matches!(
+            atoms.last(),
+            Some(atom)
+                if atom.quant == Quant::One
+                    && matches!(
+                        atom.token,
+                        PatToken::Char(_)
+                            | PatToken::Any
+                            | PatToken::Class(_)
+                            | PatToken::Set { .. }
+                    )
+        );
+        if quantifiable {
+            atoms.last_mut().unwrap().quant = q;
+        } else {
+            atoms.push(PatAtom { token: PatToken::Char(literal), quant: Quant::One });
+        }
+    }
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '(' => {
+                atoms.push(PatAtom { token: PatToken::CaptureStart(ncaps), quant: Quant::One });
+                open.push(ncaps);
+                ncaps += 1;
+                i += 1;
+            }
+            ')' => {
+                let Some(idx) = open.pop() else {
+                    return Err("unbalanced `)` in pattern".to_string());
+                };
+                atoms.push(PatAtom { token: PatToken::CaptureEnd(idx), quant: Quant::One });
+                i += 1;
+            }
+            '[' => {
+                i += 1;
+                let negated = if chars.get(i) == Some(&'^') {
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+                let mut ranges: Vec<(char, char)> = Vec::new();
+                let mut classes: Vec<char> = Vec::new();
+                let mut first = true;
+                loop {
+                    let Some(&ch) = chars.get(i) else {
+                        return Err("missing `]` in character set".to_string());
+                    };
+                    if ch == ']' && !first {
+                        i += 1;
+                        break;
+                    }
+                    first = false;
+                    if ch == '%' {
+                        let code = *chars
+                            .get(i + 1)
+                            .ok_or_else(|| "trailing `%` in character set".to_string())?;
+                        if code.is_ascii_alphanumeric() {
+                            classes.push(class_code(code)?);
+                        } else {
+                            ranges.push((code, code));
+                        }
+                        i += 2;
+                    } else if chars.get(i + 1) == Some(&'-')
+                        && chars.get(i + 2).is_some_and(|n| *n != ']')
+                    {
+                        ranges.push((ch, chars[i + 2]));
+                        i += 3;
+                    } else {
+                        ranges.push((ch, ch));
+                        i += 1;
+                    }
+                }
+                atoms.push(PatAtom {
+                    token: PatToken::Set { negated, ranges, classes },
+                    quant: Quant::One,
+                });
+            }
+            '%' => {
+                let code = *chars
+                    .get(i + 1)
+                    .ok_or_else(|| "trailing `%` in pattern".to_string())?;
+                if code.is_ascii_alphanumeric() {
+                    atoms.push(PatAtom { token: PatToken::Class(class_code(code)?), quant: Quant::One });
+                } else {
+                    atoms.push(PatAtom { token: PatToken::Char(code), quant: Quant::One });
+                }
+                i += 2;
+            }
+            '.' => {
+                atoms.push(PatAtom { token: PatToken::Any, quant: Quant::One });
+                i += 1;
+            }
+            '*' => {
+                apply_quant(&mut atoms, Quant::Star, '*');
+                i += 1;
+            }
+            '+' => {
+                apply_quant(&mut atoms, Quant::Plus, '+');
+                i += 1;
+            }
+            '-' => {
+                apply_quant(&mut atoms, Quant::Lazy, '-');
+                i += 1;
+            }
+            '?' => {
+                apply_quant(&mut atoms, Quant::Opt, '?');
+                i += 1;
+            }
+            '^' if i == 0 => {
+                atoms.push(PatAtom { token: PatToken::AnchorStart, quant: Quant::One });
+                i += 1;
+            }
+            '$' if i == chars.len() - 1 => {
+                atoms.push(PatAtom { token: PatToken::AnchorEnd, quant: Quant::One });
+                i += 1;
+            }
+            _ => {
+                atoms.push(PatAtom { token: PatToken::Char(c), quant: Quant::One });
+                i += 1;
+            }
+        }
+    }
+    if !open.is_empty() {
+        return Err("unclosed capture in pattern".to_string());
+    }
+    Ok((atoms, ncaps))
+}
+
+fn class_matches(code: char, c: char) -> bool {
+    let (lower, negated) = if code.is_ascii_uppercase() {
+        (code.to_ascii_lowercase(), true)
+    } else {
+        (code, false)
+    };
+    let m = match lower {
+        'a' => c.is_alphabetic(),
+        'c' => c.is_control(),
+        'd' => c.is_ascii_digit(),
+        'l' => c.is_lowercase(),
+        'p' => c.is_ascii_punctuation(),
+        's' => c.is_whitespace(),
+        'u' => c.is_uppercase(),
+        'w' => c.is_alphanumeric(),
+        'x' => c.is_ascii_hexdigit(),
+        'z' => c == '\0',
+        _ => false,
+    };
+    m != negated
+}
+
+fn token_matches(token: &PatToken, c: char) -> bool {
+    match token {
+        PatToken::Char(ch) => *ch == c,
+        PatToken::Any => true,
+        PatToken::Class(code) => class_matches(*code, c),
+        PatToken::Set { negated, ranges, classes } => {
+            let inside = ranges.iter().any(|(lo, hi)| lo <= &c && &c <= hi)
+                || classes.iter().any(|code| class_matches(*code, c));
+            inside != *negated
+        }
+        _ => false,
+    }
+}
+
+struct PatMatcher<'a> {
+    chars: &'a [char],
+    atoms: &'a [PatAtom],
+    steps: usize,
+    max_steps: usize,
+}
+
+impl<'a> PatMatcher<'a> {
+    fn seq(
+        &mut self,
+        ti: usize,
+        pos: usize,
+        caps: &mut Vec<Option<(usize, usize)>>,
+    ) -> std::result::Result<Option<usize>, String> {
+        self.steps += 1;
+        if self.steps > self.max_steps {
+            return Err("pattern match exceeded step limit".to_string());
+        }
+        if ti == self.atoms.len() {
+            return Ok(Some(pos));
+        }
+        let atom = &self.atoms[ti];
+        match &atom.token {
+            PatToken::AnchorStart => {
+                if pos == 0 {
+                    self.seq(ti + 1, pos, caps)
+                } else {
+                    Ok(None)
+                }
+            }
+            PatToken::AnchorEnd => {
+                if pos == self.chars.len() {
+                    self.seq(ti + 1, pos, caps)
+                } else {
+                    Ok(None)
+                }
+            }
+            PatToken::CaptureStart(idx) => {
+                let saved = caps.clone();
+                caps[*idx] = Some((pos, pos));
+                match self.seq(ti + 1, pos, caps) {
+                    Ok(Some(end)) => Ok(Some(end)),
+                    Ok(None) => {
+                        *caps = saved;
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            PatToken::CaptureEnd(idx) => {
+                let saved = caps.clone();
+                if let Some((start, _)) = caps[*idx] {
+                    caps[*idx] = Some((start, pos));
+                }
+                match self.seq(ti + 1, pos, caps) {
+                    Ok(Some(end)) => Ok(Some(end)),
+                    Ok(None) => {
+                        *caps = saved;
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            token => {
+                let mut run = 0usize;
+                while pos + run < self.chars.len() && token_matches(token, self.chars[pos + run]) {
+                    run += 1;
+                    self.steps += 1;
+                    if self.steps > self.max_steps {
+                        return Err("pattern match exceeded step limit".to_string());
+                    }
+                }
+                let (min, max, greedy) = match atom.quant {
+                    Quant::One => (1, 1usize, true),
+                    Quant::Opt => (0, 1, true),
+                    Quant::Star => (0, run, true),
+                    Quant::Plus => (1, run, true),
+                    Quant::Lazy => (0, run, false),
+                };
+                if run < min {
+                    return Ok(None);
+                }
+                let max_try = max.min(run);
+                let order: Vec<usize> = if greedy {
+                    (min..=max_try).rev().collect()
+                } else {
+                    (min..=max_try).collect()
+                };
+                for k in order {
+                    let saved = caps.clone();
+                    if let Some(end) = self.seq(ti + 1, pos + k, caps)? {
+                        return Ok(Some(end));
+                    }
+                    *caps = saved;
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn pattern_find(
+    chars: &[char],
+    atoms: &[PatAtom],
+    ncaps: usize,
+    max_steps: usize,
+) -> std::result::Result<Option<(usize, usize, Vec<Option<(usize, usize)>>)>, String> {
+    let anchored = matches!(atoms.first().map(|a| &a.token), Some(PatToken::AnchorStart));
+    let mut matcher = PatMatcher { chars, atoms, steps: 0, max_steps };
+    let starts: Vec<usize> = if anchored {
+        vec![0]
+    } else {
+        (0..=chars.len()).collect()
+    };
+    for start in starts {
+        let mut caps = vec![None; ncaps];
+        if let Some(end) = matcher.seq(0, start, &mut caps)? {
+            return Ok(Some((start, end, caps)));
+        }
+    }
+    Ok(None)
+}
+
+fn pattern_match(
+    s: &str,
+    pat: &str,
+    span: Span,
+    limits: &Limits,
+) -> Result<Option<(usize, usize, Vec<Option<(usize, usize)>>)>> {
+    let (atoms, ncaps) = parse_pattern(pat)
+        .map_err(|msg| err(span, format!("invalid pattern `{pat}`: {msg}")))?;
+    let chars: Vec<char> = s.chars().collect();
+    let cap = limits.max_steps.unwrap_or(1_000_000).clamp(1_000, 1_000_000);
+    pattern_find(&chars, &atoms, ncaps, cap as usize).map_err(|msg| err(span, msg))
+}
+
 fn clamp_index(i: i64, len: usize) -> usize {
     i.clamp(0, len as i64) as usize
 }
@@ -82,7 +441,53 @@ fn float_to_int(x: f64, span: Span) -> Result<Value> {
 
 // ---- numeric built-ins ----------------------------------------------------------
 
-/// `abs min max floor ceil round sqrt pow str`
+// ---- pseudo-random numbers -------------------------------------------------
+//
+// A tiny xorshift64* generator with thread-local state (the engine is
+// shared across threads; each thread gets its own stream). Seeded once
+// from the system clock and process id. Deliberately NOT cryptographic
+// and NOT reproducible across runs — enough for games, shuffling, and
+// jitter in scripts, which is all a scripting language needs.
+
+thread_local! {
+    static RNG_STATE: Cell<u64> = Cell::new(rng_seed());
+}
+
+fn rng_seed() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_nanos() as u64) ^ ((d.as_nanos() >> 64) as u64))
+        .unwrap_or(0);
+    let seed = nanos ^ (std::process::id() as u64).wrapping_mul(0x2545_F491_4F6C_DD1D);
+    if seed == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        seed
+    }
+}
+
+fn rng_next_u64() -> u64 {
+    RNG_STATE.with(|s| {
+        let mut x = s.get();
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        s.set(x);
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    })
+}
+
+/// Uniform float in [0, 1).
+pub fn rand_float() -> f64 {
+    (rng_next_u64() >> 11) as f64 * (1.0 / 9_007_199_254_740_992.0)
+}
+
+/// Uniform int in [0, n). Caller guarantees n > 0.
+pub fn rand_int_below(n: i64) -> i64 {
+    ((rng_next_u64() as u128 * n as u128) >> 64) as i64
+}
+
+/// `abs min max floor ceil round sqrt pow sin cos atan2 str`
 pub fn math(name: &str, args: &[Value], span: Span, limits: &Limits) -> Result<Value> {
     let num = |i: usize| -> Result<f64> {
         match args.get(i) {
@@ -143,6 +548,9 @@ pub fn math(name: &str, args: &[Value], span: Span, limits: &Limits) -> Result<V
                 Err(err(span, "`pow` result is not a finite number"))
             }
         }
+        "sin" => Ok(Value::Float(num(0)?.sin())),
+        "cos" => Ok(Value::Float(num(0)?.cos())),
+        "atan2" => Ok(Value::Float(num(0)?.atan2(num(1)?))),
         "str" => match args.first() {
             Some(Value::Str(s)) => Ok(Value::Str(s.clone())),
             Some(v) => {
@@ -263,6 +671,45 @@ pub fn call_method(
             Ok(x) if x.is_finite() => some(Value::Float(x)),
             _ => none(),
         }),
+        (Value::Str(s), "find_pat") => {
+            Ok(match pattern_match(s, arg_str(0)?, span, limits)? {
+                Some((start, _, _)) => some(Value::Int(start as i64)),
+                None => none(),
+            })
+        }
+        (Value::Str(s), "match_pat") => {
+            Ok(match pattern_match(s, arg_str(0)?, span, limits)? {
+                Some((start, end, _)) => {
+                    some(Value::Str(s.chars().skip(start).take(end - start).collect()))
+                }
+                None => none(),
+            })
+        }
+        (Value::Str(s), "captures") => {
+            let chars: Vec<char> = s.chars().collect();
+            Ok(match pattern_match(s, arg_str(0)?, span, limits)? {
+                Some((start, end, caps)) => {
+                    if caps.is_empty() {
+                        Value::Vec(vec![Value::Str(chars[start..end].iter().collect())])
+                    } else {
+                        Value::Vec(
+                            caps.iter()
+                                .map(|c| match c {
+                                    Some((a, b)) => {
+                                        Value::Str(chars[*a..*b].iter().collect())
+                                    }
+                                    None => Value::Str(String::new()),
+                                })
+                                .collect(),
+                        )
+                    }
+                }
+                None => Value::Vec(Vec::new()),
+            })
+        }
+        (Value::Str(s), "matches") => Ok(Value::Bool(
+            pattern_match(s, arg_str(0)?, span, limits)?.is_some(),
+        )),
 
         // ---- vec (typed vectors and json arrays)
         (Value::Vec(items), "len") => Ok(Value::Int(items.len() as i64)),

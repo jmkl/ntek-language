@@ -1,0 +1,21 @@
+/* Bigger base text for comfortable reading: mdBook's default root is
+   62.5% (1rem = 10px, body text 1.6rem = 16px). 75% makes 1rem = 12px,
+   so body text becomes ~19px and everything rem-based (sidebar, code)
+   scales up proportionally. */
+/* Scale the entire book proportionally (default is 62.5%, where 1rem = 10px) */
+:root {
+    font-size: 70%;
+}
+
+/* Or target specific elements individually */
+body {
+    font-size: 1.7rem; /* Default is 1.6rem */
+}
+
+code {
+    font-size: 0.95em; /* Default is 0.875em */
+}
+
+.sidebar {
+    font-size: 0.95em; /* Default is 0.875em */
+}

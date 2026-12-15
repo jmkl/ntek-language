@@ -369,10 +369,579 @@ fn calling_script_functions_from_rust() {
 #[test]
 fn the_spec_example_runs() {
     let out = lines(include_str!("../examples/spec_example.ntek"));
-    assert_eq!(out.len(), 101);
+    assert_eq!(out.len(), 110);
     assert_eq!(out[0], "Hello, John");
     assert_eq!(out[1], "Welcome, John");
     assert!(out.contains(&"Index: 0".to_string()));
     assert!(out.contains(&"Index: 2".to_string()));
-    assert_eq!(out[100], "done: PhotoCraft after 2 bumps, status adult");
+    assert_eq!(out[100], "done: Ntek after 2 bumps, status adult");
+    assert_eq!(out[101], "loop: 1");
+    assert_eq!(out[102], "loop: 2");
+    assert_eq!(out[103], "loop: 4");
+    assert_eq!(out[104], "mapped: [101, 102, 103]");
+    assert_eq!(out[105], "filtered: [2, 4]");
+    assert_eq!(out[106], "folded: 6");
+    assert_eq!(out[107], "sorted: [[\"a\", \"bb\", \"ccc\"]]");
+    assert_eq!(out[108], "loaded: ok({\"port\": 8080})");
+    assert!(
+        out[109].starts_with("load failed: invalid JSON"),
+        "{}",
+        out[109]
+    );
+}
+
+#[test]
+fn question_mark_propagates_result_errors() {
+    let setup = |e: &mut Engine| {
+        e.register_fn("risk", |b: i64| -> Result<i64, String> {
+            if b == 0 {
+                Err("zero".to_string())
+            } else {
+                Ok(100 / b)
+            }
+        });
+    };
+    let src = |tail: &str| {
+        format!(
+            "fn calc(a: int, b: int): result<int, str> {{ let q: int = risk(b)?; return q + a; }} {tail}"
+        )
+    };
+    let (v, _) = run_with(&src("return calc(1, 2);"), setup).unwrap();
+    assert_eq!(v, Value::Result(Ok(Box::new(Value::Int(51)))));
+    let (v, _) = run_with(&src("return calc(1, 0);"), setup).unwrap();
+    assert_eq!(v, Value::Result(Err(Box::new(Value::Str("zero".into())))));
+}
+
+#[test]
+fn question_mark_propagates_none() {
+    let setup = |e: &mut Engine| {
+        e.register_fn("maybe", |b: i64| -> Option<i64> {
+            if b > 0 { Some(b * 10) } else { None }
+        });
+    };
+    let src = |tail: &str| {
+        format!("fn get(b: int): option<int> {{ let x: int = maybe(b)?; return x + 1; }} {tail}")
+    };
+    let (v, _) = run_with(&src("return get(3);"), setup).unwrap();
+    assert_eq!(v, Value::Option(Some(Box::new(Value::Int(31)))));
+    let (v, _) = run_with(&src("return get(0);"), setup).unwrap();
+    assert_eq!(v, Value::Option(None));
+}
+
+#[test]
+fn question_mark_on_json_parse() {
+    let src = "fn load(s: str): result<json, str> { let v: json = json_parse(s)?; return v; }";
+    let (v, _) = run(&format!("{src} return load({});", r#""{\"a\":1}""#)).unwrap();
+    assert_eq!(
+        v,
+        Value::Result(Ok(Box::new(Value::from_json(r#"{"a":1}"#).unwrap())))
+    );
+    let (v, _) = run(&format!("{src} return load(\"nope\");")).unwrap();
+    match v {
+        Value::Result(Err(m)) => {
+            assert!(
+                matches!(*m, Value::Str(ref s) if s.contains("invalid JSON")),
+                "{m:?}"
+            )
+        }
+        other => panic!("expected Err result, got {other:?}"),
+    }
+}
+
+#[test]
+fn ternary_still_parses_next_to_question_mark() {
+    let (v, _) = run("let x: int = true ? 1 : 2; return x;").unwrap();
+    assert_eq!(v, Value::Int(1));
+    let (v, _) = run("fn f(b: bool): int { return b ? 10 : 20; } return f(false);").unwrap();
+    assert_eq!(v, Value::Int(20));
+}
+
+#[test]
+fn question_mark_checker_errors() {
+    // Top level: no enclosing result/option function.
+    let e = run("let x = json_parse(\"{}\")?;").unwrap_err();
+    assert!(e.message.contains("can only be used inside"), "{e}");
+
+    // Enclosing function returns a plain value.
+    let e = run("fn f(): int { return json_parse(\"{}\")?; } return f();").unwrap_err();
+    assert!(e.message.contains("cannot use `?`"), "{e}");
+
+    // Error type mismatch between operand and function return.
+    let setup = |e: &mut Engine| {
+        e.register_fn("risk", |b: i64| -> Result<i64, String> { Ok(b) });
+    };
+    let e = run_with(
+        "fn f(): result<int, int> { let x: int = risk(1)?; return x; } return f();",
+        setup,
+    )
+    .unwrap_err();
+    assert!(e.message.contains("does not match"), "{e}");
+}
+
+#[test]
+fn question_mark_before_loop_brace_parses_as_postfix() {
+    let setup = |e: &mut Engine| {
+        e.register_fn("items", || -> Result<Vec<String>, String> {
+            Ok(vec!["a".into(), "b".into()])
+        });
+    };
+    let (v, lines) = run_with(
+        r#"
+        fn go(): result<bool, str> {
+            for name in items()? {
+                let src: str = name;
+                print("{}", src);
+            }
+            return true;
+        }
+        return go();
+        "#,
+        setup,
+    )
+    .unwrap();
+    assert_eq!(v, Value::Result(Ok(Box::new(Value::Bool(true)))));
+    assert_eq!(lines, ["a", "b"]);
+}
+
+#[test]
+fn break_and_continue_in_loops() {
+    // while + break
+    let (v, _) = run(
+        "let i: int = 0; let total: int = 0; while true { i += 1; if i > 3 { break; } total += i; } return total;",
+    )
+    .unwrap();
+    assert_eq!(v, Value::Int(6));
+
+    // for + continue (skip evens)
+    let (v, _) = run(
+        "let total: int = 0; for i in 1..6 { if i % 2 == 0 { continue; } total += i; } return total;",
+    )
+    .unwrap();
+    assert_eq!(v, Value::Int(9));
+
+    // foreach + break
+    let (v, _) = run(
+        "let seen: str = \"\"; for x in [\"a\", \"b\", \"c\"] { if x == \"b\" { break; } seen += x; } return seen;",
+    )
+    .unwrap();
+    assert_eq!(v, Value::Str("a".into()));
+
+    // nested loops: break exits only the inner loop
+    let (v, _) = run(
+        "let count: int = 0; for i in 1..4 { for j in 1..4 { if j == 2 { break; } count += 1; } } return count;",
+    )
+    .unwrap();
+    assert_eq!(v, Value::Int(3));
+
+    // break inside a match arm inside a loop exits the loop
+    let (v, _) = run(
+        "enum S { Go, Stop } let total: int = 0; for i in 1..10 { let s: S = i == 3 ? S::Stop : S::Go; match s { S::Stop => { break; } S::Go => { total += i; } } } return total;",
+    )
+    .unwrap();
+    assert_eq!(v, Value::Int(3));
+}
+
+#[test]
+fn break_outside_loop_is_a_type_error() {
+    let e = run("break;").unwrap_err();
+    assert!(
+        e.message.contains("`break` can only be used inside a loop"),
+        "{e}"
+    );
+    let e = run("fn f() { continue; } return 1;").unwrap_err();
+    assert!(
+        e.message
+            .contains("`continue` can only be used inside a loop"),
+        "{e}"
+    );
+    // A fn called from inside a loop does not inherit the loop.
+    let e = run("fn f() { break; } for i in 1..3 { f(); } return 1;").unwrap_err();
+    assert!(
+        e.message.contains("`break` can only be used inside a loop"),
+        "{e}"
+    );
+}
+
+#[test]
+fn lambda_basics_and_hints() {
+    let (v, _) = run("let f = |x: int| x + 1; return f(41);").unwrap();
+    assert_eq!(v, Value::Int(42));
+
+    // Parameter types inferred from the annotated variable type.
+    let (v, _) = run("let f: fn(int) -> int = |x| x * 2; return f(21);").unwrap();
+    assert_eq!(v, Value::Int(42));
+
+    // Immediately called, and passed to a script function.
+    let (v, _) = run("return (|x: int| x * 3)(14);").unwrap();
+    assert_eq!(v, Value::Int(42));
+    let (v, _) = run(
+        "fn apply(f: fn(int) -> int, x: int): int { return f(x); } return apply(|v| v * 2, 21);",
+    )
+    .unwrap();
+    assert_eq!(v, Value::Int(42));
+
+    // Block body with explicit return, hinted by the variable annotation.
+    let (v, _) = run(
+        "let f: fn(int) -> int = |x: int| { if x > 0 { return x; } return -x; }; return f(-42);",
+    )
+    .unwrap();
+    assert_eq!(v, Value::Int(42));
+
+    // Unannotated parameter without an expected type is a checker error.
+    let e = run("let f = |x| x; return f(1);").unwrap_err();
+    assert!(e.message.contains("needs a type annotation"), "{e}");
+}
+
+#[test]
+fn lambda_captures_are_a_snapshot() {
+    // Later mutation of the captured variable does not leak in.
+    let (v, _) = run("let y: int = 10; let f = |x: int| x + y; y = 100; return f(1);").unwrap();
+    assert_eq!(v, Value::Int(11));
+
+    // Mutating a capture inside the lambda does not leak out.
+    let (v, _) = run(
+        "let c: int = 0; let inc: fn() -> int = || { c += 1; return c; }; let a: int = inc(); let b: int = inc(); return a * 10 + b + c;",
+    )
+    .unwrap();
+    assert_eq!(v, Value::Int(11));
+}
+
+#[test]
+fn lambda_question_mark_and_result_returns() {
+    let setup = |e: &mut Engine| {
+        e.register_fn("risk", |b: i64| -> Result<i64, String> {
+            if b == 0 {
+                Err("zero".to_string())
+            } else {
+                Ok(b)
+            }
+        });
+    };
+    // Expression body: `?` propagates out of the lambda itself.
+    let src = "let f: fn(int) -> result<int, str> = |x: int| risk(x)?;";
+    let (v, _) = run_with(&format!("{src} return f(4);"), setup).unwrap();
+    assert_eq!(v, Value::Result(Ok(Box::new(Value::Int(4)))));
+    let (v, _) = run_with(&format!("{src} return f(0);"), setup).unwrap();
+    assert_eq!(v, Value::Result(Err(Box::new(Value::Str("zero".into())))));
+
+    // Block body: `return <plain T>` wraps into ok via the fn type.
+    let src = "let f: fn(int) -> result<int, str> = |x: int| { if x == 0 { return risk(x)?; } return x; };";
+    let (v, _) = run_with(&format!("{src} return f(5);"), setup).unwrap();
+    assert_eq!(v, Value::Result(Ok(Box::new(Value::Int(5)))));
+}
+
+#[test]
+fn higher_order_builtins() {
+    let (v, _) = run("return map([1, 2, 3], |x| x * 2);").unwrap();
+    assert_eq!(
+        v,
+        Value::Vec(vec![Value::Int(2), Value::Int(4), Value::Int(6)])
+    );
+
+    let (v, _) = run("return filter([1, 2, 3, 4], |x| x % 2 == 0);").unwrap();
+    assert_eq!(v, Value::Vec(vec![Value::Int(2), Value::Int(4)]));
+
+    let (v, _) = run("return fold([1, 2, 3], 0, |acc, x| acc + x);").unwrap();
+    assert_eq!(v, Value::Int(6));
+
+    let (v, _) = run("return sort_by([3, 1, 2], |x| x);").unwrap();
+    assert_eq!(
+        v,
+        Value::Vec(vec![Value::Int(1), Value::Int(2), Value::Int(3)])
+    );
+
+    let (v, _) = run("return sort_by([\"bb\", \"a\", \"ccc\"], |s| s.len());").unwrap();
+    assert_eq!(
+        v,
+        Value::Vec(vec![
+            Value::Str("a".into()),
+            Value::Str("bb".into()),
+            Value::Str("ccc".into())
+        ])
+    );
+
+    // Closures capture locals when passed to builtins.
+    let (v, _) = run("let k: int = 10; return map([1, 2], |x| x + k);").unwrap();
+    assert_eq!(v, Value::Vec(vec![Value::Int(11), Value::Int(12)]));
+
+    // Checker: map over a non-vector.
+    let e = run("return map(1, |x: int| x);").unwrap_err();
+    assert!(e.message.contains("expects a vector"), "{e}");
+
+    // Checker: filter predicate must return bool (even for json elements,
+    // where the predicate body type is `json`, not `bool`).
+    let e = run("let xs: json = [1, 2]; return filter(xs, |x| x);").unwrap_err();
+    assert!(e.message.contains("expected `bool`"), "{e}");
+}
+
+#[test]
+fn ok_err_some_constructors() {
+    // some() infers option<T> without an expected slot.
+    let (v, _) = run("return some(41);").unwrap();
+    assert_eq!(v, Value::Option(Some(Box::new(Value::Int(41)))));
+
+    // ok()/err() against annotated result slots (incl. plain-value wrap).
+    let (v, _) = run("fn f(): result<int, str> { return ok(41 + 1); } return f();").unwrap();
+    assert_eq!(v, Value::Result(Ok(Box::new(Value::Int(42)))));
+    let (v, _) = run("fn f(): result<int, str> { return err(\"bad\"); } return f();").unwrap();
+    assert_eq!(v, Value::Result(Err(Box::new(Value::Str("bad".into())))));
+    let (v, _) = run("let x: option<int> = some(3); return x;").unwrap();
+    assert_eq!(v, Value::Option(Some(Box::new(Value::Int(3)))));
+
+    // No expected result type: ok() cannot infer the error type.
+    let e = run("let x = ok(1);").unwrap_err();
+    assert!(e.message.contains("needs an expected `result<…>`"), "{e}");
+    // err() against an option slot is a type error.
+    let e = run("let x: option<int> = err(\"x\");").unwrap_err();
+    assert!(e.message.contains("needs an expected `result<…>`"), "{e}");
+}
+
+#[test]
+fn try_expression_catches_raised_errors() {
+    // Division by zero raises; `(try …)?` converts it to err(str) then propagates.
+    let (v, _) =
+        run("fn f(): result<int, str> { let q: int = (try (1 / 0))?; return q; } return f();")
+            .unwrap();
+    match v {
+        Value::Result(Err(m)) => {
+            assert!(matches!(*m, Value::Str(ref s) if s.contains("zero")), "{m:?}")
+        }
+        other => panic!("expected Err, got {other:?}"),
+    }
+    // Success path unwraps transparently.
+    let (v, _) =
+        run("fn f(): result<int, str> { let q: int = (try (40 + 2))?; return q; } return f();")
+            .unwrap();
+    assert_eq!(v, Value::Result(Ok(Box::new(Value::Int(42)))));
+    // `try` result matched directly.
+    let (v, _) = run("return match try (6 / 3) { ok(n) => n * 10, err(e) => -1, };").unwrap();
+    assert_eq!(v, Value::Int(20));
+
+    // Raised host errors (raw registrations) are caught as err(str) too.
+    let setup = |e: &mut Engine| {
+        e.register_raw_fn("boom", vec![], ntek::Type::Str, |_| {
+            Err(ntek::Error::host("kaboom"))
+        });
+    };
+    let (v, _) =
+        run_with("fn f(): result<str, str> { return (try boom())?; } return f();", setup).unwrap();
+    match v {
+        Value::Result(Err(m)) => {
+            assert!(matches!(*m, Value::Str(ref s) if s == "kaboom"), "{m:?}")
+        }
+        other => panic!("expected Err, got {other:?}"),
+    }
+
+    // A `?` propagation *inside* try is not caught: it returns from f.
+    // (Here `risk` raises on 0 via a raw host fn, so `try` converts the
+    // raise to err(..) and the outer `?` propagates it — same Err either way,
+    // distinguished by `try` on a plain raised error above.)
+    let setup2 = |e: &mut Engine| {
+        e.register_raw_fn("risk", vec![ntek::Type::Int], ntek::Type::Int, |args| {
+            let b = match args.first() {
+                Some(Value::Int(n)) => *n,
+                _ => 0,
+            };
+            if b == 0 {
+                Err(ntek::Error::host("zero"))
+            } else {
+                Ok(Value::Int(b))
+            }
+        });
+    };
+    let (v, _) = run_with(
+        "fn f(): result<int, str> { let q: int = (try risk(0))?; return q + 1; } return f();",
+        setup2,
+    )
+    .unwrap();
+    assert_eq!(v, Value::Result(Err(Box::new(Value::Str("zero".into())))));
+}
+
+#[test]
+fn pattern_methods() {
+    let (v, _) = run(r#"return "hello 123 world".find_pat("%d+");"#).unwrap();
+    assert_eq!(v, Value::Option(Some(Box::new(Value::Int(6)))));
+
+    let (v, _) = run(r#"return "abc123".match_pat("[a-z]+%d+");"#).unwrap();
+    assert_eq!(v, Value::Option(Some(Box::new(Value::Str("abc123".into())))));
+
+    let (v, _) = run(r#"return "2026-12-16".captures("(%d+)-(%d+)-(%d+)");"#).unwrap();
+    assert_eq!(
+        v,
+        Value::Vec(vec![
+            Value::Str("2026".into()),
+            Value::Str("12".into()),
+            Value::Str("16".into())
+        ])
+    );
+
+    // Greedy vs lazy quantifiers.
+    let (v, _) = run(r#"return "aXbXb".match_pat("a.*b");"#).unwrap();
+    assert_eq!(v, Value::Option(Some(Box::new(Value::Str("aXbXb".into())))));
+    let (v, _) = run(r#"return "aXbXb".match_pat("a.-b");"#).unwrap();
+    assert_eq!(v, Value::Option(Some(Box::new(Value::Str("aXb".into())))));
+
+    // Classes, negated classes, sets, anchors.
+    let (v, _) = run(r#"return "abc".matches("[^0-9]");"#).unwrap();
+    assert_eq!(v, Value::Bool(true));
+    let (v, _) = run(r#"return "abc".find_pat("^b");"#).unwrap();
+    assert_eq!(v, Value::Option(None));
+    let (v, _) = run(r#"return "abc".find_pat("c$");"#).unwrap();
+    assert_eq!(v, Value::Option(Some(Box::new(Value::Int(2)))));
+    let (v, _) = run(r#"return "a1".match_pat("[a-z][0-9]");"#).unwrap();
+    assert_eq!(v, Value::Option(Some(Box::new(Value::Str("a1".into())))));
+
+    // No match: captures is empty, matches is false.
+    let (v, _) = run(r#"return "abc".captures("%d+");"#).unwrap();
+    assert_eq!(v, Value::Vec(Vec::new()));
+    let (v, _) = run(r#"return "abc".matches("%d+");"#).unwrap();
+    assert_eq!(v, Value::Bool(false));
+
+    // Escaped literal percent and dot.
+    let (v, _) = run(r#"return "a.b".match_pat("a%.b");"#).unwrap();
+    assert_eq!(v, Value::Option(Some(Box::new(Value::Str("a.b".into())))));
+
+    // Invalid patterns are runtime errors naming the pattern.
+    let e = run(r#"return "x".find_pat("[");"#).unwrap_err();
+    assert!(e.message.contains("invalid pattern"), "{e}");
+    let e = run(r#"return "x".find_pat("%q");"#).unwrap_err();
+    assert!(e.message.contains("invalid pattern"), "{e}");
+
+    // Pathological backtracking hits the step cap instead of hanging.
+    let e = run(r#"let s: str = "a".repeat(40) + "!"; return s.match_pat("a*a*a*a*a*a*a*a*a*b");"#)
+        .unwrap_err();
+    assert!(e.message.contains("step limit"), "{e}");
+}
+
+#[test]
+fn host_abort_handle_cancels_long_running_eval() {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    let mut eng = Engine::new();
+    eng.set_limits(ntek::Limits::unlimited());
+    let engine = Arc::new(eng);
+    let handle = engine.abort_handle();
+
+    let (tx, rx) = mpsc::channel();
+    let e2 = Arc::clone(&engine);
+    std::thread::spawn(move || {
+        let _ = tx.send(e2.run("let i: int = 0; while true { i += 1; }"));
+    });
+    std::thread::sleep(Duration::from_millis(150));
+    handle.abort();
+
+    let r = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("eval should cancel promptly after abort");
+    let e = r.unwrap_err();
+    assert!(e.message.contains("cancel"), "{e}");
+
+    // The flag is sticky until reset, then the engine works again.
+    assert!(engine.run("return 1;").is_err());
+    handle.reset();
+    assert_eq!(engine.run("return 1;").unwrap(), Value::Int(1));
+}
+
+#[test]
+fn trig_builtins() {
+    let (v, _) = run("return sin(0.0) == 0.0 && cos(0.0) == 1.0;").unwrap();
+    assert_eq!(v, Value::Bool(true));
+    // atan2(1, 1) = pi/4, within a loose float bound.
+    let (v, _) = run("let a: float = atan2(1.0, 1.0); return a > 0.78 && a < 0.79;").unwrap();
+    assert_eq!(v, Value::Bool(true));
+    // int/float mixing: ints are accepted and promoted.
+    let (v, _) = run("return cos(0) == 1.0;").unwrap();
+    assert_eq!(v, Value::Bool(true));
+}
+
+#[test]
+fn rand_builtins_stay_in_range() {
+    let (v, _) = run(
+        "let ok: bool = true; \
+         for i in 0..1000 { \
+             let r: float = rand(); \
+             if r < 0.0 || r >= 1.0 { ok = false; } \
+             let n: int = rand_int(6); \
+             if n < 0 || n >= 6 { ok = false; } \
+         } \
+         return ok;",
+    )
+    .unwrap();
+    assert_eq!(v, Value::Bool(true));
+
+    // d6 rolls cover every face quickly; rand_int(1) is always 0.
+    let (v, _) = run(
+        "let seen: vec<bool> = [false, false, false, false, false, false]; \
+         for i in 0..600 { seen[rand_int(6)] = true; } \
+         return seen[0] && seen[5] && rand_int(1) == 0;",
+    )
+    .unwrap();
+    assert_eq!(v, Value::Bool(true));
+
+    // Non-positive max is a runtime error; non-int max a type error.
+    let e = run("return rand_int(0);").unwrap_err();
+    assert!(e.message.contains("positive"), "{e}");
+    let e = run("return rand_int(1.5);").unwrap_err();
+    assert!(e.message.contains("int"), "{e:?}");
+}
+
+#[test]
+fn result_void_spelling_in_annotations() {
+    // Host functions like `write_file` have type `result<void, str>`; the
+    // checker must let scripts spell that in annotations and fn returns.
+    let setup = |e: &mut Engine| {
+        e.register_raw_fn(
+            "touch_it",
+            vec![ntek::Type::Str],
+            ntek::Type::Result(Box::new(ntek::Type::Void), Box::new(ntek::Type::Str)),
+            |_| Ok(Value::Result(Ok(Box::new(Value::Void)))),
+        );
+    };
+    let (v, _) = run_with(
+        "fn f(): result<void, str> { return touch_it(\"x\"); } \
+         fn g(): result<str, str> { let w: result<void, str> = touch_it(\"x\"); \
+         let m: str = match w { ok(_) => \"done\", err(e) => e, }; return ok(m); } \
+         return g();",
+        setup,
+    )
+    .unwrap();
+    assert_eq!(v, Value::Result(Ok(Box::new(Value::Str("done".into())))));
+
+    // ...but bare `void` values and other nestings stay rejected.
+    for bad in [
+        "let x: void = touch_it(\"x\");",
+        "let x: option<void> = none;",
+        "let x: result<int, void> = err(1);",
+        "let x: vec<void> = [];",
+    ] {
+        let e = run_with(bad, setup).unwrap_err();
+        assert!(e.message.contains("void"), "{bad} -> {e}");
+    }
+}
+
+#[test]
+fn shebang_first_line_is_skipped() {
+    // Unix-style executable scripts: `#!/usr/bin/env ntek` + `chmod +x`.
+    let (v, _) = run("#!/usr/bin/env ntek\nreturn 42;").unwrap();
+    assert_eq!(v, Value::Int(42));
+    // CRLF endings (script edited on Windows, run on Unix).
+    let (v, _) = run("#!/usr/bin/env ntek\r\nreturn 42;").unwrap();
+    assert_eq!(v, Value::Int(42));
+    // Limit flags on the shebang line (and further leading `#!` lines)
+    // are skipped by the lexer; the CLI interprets them (see host_io tests).
+    let (v, _) = run("#!/usr/bin/env ntek --unlimited\n#! --untrusted\nreturn 42;").unwrap();
+    assert_eq!(v, Value::Int(42));
+    // `#!` anywhere but the first line is not a comment.
+    let e = run("let x = 1;\n#!nope\n").unwrap_err();
+    assert!(e.message.contains("unexpected"), "{e}");
+}
+
+#[test]
+fn lambda_break_is_not_the_enclosing_loop() {
+    let e = run("for i in 1..3 { let f = || { break; }; } return 1;").unwrap_err();
+    assert!(
+        e.message.contains("`break` can only be used inside a loop"),
+        "{e}"
+    );
 }

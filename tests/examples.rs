@@ -19,15 +19,14 @@ fn the_payload_example_runs() {
 
 #[test]
 fn the_module_example_runs() {
-    use std::cell::RefCell;
     use std::path::Path;
-    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
 
-    let out = Rc::new(RefCell::new(Vec::<String>::new()));
-    let sink = Rc::clone(&out);
+    let out = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&out);
     let mut engine = ntek::Engine::new();
-    engine.on_print(move |line| sink.borrow_mut().push(line.to_string()));
+    engine.on_print(move |line| sink.lock().unwrap().push(line.to_string()));
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/modules/pan.ntek");
     engine.run_file(&path).unwrap();
-    assert_eq!(*out.borrow(), ["hello Ann", "42"]);
+    assert_eq!(*out.lock().unwrap(), ["hello Ann", "42"]);
 }

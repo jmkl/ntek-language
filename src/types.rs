@@ -15,6 +15,8 @@ pub enum Type {
     Vec(Box<Type>),
     Option(Box<Type>),
     Result(Box<Type>, Box<Type>),
+    /// A lambda/closure value: parameter types and return type.
+    Function(Vec<Type>, Box<Type>),
     /// A named object schema declared with `json Name = { ... };`.
     Object(String),
     /// A user-declared `enum Name { A, B }`.
@@ -67,6 +69,10 @@ impl fmt::Display for Type {
             Type::Vec(t) => write!(f, "vec<{t}>"),
             Type::Option(t) => write!(f, "option<{t}>"),
             Type::Result(t, e) => write!(f, "result<{t}, {e}>"),
+            Type::Function(params, ret) => {
+                let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+                write!(f, "fn({}) -> {ret}", params.join(", "))
+            }
             Type::Object(name) | Type::Enum(name) => f.write_str(name),
             Type::Descriptor => f.write_str("type"),
         }

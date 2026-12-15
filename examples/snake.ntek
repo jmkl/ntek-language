@@ -1,0 +1,153 @@
+#!/usr/bin/env ntek --unlimited
+// Real-time Snake in the terminal — keys register instantly, no
+// Enter needed. Needs a `terminal`-feature build; games loop
+// forever by design, so the shebang line above raises the limit:
+//   cargo build --release --features terminal --bin ntek
+//   ./target/release/ntek run examples/snake.ntek
+//
+// WASD or arrow keys steer, Q/Esc quits. Eat '*' to grow; the
+// speed rises with your score. (Turn-based version with plain
+// read_line input: examples/snake_turns.ntek.)
+
+const W: int = 16;
+const H: int = 12;
+
+// The snake body is a vec of cell indexes (y * W + x), tail first,
+// head last.
+fn idx(x: int, y: int): int { return y * W + x; }
+
+fn contains_cell(body: vec<int>, cell: int): bool {
+    for c in body {
+        if c == cell {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Pick a free cell at random.
+fn spawn_food(body: vec<int>): int {
+    let cell: int = rand_int(W * H);
+    let tries: int = 0;
+    while contains_cell(body, cell) && tries < 200 {
+        cell = rand_int(W * H);
+        tries += 1;
+    }
+    return cell;
+}
+
+fn draw(body: vec<int>, food: int, score: int) {
+    // Mark grid (0 empty, 1 body, 2 head, 3 food) for O(1) lookups.
+    let marks: vec<int> = [];
+    for i in 0..(W * H) {
+        marks.push(0);
+    }
+    for c in body {
+        marks[c] = 1;
+    }
+    marks[body[body.len() - 1]] = 2;
+    marks[food] = 3;
+
+    let board: str = "";
+    for y in 0..H {
+        let row: str = "";
+        for x in 0..W {
+            let m: int = marks[idx(x, y)];
+            row += m == 3 ? "*" : m == 2 ? "@" : m == 1 ? "o" : ".";
+        }
+        if y > 0 {
+            board += "\r\n";
+        }
+        board += row;
+    }
+    term_at(0, 0, format("score: {}   [wasd/arrows steer, q quits]    ", score));
+    term_at(0, 1, board);
+}
+
+fn run(): result<str, str> {
+    term_enter()?;
+
+    let body: vec<int> = [idx(4, 6), idx(5, 6), idx(6, 6)];
+    let food: int = spawn_food(body);
+    let dx: int = 1;
+    let dy: int = 0;
+    let score: int = 0;
+    let cause: str = "quit";
+    let done: bool = false;
+
+    while !done {
+        draw(body, food, score);
+
+        let tick: int = max(60, 170 - score * 5);
+        let k: option<str> = key_in(tick);
+        if let some(key) = k {
+            if key == "w" || key == "up" {
+                if dy != 1 {
+                    dx = 0;
+                    dy = -1;
+                }
+            }
+            if key == "s" || key == "down" {
+                if dy != -1 {
+                    dx = 0;
+                    dy = 1;
+                }
+            }
+            if key == "a" || key == "left" {
+                if dx != 1 {
+                    dx = -1;
+                    dy = 0;
+                }
+            }
+            if key == "d" || key == "right" {
+                if dx != -1 {
+                    dx = 1;
+                    dy = 0;
+                }
+            }
+            if key == "q" || key == "esc" || key == "ctrl-c" {
+                cause = "quit";
+                done = true;
+            }
+        }
+
+        if !done {
+            let head: int = body[body.len() - 1];
+            let nx: int = head % W + dx;
+            let ny: int = head / W + dy;
+            if nx < 0 || nx >= W || ny < 0 || ny >= H {
+                cause = "game over (wall)";
+                done = true;
+            } else {
+                let nh: int = idx(nx, ny);
+                let eating: bool = nh == food;
+                // The tail cell vacates this turn (unless eating), so
+                // moving into it is legal; any other body cell is death.
+                let start: int = eating ? 0 : 1;
+                let hit: bool = false;
+                for i in start..body.len() {
+                    if body[i] == nh {
+                        hit = true;
+                    }
+                }
+                if hit {
+                    cause = "game over (self)";
+                    done = true;
+                } else {
+                    body.push(nh);
+                    if eating {
+                        score += 1;
+                        food = spawn_food(body);
+                    } else {
+                        body.remove(0);
+                    }
+                }
+            }
+        }
+    }
+
+    term_leave()?;
+    return ok(format("{} — score {}", cause, score));
+}
+
+print(run());

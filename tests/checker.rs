@@ -197,15 +197,49 @@ fn host_functions_are_type_checked() {
 
 #[test]
 fn nothing_runs_when_type_checking_fails() {
-    use std::cell::Cell;
-    use std::rc::Rc;
-    let hits = Rc::new(Cell::new(0));
-    let h = Rc::clone(&hits);
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    let hits = Arc::new(AtomicI32::new(0));
+    let h = Arc::clone(&hits);
     let mut engine = Engine::new();
     engine.register_fn("touch", move || {
-        h.set(h.get() + 1);
+        h.fetch_add(1, Ordering::SeqCst);
     });
     let err = engine.run("touch(); let x: int = \"oops\";").unwrap_err();
     assert_eq!(err.kind, ErrorKind::Type);
-    assert_eq!(hits.get(), 0, "script must not partially execute");
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "script must not partially execute");
+}
+
+#[test]
+fn multiple_errors_are_collected_per_declaration() {
+    // Two broken functions + one broken top-level let; the good
+    // function in between contributes no error.
+    let errs = Engine::new().check_all(
+        "fn a(): int { return \"x\"; }\nfn ok(): int { return 1; }\nfn b(): int { return \"y\"; }\nlet c: int = \"z\";\n",
+    );
+    assert_eq!(errs.len(), 3, "{errs:?}");
+    assert!(errs.iter().all(|e| e.kind == ErrorKind::Type));
+
+    // ...while plain compilation still reports only the first.
+    let e = Engine::new()
+        .compile("fn a(): int { return \"x\"; }\nfn b(): int { return \"y\"; }\n")
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Type);
+}
+
+#[test]
+fn signature_and_body_errors_are_both_reported() {
+    // Bad param type in one function (signature recovery) plus a bad
+    // body in another: exactly one error each, no cascades.
+    let errs = Engine::new()
+        .check_all("fn a(x: nosuchtype): int { return 1; }\nfn b(): int { return \"s\"; }\n");
+    assert_eq!(errs.len(), 2, "{errs:?}");
+    assert!(errs[0].message.contains("nosuchtype"), "{:?}", errs[0]);
+}
+
+#[test]
+fn clean_program_has_no_collected_errors() {
+    assert!(Engine::new()
+        .check_all("fn f(): int { return 1; }\nlet x: int = f();\n")
+        .is_empty());
 }

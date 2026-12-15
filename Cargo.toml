@@ -30,11 +30,16 @@ default = ["derive"]
 # Derive macros for the host-side ToJsonValue/FromJsonValue traits
 # (see crates/ntek-derive). The interpreter core itself stays dependency-free.
 derive = ["dep:ntek-derive"]
+# Terminal UI host functions (raw mode, key polling, alternate screen)
+# for TUI scripts and games. Opt-in only: default builds link no
+# terminal crate and the interpreter core stays dependency-free.
+terminal = ["dep:crossterm"]
 
 # Zero runtime dependencies on purpose: the interpreter core stays tiny and
 # auditable. The optional derive macro crate is proc-macro-only.
 [dependencies]
 ntek-derive = { path = "crates/ntek-derive", optional = true }
+crossterm = { version = "0.29", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

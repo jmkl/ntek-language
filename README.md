@@ -1,5 +1,8 @@
 # ntek
 
+<p align="center">
+  <img src="assets/logo.png" alt="Description" width="300">
+</p>
 A small, statically typed, Rust-inspired scripting language for embedding in
 Rust applications, built around **producing and consuming JSON**: a first-class
 `json` type, typed schemas with serialize/deserialize, and template strings for
@@ -103,20 +106,20 @@ Everything read out of a `json` is `json`, so there is no implicit unwrapping:
 use `as_int()`, `as_float()`, `as_str()`, `as_bool()`, `as_vec()` (all return
 `option<..>`) to get typed values.
 
-| call | result |
-|------|--------|
-| `d.len()` | number of keys / array items |
-| `d.keys()` | `vec<str>` |
-| `d.has("k")` | `bool` |
-| `d.get("k")` / `d.get(0)` | `option<json>` (never errors) |
-| `d.remove("k")` | `option<json>` (removed value) |
-| `d.push(v)` | append to an array |
-| `d.is_null()` | `bool` |
-| `json_parse(text)` | `result<json, str>` |
-| `serialize(v)` | compact JSON `str` |
-| `serialize_pretty(v)` | indented JSON `str` |
-| `deserialize<T>(text)` | `result<T, str>` |
-| `decode<T>(j)` | `result<T, str>` |
+| call                      | result                         |
+| ------------------------- | ------------------------------ |
+| `d.len()`                 | number of keys / array items   |
+| `d.keys()`                | `vec<str>`                     |
+| `d.has("k")`              | `bool`                         |
+| `d.get("k")` / `d.get(0)` | `option<json>` (never errors)  |
+| `d.remove("k")`           | `option<json>` (removed value) |
+| `d.push(v)`               | append to an array             |
+| `d.is_null()`             | `bool`                         |
+| `json_parse(text)`        | `result<json, str>`            |
+| `serialize(v)`            | compact JSON `str`             |
+| `serialize_pretty(v)`     | indented JSON `str`            |
+| `deserialize<T>(text)`    | `result<T, str>`               |
+| `decode<T>(j)`            | `result<T, str>`               |
 
 Reading a missing key with `d.k` / `d["k"]` is a runtime error; use `has` /
 `get` for optional keys. A typed `json Person = {..}` instance can be stored in
@@ -173,11 +176,11 @@ let body = `{"id": ${id}, "name": ${serialize(name)}}`;
 // {"id": 7, "name": "Ann"}
 ```
 
-  A backtick template cannot contain another backtick template inside an
-  interpolation; `format(`...`)` with a backtick template is accepted and
-  simply returns the template.
+A backtick template cannot contain another backtick template inside an
+interpolation; `format(`...`)` with a backtick template is accepted and
+simply returns the template.
 
-To put a string *value* into JSON text with correct quoting use
+To put a string _value_ into JSON text with correct quoting use
 `serialize(value)`, as above.
 
 ## Enums and match
@@ -323,30 +326,30 @@ functions or host functions; `int float str print typeof` cannot.
 
 **`str`** (lengths and indexes count characters; nothing mutates a string):
 
-| method | result |
-|--------|--------|
-| `len()` `is_empty()` | `int` / `bool` |
-| `to_upper()` `to_lower()` `trim()` `trim_start()` `trim_end()` | `str` |
-| `contains(s)` `starts_with(s)` `ends_with(s)` | `bool` |
-| `find(s)` | `option<int>` (character index) |
-| `replace(from, to)` | `str` (every match) |
-| `split(sep)` `chars()` | `vec<str>` |
-| `slice(start, end)` | `str` (indexes are clamped, never an error) |
-| `repeat(n)` | `str` |
-| `to_int()` `to_float()` | `option<int>` / `option<float>` |
+| method                                                         | result                                      |
+| -------------------------------------------------------------- | ------------------------------------------- |
+| `len()` `is_empty()`                                           | `int` / `bool`                              |
+| `to_upper()` `to_lower()` `trim()` `trim_start()` `trim_end()` | `str`                                       |
+| `contains(s)` `starts_with(s)` `ends_with(s)`                  | `bool`                                      |
+| `find(s)`                                                      | `option<int>` (character index)             |
+| `replace(from, to)`                                            | `str` (every match)                         |
+| `split(sep)` `chars()`                                         | `vec<str>`                                  |
+| `slice(start, end)`                                            | `str` (indexes are clamped, never an error) |
+| `repeat(n)`                                                    | `str`                                       |
+| `to_int()` `to_float()`                                        | `option<int>` / `option<float>`             |
 
 **`vec<T>`:**
 
-| method | result |
-|--------|--------|
-| `len()` `is_empty()` | `int` / `bool` |
-| `push(x)` `insert(i, x)` `extend(other)` | change the vec |
-| `pop()` `remove(i)` | `option<T>` / `T` |
-| `reverse()` `sort()` `clear()` | change the vec (`sort` needs int, float or str) |
-| `contains(x)` `index_of(x)` | `bool` / `option<int>` |
-| `first()` `last()` `get(i)` | `option<T>` |
-| `slice(start, end)` | `vec<T>` (clamped) |
-| `join(sep)` | `str` |
+| method                                   | result                                          |
+| ---------------------------------------- | ----------------------------------------------- |
+| `len()` `is_empty()`                     | `int` / `bool`                                  |
+| `push(x)` `insert(i, x)` `extend(other)` | change the vec                                  |
+| `pop()` `remove(i)`                      | `option<T>` / `T`                               |
+| `reverse()` `sort()` `clear()`           | change the vec (`sort` needs int, float or str) |
+| `contains(x)` `index_of(x)`              | `bool` / `option<int>`                          |
+| `first()` `last()` `get(i)`              | `option<T>`                                     |
+| `slice(start, end)`                      | `vec<T>` (clamped)                              |
+| `join(sep)`                              | `str`                                           |
 
 **`json`:** `len keys values has get remove push is_null as_int as_float as_str
 as_bool as_vec` (see above). Methods that change a value need a `let` variable
@@ -368,17 +371,17 @@ engine.set_limits(Limits::untrusted());          // or Limits::default() / ::unl
 engine.set_limits(Limits { max_steps: Some(100_000), ..Limits::default() });
 ```
 
-| limit | default | `untrusted()` |
-|-------|---------|---------------|
-| `max_steps` (statements + expressions + loop iterations) | 10 000 000 | 1 000 000 |
-| `max_duration` (wall clock, per `run` / `call_fn`) | none | 1 s |
-| `max_call_depth` | 128 | 64 |
-| `max_string_len` (any string a script builds) | 16 MiB | 256 KiB |
-| `max_collection_len` (vec items, json keys) | 1 000 000 | 10 000 |
-| `max_value_depth` (arrays/objects inside each other) | 64 | 32 |
-| `max_output_bytes` (total `print`) | 16 MiB | 64 KiB |
-| `max_source_len` | 4 MiB | 256 KiB |
-| `max_nesting` (parentheses, blocks, long operator / `.` / call chains) | 200 | 100 |
+| limit                                                                  | default    | `untrusted()` |
+| ---------------------------------------------------------------------- | ---------- | ------------- |
+| `max_steps` (statements + expressions + loop iterations)               | 10 000 000 | 1 000 000     |
+| `max_duration` (wall clock, per `run` / `call_fn`)                     | none       | 1 s           |
+| `max_call_depth`                                                       | 128        | 64            |
+| `max_string_len` (any string a script builds)                          | 16 MiB     | 256 KiB       |
+| `max_collection_len` (vec items, json keys)                            | 1 000 000  | 10 000        |
+| `max_value_depth` (arrays/objects inside each other)                   | 64         | 32            |
+| `max_output_bytes` (total `print`)                                     | 16 MiB     | 64 KiB        |
+| `max_source_len`                                                       | 4 MiB      | 256 KiB       |
+| `max_nesting` (parentheses, blocks, long operator / `.` / call chains) | 200        | 100           |
 
 CLI: `ntek run --untrusted script.ntek`, `--max-steps N`, `--timeout-ms N`,
 `--unlimited`.
@@ -389,6 +392,7 @@ are fuzzed (`tests/fuzz.rs`) to make sure arbitrary input produces errors,
 not panics.
 
 **Not covered:**
+
 - There is no global memory cap, only the per-value limits above. For hard
   guarantees on untrusted code also run it in a separate process with OS limits.
 - Host functions you register are trusted: a panic or a long-running call in
@@ -440,7 +444,7 @@ not panics.
 2. [x] Type checker, interpreter, builtins, host bridge
 3. [ ] Collect multiple diagnostics instead of failing on the first
 4. [x] Execution limits (step budget / timeout / size limits) for untrusted scripts
-5. [ ] Nested functions / closures; `break` / `continue`; 
+5. [ ] Nested functions / closures; `break` / `continue`;
 6. [ ] `some(..)` / `ok(..)` / `err(..)` constructors; casting `json` into a typed schema
 7. [ ] Host-defined types and objects, host -> script callbacks
 8. [ ] Shared (reference) semantics for `vec` / objects, if wanted
@@ -448,7 +452,7 @@ not panics.
 
 ## Spec notes
 
-- `typeof(age) == int` uses a type name as an *expression*; ntek models this
+- `typeof(age) == int` uses a type name as an _expression_; ntek models this
   with a `type` descriptor value (`Type::Descriptor`).
 - `json` is both a declaration keyword (`json Person = {..};`) and a type
   (`let d: json = ..`); the parser disambiguates by lookahead (spec §20).

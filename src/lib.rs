@@ -24,6 +24,9 @@ pub mod env;
 pub mod error;
 pub mod format;
 pub mod host;
+pub mod host_io;
+#[cfg(feature = "terminal")]
+pub mod host_term;
 pub mod interp;
 pub mod json;
 pub mod lexer;
@@ -37,8 +40,11 @@ pub mod types;
 pub mod value;
 
 pub use convert::{FromValue, IntoValue, Typed};
-pub use engine::{Engine, Script};
+pub use engine::{AbortHandle, Engine, Script};
 pub use error::{Error, ErrorKind, Result};
+pub use host_io::{IoOptions, register_io_fns};
+#[cfg(feature = "terminal")]
+pub use host_term::register_terminal_fns;
 #[doc(hidden)]
 pub use json::wrap_field_error;
 pub use json::{FromJsonValue, ToJsonValue};
@@ -46,4 +52,4 @@ pub use limits::Limits;
 #[cfg(feature = "derive")]
 pub use ntek_derive::{FromJsonValue, ToJsonValue};
 pub use types::Type;
-pub use value::Value;
+pub use value::{Closure, Value};

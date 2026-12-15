@@ -6,14 +6,14 @@
 //! derived from the Rust types, so the type checker can validate calls.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::convert::{FromValue, IntoValue, Typed};
 use crate::error::{Error, Result};
 use crate::types::Type;
 use crate::value::Value;
 
-pub type HostCallback = Rc<dyn Fn(&[Value]) -> Result<Value>>;
+pub type HostCallback = Arc<dyn Fn(&[Value]) -> Result<Value> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct HostFunction {
@@ -69,7 +69,7 @@ macro_rules! impl_into_host_fn {
     ($($arg:ident),*) => {
         impl<Func, Ret, $($arg),*> IntoHostFn<($($arg,)*)> for Func
         where
-            Func: Fn($($arg),*) -> Ret + 'static,
+            Func: Fn($($arg),*) -> Ret + Send + Sync + 'static,
             Ret: IntoValue + Typed,
             $($arg: FromValue + Typed,)*
         {
@@ -83,7 +83,7 @@ macro_rules! impl_into_host_fn {
 
             #[allow(non_snake_case, unused_mut, unused_variables)]
             fn into_callback(self) -> HostCallback {
-                Rc::new(move |args: &[Value]| -> Result<Value> {
+                Arc::new(move |args: &[Value]| -> Result<Value> {
                     let mut it = args.iter().cloned();
                     $(
                         let $arg = <$arg as FromValue>::from_value(

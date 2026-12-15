@@ -211,6 +211,110 @@ fn key_constructors_declared_for_remapme_configs() {
     assert!(matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.len() == 1));
 }
 
+#[test]
+fn hosts_manifest_static_and_command_declarations_apply() {
+    let dir = std::env::temp_dir().join(format!("ntek-lsp-hosts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let uri = format!(
+        "file://{}",
+        dir.join("main.ntek").to_string_lossy().replace('\\', "/")
+    );
+
+    // Static manifest: discovered upward from the opened document.
+    std::fs::write(
+        dir.join("ntek-lsp.json"),
+        r#"{"hostFunctions":[{"name":"send","params":["str","json"],"ret":"bool"}]}"#,
+    )
+    .unwrap();
+    let mut server = Server::new();
+    let out = open(&mut server, &uri, "let sent: bool = send(\"/x\", {});");
+    assert!(
+        matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.is_empty()),
+        "{:?}",
+        out[0]
+    );
+
+    // Command-generated declarations: `ntek dump-hosts` prints the IO set.
+    std::fs::write(
+        dir.join("ntek-lsp.json"),
+        format!(
+            r#"{{"hostFunctionsCommand":[{:?},"dump-hosts"]}}"#,
+            env!("CARGO_BIN_EXE_ntek")
+        ),
+    )
+    .unwrap();
+    let mut server = Server::new();
+    let out = open(
+        &mut server,
+        &uri,
+        "fn go(): result<str, str> { return read_file(\"x\"); }",
+    );
+    assert!(
+        matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.is_empty()),
+        "{:?}",
+        out[0]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multiple_diagnostics_are_reported_at_once() {
+    let dir = std::env::temp_dir().join(format!("ntek-lsp-multi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let uri = format!(
+        "file://{}",
+        dir.join("main.ntek").to_string_lossy().replace('\\', "/")
+    );
+    let mut server = Server::new();
+    let out = open(
+        &mut server,
+        &uri,
+        "fn a(): int { return \"x\"; }\nfn b(): int { return \"y\"; }\n",
+    );
+    assert!(
+        matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.len() == 2),
+        "{:?}",
+        out[0]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn standard_io_functions_known_without_any_manifest() {
+    // No ntek-lsp.json anywhere in this tree: the standard IO surface is a
+    // built-in default, generated from the same registry the CLI uses.
+    let dir = std::env::temp_dir().join(format!("ntek-lsp-std-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let uri = format!(
+        "file://{}",
+        dir.join("main.ntek").to_string_lossy().replace('\\', "/")
+    );
+
+    let mut server = Server::new();
+    let out = open(
+        &mut server,
+        &uri,
+        "fn go(): result<str, str> { return read_file(\"x\"); }",
+    );
+    assert!(
+        matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.is_empty()),
+        "{:?}",
+        out[0]
+    );
+
+    // Genuinely unknown names still error (the default is not "allow all").
+    let mut server = Server::new();
+    let out = open(&mut server, &uri, "let x: int = nosuchfn(1);");
+    assert!(
+        matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if !v.is_empty()),
+        "{:?}",
+        out[0]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const SAMPLE: &str = "json P = { a: int };\nfn add(a: int, b: int = 1): int { return a + b; }\nlet x: int = add(1);\nconst K: int = 2;\n";
 
 #[test]
@@ -264,6 +368,103 @@ fn go_to_definition_finds_top_level_names() {
         doc_pos(URI, 2, 1),
     );
     assert_eq!(at(&reply, "result"), &Value::Null);
+}
+
+#[test]
+fn go_to_definition_finds_locals_and_params() {
+    let mut server = Server::new();
+    let src = "fn add(a: int, b: int): int { let t: int = a + b; return t; }\nlet f = |x: int| x + 1;\nlet y: int = f(1);\n";
+    open(&mut server, URI, src);
+
+    // `a` in `a + b` -> the parameter declaration (char 7)
+    let reply = request(
+        &mut server,
+        10,
+        "textDocument/definition",
+        doc_pos(URI, 0, src.find("a + b").unwrap() as i64),
+    );
+    assert_eq!(int_of(at(&reply, "result.range.start.character")), 7);
+
+    // `t` in `return t` -> the `let t` declaration
+    let reply = request(
+        &mut server,
+        11,
+        "textDocument/definition",
+        doc_pos(URI, 0, (src.find("return t").unwrap() + 7) as i64),
+    );
+    assert_eq!(
+        int_of(at(&reply, "result.range.start.character")),
+        (src.find("let t").unwrap() + 4) as i64
+    );
+
+    // `x` in the lambda body -> the lambda parameter
+    let line1 = src.lines().nth(1).unwrap();
+    let reply = request(
+        &mut server,
+        12,
+        "textDocument/definition",
+        doc_pos(URI, 1, line1.find("x + 1").unwrap() as i64),
+    );
+    assert_eq!(
+        int_of(at(&reply, "result.range.start.character")),
+        (line1.find("|x").unwrap() + 1) as i64
+    );
+
+    // `f` in the call -> the top-level `let f` (line 1)
+    let reply = request(
+        &mut server,
+        13,
+        "textDocument/definition",
+        doc_pos(URI, 2, src.lines().nth(2).unwrap().find("f(1)").unwrap() as i64),
+    );
+    assert_eq!(int_of(at(&reply, "result.range.start.line")), 1);
+}
+
+#[test]
+fn go_to_definition_follows_imports() {
+    let dir = std::env::temp_dir().join(format!("ntek-lsp-defimport-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("apps")).unwrap();
+    std::fs::write(
+        dir.join("apps/helper.ntek"),
+        "fn twice(x: int): int { return x * 2; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("mid.ntek"),
+        "import apps::helper;\nfn via(x: int): int { return twice(x); }\n",
+    )
+    .unwrap();
+    let uri = format!(
+        "file://{}",
+        dir.join("main.ntek").to_string_lossy().replace('\\', "/")
+    );
+
+    let mut server = Server::new();
+    // Direct transitive jump: main -> mid (which imports apps::helper).
+    open(&mut server, &uri, "import mid;\nlet y: int = via(2);\n");
+    let reply = request(
+        &mut server,
+        20,
+        "textDocument/definition",
+        doc_pos(&uri, 1, 14),
+    );
+    let target = text_of(at(&reply, "result.uri"));
+    assert!(target.ends_with("mid.ntek"), "{target}");
+    assert_eq!(int_of(at(&reply, "result.range.start.line")), 1);
+
+    // Direct import of the submodule file.
+    open(&mut server, &uri, "import apps::helper;\nlet y: int = twice(2);\n");
+    let reply = request(
+        &mut server,
+        21,
+        "textDocument/definition",
+        doc_pos(&uri, 1, 14),
+    );
+    let target = text_of(at(&reply, "result.uri"));
+    assert!(target.ends_with("helper.ntek"), "{target}");
+    assert_eq!(int_of(at(&reply, "result.range.start.character")), 3);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

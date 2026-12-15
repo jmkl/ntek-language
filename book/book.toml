@@ -1,0 +1,9 @@
+[book]
+title = "ntek — a tiny friendly guide"
+language = "en"
+
+[build]
+build-dir = "book"
+
+[output.html]
+additional-css = ["bigger-text.css"]

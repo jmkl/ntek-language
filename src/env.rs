@@ -96,6 +96,30 @@ impl Env {
         self.scopes[i].get(name).map(|b| &b.value)
     }
 
+    /// All currently visible bindings (globals overridden by the current
+    /// frame's scopes, innermost last) — a closure capture snapshot.
+    pub fn snapshot(&self) -> Vec<(String, Value, bool)> {
+        let mut out: Vec<(String, Value, bool)> = Vec::new();
+        fn put(out: &mut Vec<(String, Value, bool)>, name: &String, b: &Binding) {
+            if let Some(i) = out.iter().position(|(n, _, _)| n == name) {
+                out.remove(i);
+            }
+            out.push((name.clone(), b.value.clone(), b.mutable));
+        }
+        let start = self.frame_start();
+        if start > 0 {
+            for (name, b) in &self.scopes[0] {
+                put(&mut out, name, b);
+            }
+        }
+        for scope in &self.scopes[start..] {
+            for (name, b) in scope {
+                put(&mut out, name, b);
+            }
+        }
+        out
+    }
+
     pub fn get_binding_mut(&mut self, name: &str) -> Option<&mut Binding> {
         let i = self.find_scope(name)?;
         self.scopes[i].get_mut(name)

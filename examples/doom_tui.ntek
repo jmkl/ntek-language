@@ -1,0 +1,207 @@
+#!/usr/bin/env ntek --unlimited
+// Doom-like raycaster rendered as text in the terminal.
+// Needs a `terminal`-feature build; games loop forever by design,
+// so the shebang line above raises the step limit:
+//   cargo build --release --features terminal --bin ntek
+//   ./target/release/ntek run examples/doom_tui.ntek
+//
+// W/S or ↑/↓ move, A/D strafe, ←/→ turn, SPACE fire, Q quit.
+
+fn wall_at(grid: vec<vec<int>>, x: int, y: int): bool {
+    if x < 0 || y < 0 || y >= grid.len() {
+        return true;
+    }
+    let row: vec<int> = grid[y];
+    if x >= row.len() {
+        return true;
+    }
+    return row[x] == 1;
+}
+
+// DDA grid traversal: walk cell boundaries along the ray until a
+// wall cell is entered; returns the perpendicular distance to it.
+fn cast(grid: vec<vec<int>>, px: float, py: float, ang: float): float {
+    let dx: float = cos(ang);
+    let dy: float = sin(ang);
+    let mx: int = int(px);
+    let my: int = int(py);
+    let ddx: float = dx == 0.0 ? 1000000000.0 : abs(1.0 / dx);
+    let ddy: float = dy == 0.0 ? 1000000000.0 : abs(1.0 / dy);
+    let stepx: int = dx < 0.0 ? -1 : 1;
+    let stepy: int = dy < 0.0 ? -1 : 1;
+    let sdx: float = dx < 0.0 ? (px - float(mx)) * ddx : (float(mx) + 1.0 - px) * ddx;
+    let sdy: float = dy < 0.0 ? (py - float(my)) * ddy : (float(my) + 1.0 - py) * ddy;
+    let side: int = 0;
+    let guard: int = 0;
+    while guard < 64 {
+        guard += 1;
+        if sdx < sdy {
+            sdx += ddx;
+            mx += stepx;
+            side = 0;
+        } else {
+            sdy += ddy;
+            my += stepy;
+            side = 1;
+        }
+        if wall_at(grid, mx, my) {
+            return side == 0 ? sdx - ddx : sdy - ddy;
+        }
+    }
+    return 18.0;
+}
+
+fn run(): result<str, str> {
+    let rows_map: vec<str> = [
+        "############",
+        "#..........#",
+        "#.####.#...#",
+        "#.#....#.#.#",
+        "#.#.##...#.#",
+        "#.#....#...#",
+        "#..#.......#",
+        "############"
+    ];
+    let grid: vec<vec<int>> = [];
+    for row in rows_map {
+        let grow: vec<int> = [];
+        for x in 0..row.len() {
+            grow.push(row.slice(x, x + 1) == "#" ? 1 : 0);
+        }
+        grid.push(grow);
+    }
+
+    let size: vec<int> = [0, 0];
+    let sr: result<vec<int>, str> = term_size();
+    if let ok(v) = sr {
+        size = v;
+    }
+    if let err(e) = sr {
+        return err(e);
+    }
+    let cols: int = size[0];
+    let rows: int = size[1] - 1;
+    if cols > 80 {
+        cols = 80;
+    }
+    if rows > 36 {
+        rows = 36;
+    }
+    if cols < 20 {
+        cols = 20;
+    }
+    if rows < 8 {
+        rows = 8;
+    }
+
+    term_enter()?;
+
+    let px: float = 1.5;
+    let py: float = 1.5;
+    let pa: float = 0.0;
+    let shots: int = 0;
+    let flash: int = 0;
+    let done: bool = false;
+    let dirty: bool = true;
+
+    while !done {
+        if dirty {
+            // One ray per column; store fisheye-corrected distances.
+            let heights: vec<float> = [];
+            let cx: int = 0;
+            while cx < cols {
+                let rel: float = (float(cx) / float(cols) - 0.5) * 1.1;
+                heights.push(cast(grid, px, py, pa + rel) * cos(rel));
+                cx += 1;
+            }
+
+            // No full clear per frame (that flashes): the frame is a
+            // fixed-size block repainted in place, and the HUD is
+            // padded to full width so shorter text leaves no ghosts.
+            let bang: str = flash > 0 ? "  BANG!" : "";
+            let hud: str = format("x={} y={} shots={}{}  [WASD/arrows, SPACE, Q]", int(px * 10), int(py * 10), shots, bang);
+            let pad: int = cols - hud.len();
+            term_at(0, 0, pad > 0 ? hud + " ".repeat(pad) : hud);
+
+            let frame: str = "";
+            for ry in 0..rows {
+                let line: str = "";
+                for cx2 in 0..cols {
+                    let dist: float = heights[cx2];
+                    let wh: int = int(float(rows) / dist);
+                    let top: int = rows / 2 - wh / 2;
+                    let bottom: int = top + wh;
+                    let crosshair: bool = cx2 == cols / 2 && ry == rows / 2;
+                    let ch: str = crosshair ? "+"
+                        : ry < top ? " "
+                        : ry >= bottom ? "."
+                        : dist < 1.2 ? "█"
+                        : dist < 2.5 ? "▓"
+                        : dist < 5.0 ? "▒"
+                        : "░";
+                    line += ch;
+                }
+                if ry > 0 {
+                    frame += "\r\n";
+                }
+                frame += line;
+            }
+            term_at(0, 1, frame);
+        }
+
+        let was_flash: bool = flash > 0;
+        if flash > 0 {
+            flash -= 1;
+        }
+        dirty = was_flash;
+
+        let k: option<str> = key_in(45);
+        if let some(key) = k {
+            dirty = true;
+            let dx: float = cos(pa);
+            let dy: float = sin(pa);
+            let mx: float = 0.0;
+            let my: float = 0.0;
+            if key == "w" || key == "up" {
+                mx = dx * 0.18;
+                my = dy * 0.18;
+            }
+            if key == "s" || key == "down" {
+                mx = -dx * 0.18;
+                my = -dy * 0.18;
+            }
+            if key == "a" {
+                mx = dy * 0.18;
+                my = -dx * 0.18;
+            }
+            if key == "d" {
+                mx = -dy * 0.18;
+                my = dx * 0.18;
+            }
+            if key == "left" {
+                pa -= 0.14;
+            }
+            if key == "right" {
+                pa += 0.14;
+            }
+            if key == " " {
+                shots += 1;
+                flash = 3;
+            }
+            if key == "q" || key == "esc" || key == "ctrl-c" {
+                done = true;
+            }
+            if !wall_at(grid, int(px + mx), int(py)) {
+                px += mx;
+            }
+            if !wall_at(grid, int(px), int(py + my)) {
+                py += my;
+            }
+        }
+    }
+
+    term_leave()?;
+    return ok(format("bye — shots fired: {}", shots));
+}
+
+print(run());

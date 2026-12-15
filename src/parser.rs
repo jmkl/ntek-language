@@ -104,6 +104,16 @@ impl Parser {
             }
             TokenKind::Import => self.parse_import()?,
             TokenKind::Return => self.parse_return()?,
+            TokenKind::Break => {
+                self.advance();
+                self.expect(&TokenKind::Semi)?;
+                StmtKind::Break
+            }
+            TokenKind::Continue => {
+                self.advance();
+                self.expect(&TokenKind::Semi)?;
+                StmtKind::Continue
+            }
             TokenKind::If => StmtKind::If(self.parse_if()?),
             TokenKind::While => self.parse_while()?,
             TokenKind::For => self.parse_for()?,
@@ -599,6 +609,29 @@ impl Parser {
             });
         }
 
+        // `fn(params) -> ret` function type (`fn` is a keyword token too).
+        if self.check(&TokenKind::Fn) {
+            self.advance();
+            self.expect(&TokenKind::LParen)?;
+            let mut params = Vec::new();
+            if !self.check(&TokenKind::RParen) {
+                loop {
+                    params.push(self.parse_type()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+            self.expect(&TokenKind::Minus)?;
+            self.expect(&TokenKind::Gt)?;
+            let ret = Box::new(self.parse_type()?);
+            return Ok(TypeExpr {
+                kind: TypeExprKind::Function { params, ret },
+                span: start.to(self.prev_span()),
+            });
+        }
+
         let name = self.expect_ident()?;
         match name.name.as_str() {
             "vec" | "option" => {
@@ -735,8 +768,19 @@ impl Parser {
         Ok(lhs)
     }
 
-    /// `unary = ( "!" | "-" ) unary | postfix`
+    /// `unary = ( "!" | "-" | "try" ) unary | postfix`
     fn parse_unary(&mut self) -> Result<Expr> {
+        if self.check(&TokenKind::Try) {
+            let tok = self.advance();
+            self.descend(tok.span)?;
+            let operand = self.parse_unary()?;
+            self.ascend();
+            let span = tok.span.to(operand.span);
+            return Ok(Expr {
+                kind: ExprKind::Try(Box::new(operand)),
+                span,
+            });
+        }
         let op = match &self.peek().kind {
             TokenKind::Bang => Some(UnaryOp::Not),
             TokenKind::Minus => Some(UnaryOp::Neg),
@@ -798,6 +842,13 @@ impl Parser {
                     },
                     span,
                 };
+            } else if self.check(&TokenKind::Question) && self.question_is_postfix() {
+                let q = self.advance();
+                let span = expr.span.to(q.span);
+                expr = Expr {
+                    kind: ExprKind::Question(Box::new(expr)),
+                    span,
+                };
             } else if self.check(&TokenKind::Dot) {
                 self.advance();
                 let name = self.expect_ident()?;
@@ -815,6 +866,64 @@ impl Parser {
         }
         self.depth = base_depth;
         Ok(expr)
+    }
+
+    /// `lambda = "|" [ params ] "|" body | "||" body`
+    /// `body = block | binary_expr` (no ternary: parenthesise if needed)
+    fn parse_lambda(&mut self) -> Result<Expr> {
+        let start = self.peek().span;
+        let mut params = Vec::new();
+        if self.eat(&TokenKind::OrOr) {
+            // `|| body` — empty parameter list (OrOr in operand position
+            // can only be this; binary `||` is handled by parse_binary).
+            params = Vec::new();
+        } else {
+            self.expect(&TokenKind::Pipe)?;
+            if !self.check(&TokenKind::Pipe) {
+                loop {
+                    let name = self.expect_ident()?;
+                    let ty = if self.eat(&TokenKind::Colon) {
+                        Some(self.parse_type()?)
+                    } else {
+                        None
+                    };
+                    params.push(crate::ast::LambdaParam { name, ty });
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::Pipe)?;
+        }
+        let body = if self.check(&TokenKind::LBrace) {
+            crate::ast::LambdaBody::Block(self.parse_block()?)
+        } else {
+            crate::ast::LambdaBody::Expr(Box::new(self.parse_binary(1)?))
+        };
+        Ok(Expr {
+            kind: ExprKind::Lambda { params, body },
+            span: start.to(self.prev_span()),
+        })
+    }
+
+    /// `("ok" | "err" | "some") "(" expression ")"`
+    fn parse_construct(&mut self) -> Result<Expr> {
+        let start = self.advance();
+        let kind = match &start.kind {
+            TokenKind::Ident(n) if n == "ok" => crate::ast::CtorKind::Ok,
+            TokenKind::Ident(n) if n == "err" => crate::ast::CtorKind::Err,
+            _ => crate::ast::CtorKind::Some,
+        };
+        self.expect(&TokenKind::LParen)?;
+        let arg = self.parse_expr()?;
+        let close = self.expect(&TokenKind::RParen)?;
+        Ok(Expr {
+            kind: ExprKind::Construct {
+                kind,
+                arg: Box::new(arg),
+            },
+            span: start.span.to(close.span),
+        })
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {
@@ -844,11 +953,17 @@ impl Parser {
                 self.advance();
                 ExprKind::Bool(false)
             }
+            TokenKind::Pipe | TokenKind::OrOr => return self.parse_lambda(),
             TokenKind::Ident(name) => {
                 if (name == "decode" || name == "deserialize")
                     && matches!(self.kind_at(1), TokenKind::Lt)
                 {
                     return self.parse_decode(name == "deserialize");
+                }
+                if matches!(name.as_str(), "ok" | "err" | "some")
+                    && matches!(self.kind_at(1), TokenKind::LParen)
+                {
+                    return self.parse_construct();
                 }
                 self.advance();
                 if self.check(&TokenKind::ColonColon) {
@@ -995,6 +1110,41 @@ impl Parser {
     fn kind_at(&self, offset: usize) -> &TokenKind {
         let i = (self.pos + offset).min(self.tokens.len() - 1);
         &self.tokens[i].kind
+    }
+
+    /// Is the `?` at the cursor the postfix `?` operator rather than the
+    /// ternary conditional's `?`? Postfix wins when the following token
+    /// cannot start a then-expression (binary operators other than unary
+    /// `-`, closers, separators). Ambiguous followers (`(`, `[`, `-`,
+    /// `!`, literals, identifiers) belong to the ternary, so e.g.
+    /// `cond ? -x : y` stays a conditional and `(opt?)[0]` needs the
+    /// parentheses to index a `?` result.
+    fn question_is_postfix(&self) -> bool {
+        use TokenKind::*;
+        matches!(
+            self.kind_at(1),
+            Dot | Plus
+                | Star
+                | Slash
+                | Percent
+                | EqEq
+                | BangEq
+                | Lt
+                | LtEq
+                | Gt
+                | GtEq
+                | AndAnd
+                | OrOr
+                | RParen
+                | RBracket
+                | RBrace
+                | LBrace
+                | Comma
+                | Semi
+                | Colon
+                | FatArrow
+                | Eof
+        )
     }
 
     fn at_end(&self) -> bool {

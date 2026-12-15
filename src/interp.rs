@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::ast::{
     ArmBody, AssignOp, BinaryOp, Block, ElseBranch, Expr, ExprKind, FnDecl, IfCond, IfStmt,
-    MatchArm, Pat, PatKind, Pattern, Stmt, StmtKind, TemplatePiece, UnaryOp,
+    LambdaBody, MatchArm, Pat, PatKind, Pattern, Stmt, StmtKind, TemplatePiece, UnaryOp,
 };
+use std::sync::Arc;
 use crate::check::{SOFT_BUILTINS, expr_key};
 use crate::env::Env;
 use crate::error::{Error, Result};
@@ -25,13 +26,50 @@ use std::time::Instant;
 use crate::Script;
 use crate::span::Span;
 use crate::types::Type;
-use crate::value::{Object, Value};
+use crate::value::{Closure, Object, Value};
 
 /// Control-flow signal from executing a statement.
 #[derive(Debug)]
 pub enum Flow {
     Normal,
     Return(Value),
+    Break,
+    Continue,
+}
+
+/// Evaluation failure channel: a raised runtime error, or an early
+/// return requested by the `?` operator (converted to `Flow::Return`
+/// by the nearest block, or to the function's result at the call
+/// boundary — it never crosses a function boundary as an `Err`).
+enum EvalError {
+    Runtime(Error),
+    EarlyReturn(Value),
+}
+
+impl From<Error> for EvalError {
+    fn from(e: Error) -> Self {
+        EvalError::Runtime(e)
+    }
+}
+
+/// Convert a value result into the public channel at API boundaries:
+/// an early return (`?`) from the called function is its result value.
+fn runtime_value(r: std::result::Result<Value, EvalError>) -> Result<Value> {
+    match r {
+        Ok(v) => Ok(v),
+        Err(EvalError::EarlyReturn(v)) => Ok(v),
+        Err(EvalError::Runtime(e)) => Err(e),
+    }
+}
+
+/// Convert a statement result into the public channel: an early return
+/// (`?`) becomes `Flow::Return`, a runtime error stays an `Err`.
+fn flow_result(r: std::result::Result<Flow, EvalError>) -> Result<Flow> {
+    match r {
+        Ok(f) => Ok(f),
+        Err(EvalError::Runtime(e)) => Err(e),
+        Err(EvalError::EarlyReturn(v)) => Ok(Flow::Return(v)),
+    }
 }
 
 /// Binding introduced for the duration of a block: (name, value, mutable).
@@ -44,10 +82,13 @@ pub struct Interpreter<'a> {
     fns: HashMap<&'a str, &'a FnDecl>,
     env: Env,
     depth: usize,
+    /// Return types of enclosing user-function calls (for `?`).
+    fn_rets: Vec<Type>,
     limits: Limits,
     steps: u64,
     output_bytes: usize,
     started: Option<Instant>,
+    abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<'a> Interpreter<'a> {
@@ -70,17 +111,29 @@ impl<'a> Interpreter<'a> {
             fns,
             env: Env::new(),
             depth: 0,
+            fn_rets: Vec::new(),
             limits,
             steps: 0,
             output_bytes: 0,
             started: limits.max_duration.map(|_| Instant::now()),
+            abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Share a host abort flag with this interpreter (see
+    /// `Engine::abort_handle`); checked at every tick.
+    pub fn with_abort(mut self, abort: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.abort = abort;
+        self
     }
 
     // ---- limits -------------------------------------------------------------------
 
     /// Count one unit of work; fails when the step or time budget is spent.
     fn tick(&mut self, span: Span) -> Result<()> {
+        if self.abort.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::runtime("cancelled by host", Some(span)));
+        }
         self.steps += 1;
         if let Some(max) = self.limits.max_steps {
             if self.steps > max {
@@ -137,7 +190,7 @@ impl<'a> Interpreter<'a> {
             ) {
                 continue;
             }
-            if let Flow::Return(v) = self.exec_stmt(stmt)? {
+            if let Flow::Return(v) = flow_result(self.exec_stmt(stmt))? {
                 return Ok(v);
             }
         }
@@ -187,15 +240,15 @@ impl<'a> Interpreter<'a> {
 
         for stmt in &script.program.items {
             if matches!(stmt.kind, StmtKind::Var(_)) {
-                self.exec_stmt(stmt)?;
+                let _ = flow_result(self.exec_stmt(stmt))?;
             }
         }
-        self.call_user(decl, checked, None)
+        runtime_value(self.call_user(decl, checked, None))
     }
 
     // ---- statements -----------------------------------------------------------
 
-    fn exec_stmt(&mut self, stmt: &Stmt) -> Result<Flow> {
+    fn exec_stmt(&mut self, stmt: &Stmt) -> std::result::Result<Flow, EvalError> {
         self.tick(stmt.span)?;
         match &stmt.kind {
             StmtKind::Var(v) => {
@@ -204,7 +257,7 @@ impl<'a> Interpreter<'a> {
                     return Err(Error::runtime(
                         format!("`{}` is already declared in this scope", v.name.name),
                         Some(v.name.span),
-                    ));
+                    ).into());
                 }
                 Ok(Flow::Normal)
             }
@@ -226,10 +279,14 @@ impl<'a> Interpreter<'a> {
             }
             StmtKind::Block(b) => self.exec_block(b),
             StmtKind::If(i) => self.exec_if(i),
+            StmtKind::Break => Ok(Flow::Break),
+            StmtKind::Continue => Ok(Flow::Continue),
             StmtKind::While { cond, body } => {
                 while self.eval_bool(cond)? {
-                    if let Flow::Return(v) = self.exec_block(body)? {
-                        return Ok(Flow::Return(v));
+                    match self.exec_block(body)? {
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        Flow::Break => break,
+                        _ => {}
                     }
                 }
                 Ok(Flow::Normal)
@@ -248,8 +305,10 @@ impl<'a> Interpreter<'a> {
                     }
                     self.tick(body.span)?;
                     let bindings = vec![(var.name.clone(), Value::Int(i), false)];
-                    if let Flow::Return(v) = self.exec_block_with(body, bindings)? {
-                        return Ok(Flow::Return(v));
+                    match self.exec_block_with(body, bindings)? {
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        Flow::Break => break,
+                        _ => {}
                     }
                     if i == i64::MAX {
                         break;
@@ -298,13 +357,15 @@ impl<'a> Interpreter<'a> {
                                 other.type_of()
                             ),
                             Some(iter.span),
-                        ));
+                        ).into());
                     }
                 };
                 for row in rows {
                     self.tick(body.span)?;
-                    if let Flow::Return(v) = self.exec_block_with(body, row)? {
-                        return Ok(Flow::Return(v));
+                    match self.exec_block_with(body, row)? {
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                        Flow::Break => break,
+                        _ => {}
                     }
                 }
                 Ok(Flow::Normal)
@@ -312,18 +373,22 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn exec_block(&mut self, block: &Block) -> Result<Flow> {
+    fn exec_block(&mut self, block: &Block) -> std::result::Result<Flow, EvalError> {
         self.exec_block_with(block, Vec::new())
     }
 
-    fn exec_block_with(&mut self, block: &Block, bindings: Vec<Binding>) -> Result<Flow> {
+    fn exec_block_with(
+        &mut self,
+        block: &Block,
+        bindings: Vec<Binding>,
+    ) -> std::result::Result<Flow, EvalError> {
         self.env.push_scope();
         for (name, value, mutable) in bindings {
             self.env.declare(&name, value, mutable);
         }
         let mut flow = Flow::Normal;
         for stmt in &block.stmts {
-            match self.exec_stmt(stmt) {
+            match flow_result(self.exec_stmt(stmt)) {
                 Ok(Flow::Normal) => {}
                 Ok(ret) => {
                     flow = ret;
@@ -331,7 +396,7 @@ impl<'a> Interpreter<'a> {
                 }
                 Err(e) => {
                     self.env.pop_scope();
-                    return Err(e);
+                    return Err(e.into());
                 }
             }
         }
@@ -339,7 +404,7 @@ impl<'a> Interpreter<'a> {
         Ok(flow)
     }
 
-    fn exec_if(&mut self, i: &IfStmt) -> Result<Flow> {
+    fn exec_if(&mut self, i: &IfStmt) -> std::result::Result<Flow, EvalError> {
         // Outer `None`: branch not taken. Inner: optional pattern binding.
         let outcome: Option<Option<(String, Value)>> = match &i.cond {
             IfCond::Expr(c) => {
@@ -371,7 +436,7 @@ impl<'a> Interpreter<'a> {
     // ---- expressions -------------------------------------------------------------
 
     /// Evaluate, applying the checker's recorded `int -> float` conversion.
-    fn eval_expr(&mut self, expr: &Expr) -> Result<Value> {
+    fn eval_expr(&mut self, expr: &Expr) -> std::result::Result<Value, EvalError> {
         let value = self.eval_inner(expr)?;
         let info = &self.script.info;
         let key = expr_key(expr);
@@ -386,30 +451,36 @@ impl<'a> Interpreter<'a> {
             }
             return Ok(Value::Option(Some(Box::new(value))));
         }
+        if info.wrap_ok.contains(&key) {
+            if is_container(&value) {
+                self.check_depth(&value, expr.span)?;
+            }
+            return Ok(Value::Result(Ok(Box::new(value))));
+        }
         Ok(value)
     }
 
-    fn eval_bool(&mut self, expr: &Expr) -> Result<bool> {
+    fn eval_bool(&mut self, expr: &Expr) -> std::result::Result<bool, EvalError> {
         match self.eval_expr(expr)? {
             Value::Bool(b) => Ok(b),
             other => Err(Error::runtime(
                 format!("expected `bool`, got `{}`", other.type_of()),
                 Some(expr.span),
-            )),
+            ).into()),
         }
     }
 
-    fn eval_int(&mut self, expr: &Expr) -> Result<i64> {
+    fn eval_int(&mut self, expr: &Expr) -> std::result::Result<i64, EvalError> {
         match self.eval_expr(expr)? {
             Value::Int(n) => Ok(n),
             other => Err(Error::runtime(
                 format!("expected `int`, got `{}`", other.type_of()),
                 Some(expr.span),
-            )),
+            ).into()),
         }
     }
 
-    fn eval_inner(&mut self, e: &Expr) -> Result<Value> {
+    fn eval_inner(&mut self, e: &Expr) -> std::result::Result<Value, EvalError> {
         self.tick(e.span)?;
         match &e.kind {
             ExprKind::Int(n) => Ok(Value::Int(*n)),
@@ -429,7 +500,7 @@ impl<'a> Interpreter<'a> {
                     _ => Err(Error::runtime(
                         format!("undefined variable `{name}`"),
                         Some(e.span),
-                    )),
+                    ).into()),
                 }
             }
             ExprKind::Array(items) => {
@@ -468,12 +539,12 @@ impl<'a> Interpreter<'a> {
                     (UnaryOp::Neg, Value::Int(n)) => n
                         .checked_neg()
                         .map(Value::Int)
-                        .ok_or_else(|| Error::runtime("integer overflow", Some(e.span))),
+                        .ok_or_else(|| EvalError::Runtime(Error::runtime("integer overflow", Some(e.span)))),
                     (UnaryOp::Neg, Value::Float(x)) => Ok(Value::Float(-x)),
                     (_, other) => Err(Error::runtime(
                         format!("invalid operand of type `{}`", other.type_of()),
                         Some(e.span),
-                    )),
+                    ).into()),
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => match op {
@@ -553,12 +624,12 @@ impl<'a> Interpreter<'a> {
                     return Err(Error::runtime(
                         "internal error: missing decode type",
                         Some(e.span),
-                    ));
+                    ).into());
                 };
                 let input = self.eval_expr(arg)?;
                 let tree = if *from_text {
                     let Value::Str(text) = &input else {
-                        return Err(Error::runtime("deserialize expects a string", Some(e.span)));
+                        return Err(Error::runtime("deserialize expects a string", Some(e.span)).into());
                     };
                     match json::parse(text) {
                         Ok(v) => v,
@@ -579,8 +650,106 @@ impl<'a> Interpreter<'a> {
                 ExprKind::Field { target, name } => {
                     self.eval_method_call(e, target, &name.name, args)
                 }
-                _ => Err(Error::runtime("value is not callable", Some(callee.span))),
+                _ => {
+                    let callee_v = self.eval_expr(callee)?;
+                    let mut argv = Vec::with_capacity(args.len());
+                    for a in args {
+                        argv.push(self.eval_expr(a)?);
+                    }
+                    self.call_fn_value(&callee_v, argv, e.span)
+                }
             },
+            ExprKind::Construct { kind, arg } => {
+                let v = self.eval_expr(arg)?;
+                Ok(match kind {
+                    crate::ast::CtorKind::Ok => Value::Result(Ok(Box::new(v))),
+                    crate::ast::CtorKind::Err => Value::Result(Err(Box::new(v))),
+                    crate::ast::CtorKind::Some => Value::Option(Some(Box::new(v))),
+                })
+            }
+            ExprKind::Try(inner) => match self.eval_expr(inner) {
+                Ok(v) => Ok(Value::Result(Ok(Box::new(v)))),
+                Err(EvalError::Runtime(e)) => {
+                    Ok(Value::Result(Err(Box::new(Value::Str(e.message)))))
+                }
+                Err(early) => Err(early),
+            },
+            ExprKind::Lambda { params, body } => {
+                let sig = self
+                    .script
+                    .info
+                    .fn_types
+                    .get(&expr_key(e))
+                    .cloned()
+                    .ok_or_else(|| {
+                        EvalError::Runtime(Error::runtime(
+                            "internal error: missing lambda signature",
+                            Some(e.span),
+                        ))
+                    })?;
+                let Type::Function(tys, ret) = sig else {
+                    return Err(EvalError::Runtime(Error::runtime(
+                        "internal error: lambda signature is not a function type",
+                        Some(e.span),
+                    )));
+                };
+                let captured = self.env.snapshot();
+                Ok(Value::Function(Arc::new(Closure {
+                    params: params
+                        .iter()
+                        .zip(tys.iter())
+                        .map(|(p, t)| (p.name.name.clone(), t.clone()))
+                        .collect(),
+                    ret: *ret,
+                    body: body.clone(),
+                    captured,
+                })))
+            }
+            ExprKind::Question(inner) => {
+                let v = self.eval_inner(inner)?;
+                let ret = self.fn_rets.last();
+                let ret_text = ret.map(|t| t.to_string()).unwrap_or_default();
+                match v {
+                    Value::Result(r) => match r {
+                        Ok(ok) => Ok(*ok),
+                        Err(err) => {
+                            if matches!(ret, Some(Type::Result(_, _))) {
+                                Err(EvalError::EarlyReturn(Value::Result(Err(err))))
+                            } else {
+                                Err(Error::runtime(
+                                    format!(
+                                        "cannot propagate an error from a function returning `{ret_text}`"
+                                    ),
+                                    Some(e.span),
+                                )
+                                .into())
+                            }
+                        }
+                    },
+                    Value::Option(Some(inner_v)) => Ok(*inner_v),
+                    Value::Option(None) | Value::Null => {
+                        if matches!(ret, Some(Type::Option(_))) {
+                            Err(EvalError::EarlyReturn(Value::Option(None)))
+                        } else {
+                            Err(Error::runtime(
+                                format!(
+                                    "cannot propagate none from a function returning `{ret_text}`"
+                                ),
+                                Some(e.span),
+                            )
+                            .into())
+                        }
+                    }
+                    other => Err(Error::runtime(
+                        format!(
+                            "cannot use `?` on `{}`: expected `result<…>` or `option<…>`",
+                            other.type_of()
+                        ),
+                        Some(e.span),
+                    )
+                    .into()),
+                }
+            }
             ExprKind::Index { target, index } => {
                 if is_place(e) {
                     return Ok(self.place_ref(e)?.clone());
@@ -603,28 +772,35 @@ impl<'a> Interpreter<'a> {
 
     /// Read-only access to a variable / field / index chain without cloning
     /// the containers along the way.
-    fn place_ref(&mut self, expr: &Expr) -> Result<&Value> {
+    fn place_ref(&mut self, expr: &Expr) -> std::result::Result<&Value, EvalError> {
         match &expr.kind {
             ExprKind::Ident(name) => self.env.get(name).ok_or_else(|| {
-                Error::runtime(format!("undefined variable `{name}`"), Some(expr.span))
+                EvalError::Runtime(Error::runtime(
+                    format!("undefined variable `{name}`"),
+                    Some(expr.span),
+                ))
             }),
             ExprKind::Field { target, name } => {
                 let base = self.place_ref(target)?;
-                field_ref(base, &name.name, expr.span)
+                field_ref(base, &name.name, expr.span).map_err(EvalError::from)
             }
             ExprKind::Index { target, index } => {
                 let idx = self.eval_expr(index)?;
                 let base = self.place_ref(target)?;
-                index_ref(base, &idx, expr.span)
+                index_ref(base, &idx, expr.span).map_err(EvalError::from)
             }
-            _ => Err(Error::runtime("expression is not a place", Some(expr.span))),
+            _ => Err(Error::runtime("expression is not a place", Some(expr.span)).into()),
         }
     }
 
     /// Mutable access to a variable / field / index chain. With `create`,
     /// the *last* segment may be a new key of a dynamic json object (plain
     /// assignment); intermediate segments must already exist.
-    fn place_mut(&mut self, expr: &Expr, create: bool) -> Result<&mut Value> {
+    fn place_mut(
+        &mut self,
+        expr: &Expr,
+        create: bool,
+    ) -> std::result::Result<&mut Value, EvalError> {
         let max_len = self.limits.max_collection_len;
         match &expr.kind {
             ExprKind::Ident(name) => match self.env.get_binding_mut(name) {
@@ -632,17 +808,20 @@ impl<'a> Interpreter<'a> {
                 Some(_) => Err(Error::runtime(
                     format!("cannot modify constant `{name}`"),
                     Some(expr.span),
-                )),
+                ).into()),
                 None => Err(Error::runtime(
                     format!("undefined variable `{name}`"),
                     Some(expr.span),
-                )),
+                ).into()),
             },
             ExprKind::Field { target, name } => {
                 let span = expr.span;
                 let base = self.place_mut(target, false)?;
                 match base {
-                    Value::Object(obj) => object_slot_mut(obj, &name.name, create, max_len, span),
+                    Value::Object(obj) => {
+                        object_slot_mut(obj, &name.name, create, max_len, span)
+                            .map_err(EvalError::from)
+                    }
                     other => Err(Error::runtime(
                         format!(
                             "cannot access field `{}` on `{}`",
@@ -650,7 +829,7 @@ impl<'a> Interpreter<'a> {
                             other.type_of()
                         ),
                         Some(span),
-                    )),
+                    ).into()),
                 }
             }
             ExprKind::Index { target, index } => {
@@ -660,6 +839,7 @@ impl<'a> Interpreter<'a> {
                 match (base, idx) {
                     (Value::Object(obj), Value::Str(key)) => {
                         object_slot_mut(obj, &key, create, max_len, span)
+                            .map_err(EvalError::from)
                     }
                     (Value::Vec(items), Value::Int(i)) => {
                         let len = items.len();
@@ -667,24 +847,24 @@ impl<'a> Interpreter<'a> {
                             Err(Error::runtime(
                                 format!("index {i} out of range (length {len})"),
                                 Some(span),
-                            ))
+                            ).into())
                         } else {
                             Ok(&mut items[i as usize])
                         }
                     }
-                    _ => Err(Error::runtime("invalid index operation", Some(span))),
+                    _ => Err(Error::runtime("invalid index operation", Some(span)).into()),
                 }
             }
             _ => Err(Error::runtime(
                 "expression is not assignable",
                 Some(expr.span),
-            )),
+            ).into()),
         }
     }
 
     // ---- calls ---------------------------------------------------------------------
 
-    fn eval_named_call(&mut self, e: &Expr, name: &str, args: &[Expr]) -> Result<Value> {
+    fn eval_named_call(&mut self, e: &Expr, name: &str, args: &[Expr]) -> std::result::Result<Value, EvalError> {
         let mut values = Vec::with_capacity(args.len());
         for a in args {
             values.push(self.eval_expr(a)?);
@@ -693,16 +873,51 @@ impl<'a> Interpreter<'a> {
         let overridden = SOFT_BUILTINS.contains(&name)
             && (self.fns.contains_key(name) || self.host.get(name).is_some());
 
-        match name {
-            "abs" | "min" | "max" | "floor" | "ceil" | "round" | "sqrt" | "pow" if !overridden => {
-                return stdlib::math(name, &values, e.span, &self.limits);
+        // A closure stored in a variable shadows functions/host fns of
+        // the same name in call position (lexical binding wins).
+        if let Some(f) = self.env.get(name).cloned() {
+            if matches!(f, Value::Function(_)) {
+                return self.call_fn_value(&f, values, e.span);
             }
-            "str" => return stdlib::math("str", &values, e.span, &self.limits),
+        }
+
+        match name {
+            "abs" | "min" | "max" | "floor" | "ceil" | "round" | "sqrt" | "pow" | "sin" | "cos"
+            | "atan2" if !overridden => {
+                return stdlib::math(name, &values, e.span, &self.limits).map_err(EvalError::from);
+            }
+            "map" | "filter" | "fold" | "sort_by" if !overridden => {
+                return self.eval_higher_order(name, values, e.span);
+            }
+            "rand" if !overridden => {
+                return Ok(Value::Float(stdlib::rand_float()));
+            }
+            "rand_int" if !overridden => {
+                return match values.first() {
+                    Some(Value::Int(n)) if *n > 0 => {
+                        Ok(Value::Int(stdlib::rand_int_below(*n)))
+                    }
+                    Some(Value::Int(n)) => Err(Error::runtime(
+                        format!("`rand_int` expects a positive max, found {n}"),
+                        Some(e.span),
+                    )
+                    .into()),
+                    _ => Err(Error::runtime(
+                        "`rand_int` expects an int max",
+                        Some(e.span),
+                    )
+                    .into()),
+                };
+            }
+            "str" => {
+                return stdlib::math("str", &values, e.span, &self.limits)
+                    .map_err(EvalError::from);
+            }
             "print" => {
                 // String literals with `{}` placeholders were already turned
                 // into one template string by the parser.
                 let Some(value) = values.into_iter().next() else {
-                    return Err(Error::runtime("print expects a value", Some(e.span)));
+                    return Err(Error::runtime("print expects a value", Some(e.span)).into());
                 };
                 let line = match value {
                     Value::Str(text) => text,
@@ -716,7 +931,7 @@ impl<'a> Interpreter<'a> {
                             self.limits.max_output_bytes
                         ),
                         Some(e.span),
-                    ));
+                    ).into());
                 }
                 (self.print)(&line);
                 return Ok(Value::Void);
@@ -724,7 +939,7 @@ impl<'a> Interpreter<'a> {
             "typeof" => {
                 return match values.first() {
                     Some(v) => Ok(Value::Type(v.type_of())),
-                    None => Err(Error::runtime("typeof expects an argument", Some(e.span))),
+                    None => Err(Error::runtime("typeof expects an argument", Some(e.span)).into()),
                 };
             }
             "json_parse" => {
@@ -733,7 +948,7 @@ impl<'a> Interpreter<'a> {
                         Ok(v) => Value::Result(Ok(Box::new(v))),
                         Err(err) => Value::Result(Err(Box::new(Value::Str(err.message)))),
                     }),
-                    _ => Err(Error::runtime("json_parse expects a string", Some(e.span))),
+                    _ => Err(Error::runtime("json_parse expects a string", Some(e.span)).into()),
                 };
             }
             "serialize" | "serialize_pretty" => {
@@ -748,15 +963,17 @@ impl<'a> Interpreter<'a> {
                         self.check_str_len(text.len(), e.span)?;
                         Ok(Value::Str(text))
                     }
-                    None => Err(Error::runtime("serialize expects a value", Some(e.span))),
+                    None => Err(Error::runtime("serialize expects a value", Some(e.span)).into()),
                 };
             }
-            "int" => return to_int(values.into_iter().next(), e.span),
+            "int" => {
+                return to_int(values.into_iter().next(), e.span).map_err(EvalError::from);
+            }
             "float" => {
                 return match values.into_iter().next() {
                     Some(Value::Int(n)) => Ok(Value::Float(n as f64)),
                     Some(Value::Float(x)) => Ok(Value::Float(x)),
-                    _ => Err(Error::runtime("float expects a number", Some(e.span))),
+                    _ => Err(Error::runtime("float expects a number", Some(e.span)).into()),
                 };
             }
             _ => {}
@@ -767,12 +984,12 @@ impl<'a> Interpreter<'a> {
         }
         let host: &'a HostRegistry = self.host;
         if let Some(f) = host.get(name) {
-            return f.call(&values).map_err(|err| at(err, e.span));
+            return f.call(&values).map_err(|err| EvalError::Runtime(at(err, e.span)));
         }
         Err(Error::runtime(
             format!("unknown function `{name}`"),
             Some(e.span),
-        ))
+        ).into())
     }
 
     // ---- match ------------------------------------------------------------------
@@ -783,7 +1000,7 @@ impl<'a> Interpreter<'a> {
         scrutinee: &Expr,
         arms: &'m [MatchArm],
         span: Span,
-    ) -> Result<(&'m MatchArm, Vec<Binding>)> {
+    ) -> std::result::Result<(&'m MatchArm, Vec<Binding>), EvalError> {
         let value = self.eval_expr(scrutinee)?;
         for arm in arms {
             let mut binds: Vec<(String, Value)> = Vec::new();
@@ -795,10 +1012,10 @@ impl<'a> Interpreter<'a> {
         Err(Error::runtime(
             "no arm of the `match` matched the value",
             Some(span),
-        ))
+        ).into())
     }
 
-    fn exec_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> Result<Flow> {
+    fn exec_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> std::result::Result<Flow, EvalError> {
         let (arm, bindings) = self.select_arm(scrutinee, arms, span)?;
         match &arm.body {
             ArmBody::Block(b) => self.exec_block_with(b, bindings),
@@ -814,7 +1031,7 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn eval_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> Result<Value> {
+    fn eval_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> std::result::Result<Value, EvalError> {
         let (arm, bindings) = self.select_arm(scrutinee, arms, span)?;
         match &arm.body {
             ArmBody::Expr(body) => {
@@ -829,7 +1046,7 @@ impl<'a> Interpreter<'a> {
             ArmBody::Block(_) => Err(Error::runtime(
                 "a block arm cannot be used in a `match` that produces a value",
                 Some(arm.span),
-            )),
+            ).into()),
         }
     }
 
@@ -870,7 +1087,7 @@ impl<'a> Interpreter<'a> {
         target: &Expr,
         name: &str,
         args: &[Expr],
-    ) -> Result<Value> {
+    ) -> std::result::Result<Value, EvalError> {
         let mut values = Vec::with_capacity(args.len());
         for a in args {
             values.push(self.eval_expr(a)?);
@@ -885,22 +1102,185 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 let place = self.place_mut(target, false)?;
-                stdlib::mutate(name, place, values, e.span, &limits)
+                stdlib::mutate(name, place, values, e.span, &limits).map_err(EvalError::from)
             }
             // Everything else only reads (see `stdlib::call_method`).
             _ => {
                 if is_place(target) {
                     let recv = self.place_ref(target)?;
                     stdlib::call_method(name, recv, &values, e.span, &limits)
+                        .map_err(EvalError::from)
                 } else {
                     let recv = self.eval_expr(target)?;
                     stdlib::call_method(name, &recv, &values, e.span, &limits)
+                        .map_err(EvalError::from)
                 }
             }
         }
     }
 
-    fn call_user(&mut self, decl: &FnDecl, args: Vec<Value>, span: Option<Span>) -> Result<Value> {
+    /// Call a closure value (from a lambda literal or a variable holding
+    /// one). Captures are by value: the body runs on a fresh environment
+    /// seeded with the snapshot taken at creation, so later mutation of
+    /// the captured variables does not leak in (or out).
+    fn call_closure(
+        &mut self,
+        closure: &Closure,
+        args: Vec<Value>,
+        span: Span,
+    ) -> std::result::Result<Value, EvalError> {
+        if args.len() != closure.params.len() {
+            return Err(Error::runtime(
+                format!(
+                    "function expects {} argument(s), got {}",
+                    closure.params.len(),
+                    args.len()
+                ),
+                Some(span),
+            )
+            .into());
+        }
+        for (v, (_, ty)) in args.iter().zip(&closure.params) {
+            if !value_conforms(v, ty) {
+                return Err(Error::runtime(
+                    format!("argument must be `{ty}`, got `{}`", v.type_of()),
+                    Some(span),
+                )
+                .into());
+            }
+        }
+        if self.depth >= self.limits.max_call_depth {
+            return Err(Error::runtime(
+                format!(
+                    "call stack overflow (more than {} nested calls)",
+                    self.limits.max_call_depth
+                ),
+                Some(span),
+            )
+            .into());
+        }
+        let saved = std::mem::replace(&mut self.env, Env::new());
+        for (name, value, mutable) in &closure.captured {
+            self.env.declare(name, value.clone(), *mutable);
+        }
+        self.env.enter_frame();
+        for ((name, _), v) in closure.params.iter().zip(args) {
+            self.env.declare(name, v, true);
+        }
+        self.depth += 1;
+        self.fn_rets.push(closure.ret.clone());
+        let result = match &closure.body {
+            LambdaBody::Expr(inner) => self.eval_expr(inner),
+            LambdaBody::Block(block) => match self.exec_block(block) {
+                Ok(Flow::Return(v)) => Ok(v),
+                Ok(_) => Ok(Value::Void),
+                Err(e) => Err(e),
+            },
+        };
+        self.fn_rets.pop();
+        self.depth -= 1;
+        self.env = saved;
+        match result {
+            Err(EvalError::EarlyReturn(v)) => Ok(v),
+            other => other,
+        }
+    }
+
+    fn call_fn_value(
+        &mut self,
+        f: &Value,
+        args: Vec<Value>,
+        span: Span,
+    ) -> std::result::Result<Value, EvalError> {
+        match f {
+            Value::Function(closure) => self.call_closure(closure, args, span),
+            other => Err(Error::runtime(
+                format!("`{}` is not callable", other.type_of()),
+                Some(span),
+            )
+            .into()),
+        }
+    }
+
+    /// `map` / `filter` / `fold` / `sort_by` over a vector value.
+    fn eval_higher_order(
+        &mut self,
+        name: &str,
+        values: Vec<Value>,
+        span: Span,
+    ) -> std::result::Result<Value, EvalError> {
+        let err = |msg: String| EvalError::Runtime(Error::runtime(msg, Some(span)));
+        let items = match values.first() {
+            Some(Value::Vec(items)) => items.clone(),
+            Some(other) => {
+                return Err(err(format!(
+                    "`{name}` expects a vector, got `{}`",
+                    other.type_of()
+                )));
+            }
+            None => return Err(err(format!("`{name}` expects arguments"))),
+        };
+        if name == "fold" {
+            if values.len() != 3 {
+                return Err(err("`fold` expects 3 arguments".into()));
+            }
+            let f = values[2].clone();
+            let mut acc = values[1].clone();
+            for item in items {
+                acc = self.call_fn_value(&f, vec![acc, item], span)?;
+            }
+            return Ok(acc);
+        }
+        let f = values
+            .get(1)
+            .cloned()
+            .ok_or_else(|| err(format!("`{name}` expects 2 arguments")))?;
+        match name {
+            "map" => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(self.call_fn_value(&f, vec![item], span)?);
+                }
+                Ok(Value::Vec(out))
+            }
+            "filter" => {
+                let mut out = Vec::new();
+                for item in items {
+                    match self.call_fn_value(&f, vec![item.clone()], span)? {
+                        Value::Bool(true) => out.push(item),
+                        Value::Bool(false) => {}
+                        other => {
+                            return Err(err(format!(
+                                "`filter` predicate must return `bool`, got `{}`",
+                                other.type_of()
+                            )));
+                        }
+                    }
+                }
+                Ok(Value::Vec(out))
+            }
+            _ => {
+                // sort_by
+                let mut keyed: Vec<(usize, Value)> = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    keyed.push((i, self.call_fn_value(&f, vec![item.clone()], span)?));
+                }
+                if let Some((_, first)) = keyed.first() {
+                    for (_, k) in &keyed {
+                        if cmp_keys(first, k).is_none() {
+                            return Err(err("`sort_by` keys are not comparable".into()));
+                        }
+                    }
+                }
+                keyed.sort_by(|a, b| cmp_keys(&a.1, &b.1).unwrap_or(std::cmp::Ordering::Equal));
+                Ok(Value::Vec(
+                    keyed.into_iter().map(|(i, _)| items[i].clone()).collect(),
+                ))
+            }
+        }
+    }
+
+    fn call_user(&mut self, decl: &FnDecl, args: Vec<Value>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
         if self.depth >= self.limits.max_call_depth {
             return Err(Error::runtime(
                 format!(
@@ -908,17 +1288,40 @@ impl<'a> Interpreter<'a> {
                     self.limits.max_call_depth
                 ),
                 span,
-            ));
+            ).into());
         }
         self.depth += 1;
         self.env.enter_frame();
         let result = self.run_fn(decl, args, span);
         self.env.exit_frame();
         self.depth -= 1;
+        // An early return (`?`) from the callee's own body/defaults is
+        // that function's result, never an error for the caller.
+        match result {
+            Err(EvalError::EarlyReturn(v)) => Ok(v),
+            other => other,
+        }
+    }
+
+    fn run_fn(&mut self, decl: &FnDecl, args: Vec<Value>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
+        let ret = self
+            .script
+            .info
+            .functions
+            .get(decl.name.name.as_str())
+            .map(|sig| sig.ret.clone());
+        let pushed = ret.is_some();
+        if let Some(ret) = ret {
+            self.fn_rets.push(ret);
+        }
+        let result = self.run_fn_inner(decl, args, span);
+        if pushed {
+            self.fn_rets.pop();
+        }
         result
     }
 
-    fn run_fn(&mut self, decl: &FnDecl, args: Vec<Value>, span: Option<Span>) -> Result<Value> {
+    fn run_fn_inner(&mut self, decl: &FnDecl, args: Vec<Value>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
         // Defaults are evaluated now (call time), before any parameter is
         // visible, so they only see globals.
         let mut supplied = args.into_iter();
@@ -932,7 +1335,7 @@ impl<'a> Interpreter<'a> {
                         return Err(Error::runtime(
                             format!("missing argument `{}`", p.name.name),
                             span,
-                        ));
+                        ).into());
                     }
                 },
             };
@@ -943,12 +1346,28 @@ impl<'a> Interpreter<'a> {
         }
         match self.exec_block(&decl.body)? {
             Flow::Return(v) => Ok(v),
-            Flow::Normal => Ok(Value::Void),
+            // Break/Continue cannot reach here (the checker confines them
+            // to loops, which consume them); treat as falling off the end.
+            _ => Ok(Value::Void),
         }
     }
 }
 
 // ---- helpers --------------------------------------------------------------------
+
+/// Ordering for `sort_by` keys: numbers compare numerically across
+/// int/float, strings lexicographically, bools false < true.
+fn cmp_keys(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
+        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
+        (Value::Int(x), Value::Float(y)) => (*x as f64).partial_cmp(y),
+        (Value::Float(x), Value::Int(y)) => x.partial_cmp(&(*y as f64)),
+        (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
+        (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),
+        _ => None,
+    }
+}
 
 fn is_container(v: &Value) -> bool {
     matches!(

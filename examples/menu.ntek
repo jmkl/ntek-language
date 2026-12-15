@@ -1,0 +1,29 @@
+#!/usr/bin/env ntek
+// Select-menu demos (needs a `terminal`-feature build):
+//   cargo build --release --features terminal --bin ntek
+//   ./target/release/ntek run examples/menu.ntek
+//
+// menu() picks one item; menu_multi() toggles many with SPACE and
+// confirms with Enter. Arrows/j/k move, q/Esc/Ctrl-C cancels.
+
+let choice: option<str> = menu("MAIN MENU", ["New game", "Load game", "Settings", "Quit"]);
+
+let msg: str = match choice {
+    some("New game") => "starting a new game...",
+    some("Load game") => "loading your saved game...",
+    some("Settings") => "opening settings...",
+    some("Quit") => "bye!",
+    none => "cancelled",
+    _ => "unknown choice",
+};
+
+print(msg);
+
+let picks: option<vec<str>> = menu_multi("EXPORT FILES", ["report.txt", "notes.txt", "photo.png"]);
+
+let out: str = match picks {
+    some(list) => format("exporting {} file(s)", list.len()),
+    none => "nothing exported",
+};
+
+print(out);

@@ -1,23 +1,40 @@
-//! Language-server logic for ntek. It does no I/O, so it is easy to test:
-//! the `ntek-lsp` binary frames JSON-RPC over stdio and feeds every message to
-//! [`Server::handle`], which returns the messages to send back.
+//! Language-server logic for ntek, kept testable in-process: the
+//! `ntek-lsp` binary frames JSON-RPC over stdio and feeds every message to
+//! [`Server::handle`], which returns the messages to send back. (Diagnostics
+//! resolve imports on disk, and `ntek-lsp.json` manifests may run a configured
+//! declaration command.)
 //!
 //! Features
 //! - diagnostics: lex, parse and type errors (with ranges)
-//! - hover and go-to-definition for top-level `fn` / `json` / `let` / `const`
+//! - hover, and go-to-definition for locals/params, top-level
+//!   `fn` / `json` / `let` / `const`, and names from imported modules
 //! - document symbols (outline)
 //! - completion: keywords, types, built-ins, names declared in the file, and
 //!   the json / vec methods after a `.`
 //!
-//! The editor does not know your app's host functions. Declare them through
-//! `initializationOptions`:
-//! `{"hostFunctions": [{"name": "send", "params": ["str", "json"], "ret": "bool"}]}`
+//! The standard IO host functions are always known (generated from the
+//! same registry the `ntek` CLI registers). The editor does not know your
+//! app's _other_ host functions: declare them in a
+//! `ntek-lsp.json` manifest (searched upward from the opened file) and/or
+//! through `initializationOptions`, in either case as
+//! `{"hostFunctions": [{"name": "send", "params": ["str", "json"], "ret": "bool"}]}`.
+//! A manifest may also carry `"hostFunctionsCommand": ["argv", ...]`: the
+//! LSP runs it once per session and merges the declarations it prints
+//! (a JSON array, or `{"hostFunctions": [...]}`) — hosts generate these
+//! from their real registries (`Engine::host_signatures`), so editor
+//! signatures cannot drift from runtime ones.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
+use crate::ast::{
+    ArmBody, Block, ElseBranch, Expr, ExprKind, IfCond, IfStmt, LambdaBody, MatchArm, Pat,
+    PatKind, Pattern, Stmt, StmtKind, TemplatePiece,
+};
 use crate::check::resolve_type;
 use crate::engine::Engine;
 use crate::format::format_source;
+use crate::host_io::{IoOptions, register_io_fns};
 use crate::lexer::Lexer;
 use crate::parser::Parser;
 use crate::token::{Token, TokenKind};
@@ -25,12 +42,12 @@ use crate::types::Type;
 use crate::value::Value;
 
 const KEYWORDS: &[&str] = &[
-    "let", "const", "fn", "return", "if", "else", "for", "in", "while", "json", "true", "false",
-    "match", "enum", "import",
+    "let", "const", "fn", "return", "try", "if", "else", "for", "in", "while", "json", "true",
+    "false", "match", "enum", "import",
 ];
 const CONTEXTUAL: &[&str] = &["some", "ok", "err", "none", "null"];
 const TYPES: &[&str] = &[
-    "int", "float", "bool", "str", "void", "json", "vec", "option", "result",
+    "int", "float", "bool", "str", "void", "json", "vec", "option", "result", "fn",
 ];
 
 const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
@@ -72,6 +89,27 @@ const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
     ("round", "`round(x): int` halves round away from zero."),
     ("sqrt", "`sqrt(x): float`"),
     ("pow", "`pow(base, exp): float`"),
+    ("sin", "`sin(x): float`"),
+    ("cos", "`cos(x): float`"),
+    ("atan2", "`atan2(y, x): float` angle of (x, y) in radians."),
+    ("rand", "`rand(): float` uniform in [0, 1)."),
+    ("rand_int", "`rand_int(n): int` uniform in [0, n)."),
+    (
+        "map",
+        "`map(vec, |x| f(x))` applies a lambda to every element, returning a new vec.",
+    ),
+    (
+        "filter",
+        "`filter(vec, |x| pred(x))` keeps the elements where the predicate returns `true`.",
+    ),
+    (
+        "fold",
+        "`fold(vec, init, |acc, x| f(acc, x))` reduces a vec to a single value, left to right.",
+    ),
+    (
+        "sort_by",
+        "`sort_by(vec, |x| key(x))` returns the vec sorted ascending by the lambda's key (int, float, str or bool).",
+    ),
     (
         "decode",
         "`decode<T>(json): result<T, str>` checks a json value against a type or schema.",
@@ -80,6 +118,34 @@ const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
         "deserialize",
         "`deserialize<T>(text): result<T, str>` parses JSON text into a typed value.",
     ),
+    ("read_file", "`read_file(path): result<str, str>` whole file as UTF-8 text (IO host fn)."),
+    ("write_file", "`write_file(path, content): result<void, str>` creates parent dirs (IO host fn)."),
+    ("append_file", "`append_file(path, content): result<void, str>` (IO host fn)."),
+    ("read_lines", "`read_lines(path): result<vec<str>, str>` lines without terminators (IO host fn)."),
+    ("list_dir", "`list_dir(path): result<vec<str>, str>` sorted entry names (IO host fn)."),
+    ("file_exists", "`file_exists(path): bool` (IO host fn)."),
+    ("is_dir", "`is_dir(path): bool` (IO host fn)."),
+    ("make_dir", "`make_dir(path): result<void, str>` recursive mkdir (IO host fn)."),
+    ("remove_file", "`remove_file(path): result<void, str>` (IO host fn)."),
+    ("remove_dir", "`remove_dir(path): result<void, str>` recursive delete (IO host fn)."),
+    ("move_path", "`move_path(src, dst): result<void, str>` rename a file or directory (IO host fn)."),
+    ("copy_file", "`copy_file(src, dst): result<void, str>` binary-safe file copy (IO host fn)."),
+    ("copy_dir", "`copy_dir(src, dst): result<void, str>` recursive binary-safe directory copy (IO host fn)."),
+    ("file_info", "`file_info(path): result<json, str>` `{size, modified_ms, is_dir}` (IO host fn)."),
+    ("touch", "`touch(path): result<void, str>` create if missing and update times (IO host fn)."),
+    ("temp_dir", "`temp_dir(): result<str, str>` new unique empty directory (IO host fn)."),
+    ("temp_file", "`temp_file(): result<str, str>` new unique empty file (IO host fn)."),
+    ("which", "`which(program): option<str>` resolve a program via PATH (IO host fn)."),
+    ("env", "`env(name): option<str>` environment variable, `none` when unset (IO host fn)."),
+    ("cwd", "`cwd(): result<str, str>` current working directory (IO host fn)."),
+    ("args", "`args(): vec<str>` script arguments (IO host fn)."),
+    ("read_stdin", "`read_stdin(): str` all of stdin (IO host fn)."),
+    ("read_line", "`read_line(): option<str>` one line or `none` at EOF (IO host fn)."),
+    ("eprint", "`eprint(text)` write text plus a newline to stderr (IO host fn)."),
+    ("now_ms", "`now_ms(): int` epoch milliseconds (IO host fn)."),
+    ("sleep_ms", "`sleep_ms(ms)` (IO host fn)."),
+    ("exec", "`exec(argv): result<str, str>` run a program, capturing stdout (IO host fn, opt-in)."),
+    ("exit", "`exit(code)` terminates the process (IO host fn, opt-in)."),
 ];
 
 const METHODS: &[(&str, &str)] = &[
@@ -532,13 +598,48 @@ impl HostDecl {
 pub struct Server {
     docs: HashMap<String, String>,
     host: Vec<HostDecl>,
+    /// argv keys of host-declaration commands already run this session.
+    ran_host_commands: Vec<String>,
+    /// `ntek-lsp.json` manifests already applied this session.
+    applied_manifests: Vec<PathBuf>,
     shutdown: bool,
     exit: bool,
 }
 
+/// The standard IO host surface — the same registrations the `ntek` CLI
+/// makes, generated from the live registry so it cannot drift. These are
+/// known everywhere; host-specific functions (QR's `batchplay`, `key_*`,
+/// ...) layer on top via initialization options or a `ntek-lsp.json` manifest,
+/// and later declarations win name collisions.
+fn standard_host_decls() -> Vec<HostDecl> {
+    let mut engine = Engine::new();
+    register_io_fns(
+        &mut engine,
+        IoOptions {
+            allow_exit: true,
+            allow_exec: true,
+            ..Default::default()
+        },
+    );
+    #[cfg(feature = "terminal")]
+    crate::host_term::register_terminal_fns(&mut engine);
+    engine
+        .host_signatures()
+        .into_iter()
+        .map(|hf| HostDecl {
+            name: hf.name,
+            params: hf.params,
+            ret: hf.ret,
+        })
+        .collect()
+}
+
 impl Server {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            host: standard_host_decls(),
+            ..Self::default()
+        }
     }
 
     /// `Some(code)` once the client sent `exit` (0 after a clean `shutdown`).
@@ -578,6 +679,7 @@ impl Server {
                 match (uri, text) {
                     (Some(uri), Some(text)) => {
                         self.docs.insert(uri.to_string(), text.to_string());
+                        self.discover_manifest(uri);
                         vec![self.publish(uri)]
                     }
                     _ => Vec::new(),
@@ -627,32 +729,121 @@ impl Server {
     }
 
     fn configure(&mut self, params: &Value) {
-        let list = get(params, "initializationOptions").and_then(|o| get(o, "hostFunctions"));
-        let Some(Value::Vec(items)) = list else {
+        if let Some(opts) = get(params, "initializationOptions") {
+            self.apply_host_decls(opts);
+        }
+    }
+
+    fn push_host_decl(&mut self, item: &Value) {
+        let Some(name) = get_str(item, "name") else {
             return;
         };
-        for item in items {
-            let Some(name) = get_str(item, "name") else {
-                continue;
-            };
-            let param_types: Vec<Type> = match get(item, "params") {
-                Some(Value::Vec(ps)) => ps
-                    .iter()
-                    .map(|p| match p {
-                        Value::Str(t) => parse_type_str(t).unwrap_or(Type::Json),
-                        _ => Type::Json,
-                    })
-                    .collect(),
+        let param_types: Vec<Type> = match get(item, "params") {
+            Some(Value::Vec(ps)) => ps
+                .iter()
+                .map(|p| match p {
+                    Value::Str(t) => parse_type_str(t).unwrap_or(Type::Json),
+                    _ => Type::Json,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let ret = get_str(item, "ret")
+            .and_then(parse_type_str)
+            .unwrap_or(Type::Void);
+        self.host.push(HostDecl {
+            name: name.to_string(),
+            params: param_types,
+            ret,
+        });
+    }
+
+    /// Apply `hostFunctions` declarations and an optional
+    /// `hostFunctionsCommand` from a JSON object (initialization options
+    /// or a `ntek-lsp.json` manifest). The command is run once per session
+    /// (cached by argv); its stdout must be a declarations array or
+    /// `{"hostFunctions": [...]}`. Command declarations are pushed last,
+    /// so they win name collisions in the engine registry.
+    fn apply_host_decls(&mut self, obj: &Value) {
+        if let Some(Value::Vec(items)) = get(obj, "hostFunctions") {
+            for item in items {
+                self.push_host_decl(item);
+            }
+        }
+        if let Some(Value::Vec(parts)) = get(obj, "hostFunctionsCommand") {
+            let argv: Vec<String> = parts
+                .iter()
+                .filter_map(|p| match p {
+                    Value::Str(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect();
+            if argv.len() == parts.len() && !argv.is_empty() {
+                self.run_host_command(&argv);
+            }
+        }
+    }
+
+    fn run_host_command(&mut self, argv: &[String]) {
+        let key = argv.join("\u{1f}");
+        if self.ran_host_commands.contains(&key) {
+            return;
+        }
+        self.ran_host_commands.push(key);
+        let Ok(output) = std::process::Command::new(&argv[0]).args(&argv[1..]).output() else {
+            return;
+        };
+        if !output.status.success() {
+            return;
+        }
+        let Ok(text) = String::from_utf8(output.stdout) else {
+            return;
+        };
+        let Ok(value) = Value::from_json(&text) else {
+            return;
+        };
+        let items = match &value {
+            Value::Vec(items) => items.clone(),
+            v => match get(v, "hostFunctions") {
+                Some(Value::Vec(items)) => items.clone(),
                 _ => Vec::new(),
+            },
+        };
+        for item in &items {
+            self.push_host_decl(item);
+        }
+    }
+
+    /// Find `ntek-lsp.json` walking up from the document's directory and
+    /// apply it (once per manifest path per session).
+    fn discover_manifest(&mut self, uri: &str) {
+        let Some(path) = uri_to_path(uri) else {
+            return;
+        };
+        let Some(mut dir) = path.parent().map(|p| p.to_path_buf()) else {
+            return;
+        };
+        for _ in 0..16 {
+            let candidate = dir.join("ntek-lsp.json");
+            if self.applied_manifests.contains(&candidate) {
+                return;
+            }
+            let text = self
+                .docs
+                .get(&uri_of(&candidate))
+                .cloned()
+                .or_else(|| std::fs::read_to_string(&candidate).ok());
+            if let Some(text) = text {
+                self.applied_manifests.push(candidate);
+                if let Ok(value) = Value::from_json(&text) {
+                    self.apply_host_decls(&value);
+                }
+                return;
+            }
+            let Some(parent) = dir.parent() else {
+                break;
             };
-            let ret = get_str(item, "ret")
-                .and_then(parse_type_str)
-                .unwrap_or(Type::Void);
-            self.host.push(HostDecl {
-                name: name.to_string(),
-                params: param_types,
-                ret,
-            });
+            dir = parent.to_path_buf();
         }
     }
 
@@ -682,59 +873,63 @@ impl Server {
     }
 
     /// Diagnostics for a document; `import` is resolved next to the file.
+    /// One diagnostic per collected error (checker recovers between
+    /// declarations, so independent mistakes all show at once).
     pub fn diagnostics_for(&self, uri: &str, text: &str) -> Vec<Value> {
         let engine = self.engine();
-        let result = match uri_to_path(uri) {
-            Some(path) => engine.compile_at(text, &path),
-            None => engine.compile(text),
+        let errors = match uri_to_path(uri) {
+            Some(path) => engine.check_at(text, &path),
+            None => engine.check_all(text),
         };
-        match result {
-            Ok(_) => Vec::new(),
-            Err(e) if e.module.is_some() => {
-                // The error is in an imported file: show it on the first line.
-                let module = e.module.as_ref().map(|m| m.0.clone()).unwrap_or_default();
-                let at = e
-                    .span
-                    .map(|s| format!(" at {}:{}", s.line, s.col))
-                    .unwrap_or_default();
-                let end = text.chars().next().map(|c| c.len_utf8()).unwrap_or(0);
-                vec![Value::json_object([
-                    ("range", range(text, 0, end)),
-                    ("severity", i(1)),
-                    ("source", s("ntek")),
-                    ("code", s(e.kind.label())),
-                    (
-                        "message",
-                        s(&format!("in module `{module}`{at}: {}", e.message)),
-                    ),
-                ])]
-            }
-            Err(e) => {
-                let (start, end) = match e.span {
-                    Some(sp) => {
-                        let start = sp.start.min(text.len());
-                        let mut end = sp.end.max(start).min(text.len());
-                        if end == start {
-                            // zero-width (e.g. end of file): highlight one character
-                            end = text[start..]
-                                .chars()
-                                .next()
-                                .map(|c| start + c.len_utf8())
-                                .unwrap_or(start);
-                        }
-                        (start, end)
-                    }
-                    None => (0, 0),
-                };
-                vec![Value::json_object([
-                    ("range", range(text, start, end)),
-                    ("severity", i(1)),
-                    ("source", s("ntek")),
-                    ("code", s(e.kind.label())),
-                    ("message", s(&e.message)),
-                ])]
-            }
+        errors
+            .iter()
+            .map(|e| Self::one_diagnostic(e, text))
+            .collect()
+    }
+
+    fn one_diagnostic(e: &crate::error::Error, text: &str) -> Value {
+        if e.module.is_some() {
+            // The error is in an imported file: show it on the first line.
+            let module = e.module.as_ref().map(|m| m.0.clone()).unwrap_or_default();
+            let at = e
+                .span
+                .map(|s| format!(" at {}:{}", s.line, s.col))
+                .unwrap_or_default();
+            let end = text.chars().next().map(|c| c.len_utf8()).unwrap_or(0);
+            return Value::json_object([
+                ("range", range(text, 0, end)),
+                ("severity", i(1)),
+                ("source", s("ntek")),
+                ("code", s(e.kind.label())),
+                (
+                    "message",
+                    s(&format!("in module `{module}`{at}: {}", e.message)),
+                ),
+            ]);
         }
+        let (start, end) = match e.span {
+            Some(sp) => {
+                let start = sp.start.min(text.len());
+                let mut end = sp.end.max(start).min(text.len());
+                if end == start {
+                    // zero-width (e.g. end of file): highlight one character
+                    end = text[start..]
+                        .chars()
+                        .next()
+                        .map(|c| start + c.len_utf8())
+                        .unwrap_or(start);
+                }
+                (start, end)
+            }
+            None => (0, 0),
+        };
+        Value::json_object([
+            ("range", range(text, start, end)),
+            ("severity", i(1)),
+            ("source", s("ntek")),
+            ("code", s(e.kind.label())),
+            ("message", s(&e.message)),
+        ])
     }
 
     // ---- requests ----------------------------------------------------------------------
@@ -814,13 +1009,69 @@ impl Server {
         let Some((word, _, _)) = word_at(text, offset) else {
             return Value::Null;
         };
-        match declarations(text).iter().find(|d| d.name == word) {
-            Some(d) => Value::json_object([
+        // 1) Scoped resolution in this file (params, locals, pattern and
+        //    lambda bindings, top-level names) via the AST.
+        if let Some((start, end)) = local_definition(text, offset) {
+            return Value::json_object([
+                ("uri", s(&uri)),
+                ("range", range(text, start, end)),
+            ]);
+        }
+        // 2) Same-file top-level declarations (also the fallback when the
+        //    document does not parse).
+        if let Some(d) = declarations(text).iter().find(|d| d.name == word) {
+            return Value::json_object([
                 ("uri", s(&uri)),
                 ("range", range(text, d.name_start, d.name_end)),
-            ]),
-            None => Value::Null,
+            ]);
         }
+        // 3) Imported modules (transitively), resolved relative to this
+        //    file — the same way `compile_at` loads them.
+        if let Some(path) = uri_to_path(&uri) {
+            let mut visited = Vec::new();
+            if let Some((file_uri, file_text, start, end)) =
+                self.definition_in_imports(&path, text, &word, &mut visited)
+            {
+                return Value::json_object([
+                    ("uri", s(&file_uri)),
+                    ("range", range(&file_text, start, end)),
+                ]);
+            }
+        }
+        Value::Null
+    }
+
+    fn definition_in_imports(
+        &self,
+        from_file: &Path,
+        from_text: &str,
+        word: &str,
+        visited: &mut Vec<PathBuf>,
+    ) -> Option<(String, String, usize, usize)> {
+        for module in imports_of(from_text) {
+            for path in module_candidates(from_file, &module) {
+                if visited.contains(&path) {
+                    continue;
+                }
+                visited.push(path.clone());
+                let uri = uri_of(&path);
+                let Some(text) = self
+                    .docs
+                    .get(&uri)
+                    .cloned()
+                    .or_else(|| std::fs::read_to_string(&path).ok())
+                else {
+                    continue;
+                };
+                if let Some(d) = declarations(&text).iter().find(|d| d.name == word) {
+                    return Some((uri, text, d.name_start, d.name_end));
+                }
+                if let Some(found) = self.definition_in_imports(&path, &text, word, visited) {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
 
     fn document_symbols(&self, params: &Value) -> Value {
@@ -893,6 +1144,349 @@ impl Server {
             }
         }
         arr(items)
+    }
+}
+
+/// Resolve the identifier at `offset` to a same-file declaration span
+/// (name start/end) via the AST: parameters, locals, pattern bindings,
+/// lambda parameters, and top-level names (seeded from `declarations`).
+fn local_definition(text: &str, offset: usize) -> Option<(usize, usize)> {
+    // `tokens_of` yields an empty vec on lex errors; the parser requires
+    // an `Eof`-terminated stream, so bail out to the textual fallbacks.
+    let tokens = tokens_of(text);
+    if !matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Eof)) {
+        return None;
+    }
+    let program = Parser::new(tokens).parse_program().ok()?;
+    let root: HashMap<String, (usize, usize)> = declarations(text)
+        .iter()
+        .map(|d| (d.name.clone(), (d.name_start, d.name_end)))
+        .collect();
+    let mut search = DefSearch {
+        target: offset,
+        scopes: vec![root],
+        found: None,
+    };
+    search.visit_stmts(&program.items);
+    search.found
+}
+
+struct DefSearch {
+    target: usize,
+    scopes: Vec<HashMap<String, (usize, usize)>>,
+    found: Option<(usize, usize)>,
+}
+
+impl DefSearch {
+    fn contains(&self, start: usize, end: usize) -> bool {
+        start <= self.target && self.target < end
+    }
+
+    fn lookup(&self, name: &str) -> Option<(usize, usize)> {
+        self.scopes.iter().rev().find_map(|s| s.get(name).copied())
+    }
+
+    fn bind(&mut self, name: &str, span: (usize, usize)) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), span);
+        }
+    }
+
+    fn visit_stmts(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            if self.found.is_some() {
+                return;
+            }
+            self.visit_stmt(stmt);
+        }
+    }
+
+    fn visit_block(&mut self, block: &Block) {
+        self.scopes.push(HashMap::new());
+        self.visit_stmts(&block.stmts);
+        self.scopes.pop();
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match &stmt.kind {
+            StmtKind::Var(v) => {
+                self.visit_expr(&v.init);
+                if self.found.is_none()
+                    && self.contains(v.name.span.start, v.name.span.end)
+                {
+                    self.found = Some((v.name.span.start, v.name.span.end));
+                    return;
+                }
+                self.bind(&v.name.name, (v.name.span.start, v.name.span.end));
+            }
+            StmtKind::Fn(f) => {
+                if self.contains(f.name.span.start, f.name.span.end) {
+                    self.found = Some((f.name.span.start, f.name.span.end));
+                    return;
+                }
+                self.scopes.push(HashMap::new());
+                for p in &f.params {
+                    self.bind(&p.name.name, (p.name.span.start, p.name.span.end));
+                }
+                self.visit_block(&f.body);
+                self.scopes.pop();
+            }
+            StmtKind::Return(Some(e)) => self.visit_expr(e),
+            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::If(i) => self.visit_if(i),
+            StmtKind::While { cond, body } => {
+                self.visit_expr(cond);
+                self.visit_block(body);
+            }
+            StmtKind::For { var, range, body } => {
+                self.visit_expr(&range.start);
+                self.visit_expr(&range.end);
+                self.scopes.push(HashMap::new());
+                self.bind(&var.name, (var.span.start, var.span.end));
+                self.visit_block(body);
+                self.scopes.pop();
+            }
+            StmtKind::ForEach { vars, iter, body } => {
+                self.visit_expr(iter);
+                self.scopes.push(HashMap::new());
+                for var in vars {
+                    self.bind(&var.name, (var.span.start, var.span.end));
+                }
+                self.visit_block(body);
+                self.scopes.pop();
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                self.visit_expr(scrutinee);
+                self.visit_arms(arms);
+            }
+            StmtKind::Block(b) => self.visit_block(b),
+            StmtKind::Expr(e) => self.visit_expr(e),
+            StmtKind::Object(_) | StmtKind::Enum(_) | StmtKind::Import(_) => {}
+        }
+    }
+
+    fn visit_if(&mut self, i: &IfStmt) {
+        match &i.cond {
+            IfCond::Expr(c) => {
+                self.visit_expr(c);
+                self.visit_block(&i.then_block);
+            }
+            IfCond::Let { pattern, value } => {
+                self.visit_expr(value);
+                self.scopes.push(HashMap::new());
+                self.collect_if_pattern(pattern);
+                self.visit_block(&i.then_block);
+                self.scopes.pop();
+            }
+        }
+        match &i.else_branch {
+            Some(boxed) => match &**boxed {
+                ElseBranch::Block(b) => self.visit_block(b),
+                ElseBranch::If(inner) => self.visit_if(inner),
+            },
+            None => {}
+        }
+    }
+
+    fn visit_arms(&mut self, arms: &[MatchArm]) {
+        for arm in arms {
+            if self.found.is_some() {
+                return;
+            }
+            self.scopes.push(HashMap::new());
+            self.collect_pattern(&arm.pattern);
+            match &arm.body {
+                ArmBody::Block(b) => self.visit_block(b),
+                ArmBody::Expr(e) => self.visit_expr(e),
+            }
+            self.scopes.pop();
+        }
+    }
+
+    /// Bindings from an `if let` pattern (`Pattern`, distinct from
+    /// match-arm `Pat`): every variant carries at most one identifier.
+    fn collect_if_pattern(&mut self, pat: &Pattern) {
+        let id = match pat {
+            Pattern::Binding(id) | Pattern::Some(id) | Pattern::Ok(id) | Pattern::Err(id) => id,
+            Pattern::None => return,
+        };
+        if self.found.is_none() && self.contains(id.span.start, id.span.end) {
+            self.found = Some((id.span.start, id.span.end));
+        }
+        self.bind(&id.name, (id.span.start, id.span.end));
+    }
+
+    fn collect_pattern(&mut self, pat: &Pat) {
+        match &pat.kind {
+            PatKind::Ident(name) => {
+                if self.found.is_none() && self.contains(pat.span.start, pat.span.end) {
+                    self.found = Some((pat.span.start, pat.span.end));
+                }
+                self.bind(name, (pat.span.start, pat.span.end));
+            }
+            PatKind::Some(inner) | PatKind::Ok(inner) | PatKind::Err(inner) => {
+                self.collect_pattern(inner)
+            }
+            PatKind::Or(alts) => {
+                for alt in alts {
+                    self.collect_pattern(alt);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn visit_expr(&mut self, e: &Expr) {
+        if self.found.is_some() {
+            return;
+        }
+        match &e.kind {
+            ExprKind::Ident(name) => {
+                if self.contains(e.span.start, e.span.end) {
+                    self.found = self.lookup(name);
+                }
+            }
+            ExprKind::Lambda { params, body } => {
+                for p in params {
+                    if self.contains(p.name.span.start, p.name.span.end) {
+                        self.found = Some((p.name.span.start, p.name.span.end));
+                        return;
+                    }
+                }
+                self.scopes.push(HashMap::new());
+                for p in params {
+                    self.bind(&p.name.name, (p.name.span.start, p.name.span.end));
+                }
+                match body {
+                    LambdaBody::Expr(inner) => self.visit_expr(inner),
+                    LambdaBody::Block(b) => self.visit_block(b),
+                }
+                self.scopes.pop();
+            }
+            ExprKind::Call { callee, args } => {
+                self.visit_expr(callee);
+                for a in args {
+                    self.visit_expr(a);
+                }
+            }
+            // Field names are not variable references.
+            ExprKind::Field { target, .. } => self.visit_expr(target),
+            ExprKind::Index { target, index } => {
+                self.visit_expr(target);
+                self.visit_expr(index);
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                self.visit_expr(lhs);
+                self.visit_expr(rhs);
+            }
+            ExprKind::Unary { expr, .. } => self.visit_expr(expr),
+            ExprKind::Ternary {
+                cond,
+                then,
+                otherwise,
+            } => {
+                self.visit_expr(cond);
+                self.visit_expr(then);
+                self.visit_expr(otherwise);
+            }
+            ExprKind::Assign { target, value, .. } => {
+                self.visit_expr(target);
+                self.visit_expr(value);
+            }
+            ExprKind::Array(items) => {
+                for item in items {
+                    self.visit_expr(item);
+                }
+            }
+            ExprKind::Object(fields) => {
+                for f in fields {
+                    self.visit_expr(&f.value);
+                }
+            }
+            ExprKind::Template(pieces) => {
+                for piece in pieces {
+                    if let TemplatePiece::Expr(inner) = piece {
+                        self.visit_expr(inner);
+                    }
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.visit_expr(scrutinee);
+                self.visit_arms(arms);
+            }
+            ExprKind::Decode { arg, .. } => self.visit_expr(arg),
+            ExprKind::Question(inner) => self.visit_expr(inner),
+            _ => {}
+        }
+    }
+}
+
+/// Import module names (`a`, `a::b`, …) in source order, token-scanned
+/// so it also works on unparseable documents.
+fn imports_of(text: &str) -> Vec<String> {
+    let tokens = tokens_of(text);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].kind != TokenKind::Import {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let mut name = String::new();
+        loop {
+            match tokens.get(i).map(|t| &t.kind) {
+                Some(TokenKind::Ident(n)) => {
+                    if !name.is_empty() {
+                        name.push_str("::");
+                    }
+                    name.push_str(n);
+                    i += 1;
+                }
+                Some(TokenKind::ColonColon) => i += 1,
+                _ => break,
+            }
+        }
+        if !name.is_empty() {
+            out.push(name);
+        }
+    }
+    out
+}
+
+fn module_path(from_file: &Path, module: &str) -> PathBuf {
+    let mut p = from_file.parent().unwrap_or(Path::new("")).to_path_buf();
+    for part in module.split("::") {
+        p.push(part);
+    }
+    p.set_extension("ntek");
+    p
+}
+
+/// Where an import may live, in resolution order: next to the importing
+/// file first, then the per-user global module directory (mirrors the
+/// engine's disk loader).
+fn module_candidates(from_file: &Path, module: &str) -> Vec<PathBuf> {
+    let mut out = vec![module_path(from_file, module)];
+    if let Some(global) = crate::engine::global_module_dir() {
+        let mut p = global;
+        for part in module.split("::") {
+            p.push(part);
+        }
+        p.set_extension("ntek");
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn uri_of(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{s}")
+    } else {
+        format!("file:///{s}")
     }
 }
 
