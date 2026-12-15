@@ -44,7 +44,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     pub fn new(kind: ErrorKind, message: impl Into<String>, span: Option<Span>) -> Self {
-        Self { kind, message: message.into(), span, module: None }
+        Self {
+            kind,
+            message: message.into(),
+            span,
+            module: None,
+        }
     }
 
     pub fn lex(message: impl Into<String>, span: Span) -> Self {
@@ -93,6 +98,14 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.kind.label(), self.message)
+    }
+}
+
+/// Host decoders commonly work in `Result<_, String>`; this lets `?`
+/// convert an ntek error into its message string directly.
+impl From<Error> for String {
+    fn from(e: Error) -> String {
+        e.message
     }
 }
 

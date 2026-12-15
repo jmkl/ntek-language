@@ -4,10 +4,10 @@
 //! (JSON numbers), `Str`, `Vec` (array) and `Object` (string -> value map).
 //! Objects are `BTreeMap`s, so keys come out sorted and output is deterministic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use crate::error::{Error, Result};
 use crate::check::TypeInfo;
+use crate::error::{Error, Result};
 use crate::types::Type;
 use crate::value::{Object, Value};
 
@@ -16,7 +16,10 @@ const MAX_DEPTH: usize = 128;
 /// Parse JSON text into a [`Value`]. Integers that fit `i64` become `Int`,
 /// every other number becomes `Float`.
 pub fn parse(text: &str) -> Result<Value> {
-    let mut p = Parser { chars: text.chars().collect(), pos: 0 };
+    let mut p = Parser {
+        chars: text.chars().collect(),
+        pos: 0,
+    };
     p.skip_ws();
     let value = p.value(0)?;
     p.skip_ws();
@@ -75,7 +78,415 @@ impl Value {
             fields: pairs.into_iter().map(|(k, v)| (k.into(), v)).collect(),
         })
     }
+
+    // ---- accessors (host-side convenience, serde_json-style) ----------------
+    //
+    // These are for Rust hosts reading values a script (or `from_json`)
+    // produced. They return `None` on a type mismatch instead of erroring;
+    // hosts that need field-named errors can layer them over `get`.
+
+    /// Field `key` of an object value, if present.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        match self {
+            Value::Object(o) => o.fields.get(key),
+            _ => None,
+        }
+    }
+
+    /// The fields of an object value, if it is one.
+    pub fn as_object(&self) -> Option<&Object> {
+        match self {
+            Value::Object(o) => Some(o),
+            _ => None,
+        }
+    }
+
+    /// The items of an array value, if it is one.
+    pub fn as_array(&self) -> Option<&Vec<Value>> {
+        match self {
+            Value::Vec(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// Integer value: accepts `Int` and integral `Float` in `i64` range.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Int(n) => Some(*n),
+            Value::Float(x)
+                if x.is_finite()
+                    && x.fract() == 0.0
+                    && *x >= i64::MIN as f64
+                    && *x < -(i64::MIN as f64) =>
+            {
+                Some(*x as i64)
+            }
+            _ => None,
+        }
+    }
+
+    /// Non-negative integer value: accepts `Int` and integral `Float`.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Value::Int(n) => u64::try_from(*n).ok(),
+            Value::Float(x)
+                if x.is_finite() && x.fract() == 0.0 && *x >= 0.0 && *x < u64::MAX as f64 =>
+            {
+                Some(*x as u64)
+            }
+            _ => None,
+        }
+    }
+
+    /// Numeric value as `f64`: accepts `Int` and `Float`.
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Int(n) => Some(*n as f64),
+            Value::Float(x) => Some(*x),
+            _ => None,
+        }
+    }
+
+    // ---- fallible field accessors (host-side decoding) --------------------
+    //
+    // The `req_*`/`opt_*` companions to the infallible accessors above:
+    // they turn "field missing / wrong type" into a structured host error
+    // naming the field, which is what config/protocol decoders report.
+
+    /// Required field `name` of an object value.
+    pub fn field(&self, name: &str) -> Result<&Value> {
+        match self {
+            Value::Object(o) => o
+                .fields
+                .get(name)
+                .ok_or_else(|| Error::host(format!("missing field `{name}`"))),
+            other => Err(Error::host(format!(
+                "expected an object, got {}",
+                other.type_of()
+            ))),
+        }
+    }
+
+    /// Optional field `name`: missing or `null` reads as `None`.
+    pub fn opt_field(&self, name: &str) -> Option<&Value> {
+        match self.get(name) {
+            Some(Value::Null) | None => None,
+            Some(f) => Some(f),
+        }
+    }
+
+    pub fn req_str(&self, name: &str) -> Result<String> {
+        let f = self.field(name)?;
+        f.as_str().map(str::to_string).ok_or_else(|| {
+            Error::host(format!(
+                "field `{name}`: expected a string, got {}",
+                f.type_of()
+            ))
+        })
+    }
+
+    pub fn opt_str(&self, name: &str) -> Result<Option<String>> {
+        match self.opt_field(name) {
+            None => Ok(None),
+            Some(f) => f.as_str().map(|s| Some(s.to_string())).ok_or_else(|| {
+                Error::host(format!(
+                    "field `{name}`: expected a string, got {}",
+                    f.type_of()
+                ))
+            }),
+        }
+    }
+
+    pub fn req_bool(&self, name: &str) -> Result<bool> {
+        let f = self.field(name)?;
+        f.as_bool().ok_or_else(|| {
+            Error::host(format!(
+                "field `{name}`: expected a bool, got {}",
+                f.type_of()
+            ))
+        })
+    }
+
+    pub fn req_i64(&self, name: &str) -> Result<i64> {
+        let f = self.field(name)?;
+        f.as_i64().ok_or_else(|| {
+            Error::host(format!(
+                "field `{name}`: expected an integer, got {}",
+                f.type_of()
+            ))
+        })
+    }
+
+    pub fn req_i32(&self, name: &str) -> Result<i32> {
+        i32::try_from(self.req_i64(name)?)
+            .map_err(|_| Error::host(format!("field `{name}` is out of range for i32")))
+    }
+
+    pub fn req_u32(&self, name: &str) -> Result<u32> {
+        u32::try_from(self.req_i64(name)?)
+            .map_err(|_| Error::host(format!("field `{name}` is out of range for u32")))
+    }
+
+    pub fn req_u64(&self, name: &str) -> Result<u64> {
+        u64::try_from(self.req_i64(name)?)
+            .map_err(|_| Error::host(format!("field `{name}` is out of range for u64")))
+    }
+
+    pub fn req_u8(&self, name: &str) -> Result<u8> {
+        u8::try_from(self.req_i64(name)?)
+            .map_err(|_| Error::host(format!("field `{name}` is out of range for u8")))
+    }
+
+    pub fn req_f64(&self, name: &str) -> Result<f64> {
+        let f = self.field(name)?;
+        f.as_f64().ok_or_else(|| {
+            Error::host(format!(
+                "field `{name}`: expected a number, got {}",
+                f.type_of()
+            ))
+        })
+    }
+
+    /// Required array field `name`.
+    pub fn req_array(&self, name: &str) -> Result<&Vec<Value>> {
+        let f = self.field(name)?;
+        f.as_array().ok_or_else(|| {
+            Error::host(format!(
+                "field `{name}`: expected an array, got {}",
+                f.type_of()
+            ))
+        })
+    }
 }
+
+// ---- Rust struct <-> json value conversion (host side) ----------------------
+//
+// `ToJsonValue`/`FromJsonValue` convert between a Rust type and the JSON
+// subset of `Value` (`Null`/`Bool`/`Int`/`Float`/`Str`/`Vec`/`Object`).
+// They are the borrowed, document-oriented counterparts of the owned
+// script-boundary traits in `convert` (`IntoValue`/`FromValue`): encoding
+// borrows (`&self`), decoding borrows the value (`&Value`), and errors use
+// the `field \`name\`: expected …` wording of the accessors above.
+//
+// With the `derive` feature (on by default) both traits can be derived:
+// `#[derive(ntek::ToJsonValue, ntek::FromJsonValue)]`. See `ntek-derive`.
+
+/// Convert a Rust value into its JSON-shaped [`Value`].
+pub trait ToJsonValue {
+    fn to_json_value(&self) -> Value;
+}
+
+/// Convert a JSON-shaped [`Value`] into a Rust value.
+pub trait FromJsonValue: Sized {
+    fn from_json_value(v: &Value) -> Result<Self>;
+}
+
+/// Add `field \`name\`: ` context to an error that does not already carry
+/// field context (nested decoders report their innermost field, so their
+/// message is kept unchanged). Used by the derive macros.
+#[doc(hidden)]
+pub fn wrap_field_error(name: &str, e: Error) -> Error {
+    if e.message.starts_with("field `") || e.message.starts_with("missing field `") {
+        e
+    } else {
+        Error {
+            kind: e.kind,
+            message: format!("field `{name}`: {}", e.message),
+            span: e.span,
+            module: e.module,
+        }
+    }
+}
+
+fn expected(expected: &str, v: &Value) -> Error {
+    Error::host(format!("expected {expected}, got {}", v.type_of()))
+}
+
+impl ToJsonValue for Value {
+    fn to_json_value(&self) -> Value {
+        self.clone()
+    }
+}
+impl FromJsonValue for Value {
+    fn from_json_value(v: &Value) -> Result<Self> {
+        Ok(v.clone())
+    }
+}
+
+impl ToJsonValue for String {
+    fn to_json_value(&self) -> Value {
+        Value::Str(self.clone())
+    }
+}
+impl FromJsonValue for String {
+    fn from_json_value(v: &Value) -> Result<Self> {
+        match v {
+            Value::Str(s) => Ok(s.clone()),
+            other => Err(expected("a string", other)),
+        }
+    }
+}
+impl ToJsonValue for &str {
+    fn to_json_value(&self) -> Value {
+        Value::Str((*self).to_string())
+    }
+}
+
+impl ToJsonValue for bool {
+    fn to_json_value(&self) -> Value {
+        Value::Bool(*self)
+    }
+}
+impl FromJsonValue for bool {
+    fn from_json_value(v: &Value) -> Result<Self> {
+        match v {
+            Value::Bool(b) => Ok(*b),
+            other => Err(expected("a bool", other)),
+        }
+    }
+}
+
+macro_rules! int_json_impls {
+    ($($t:ty),* $(,)?) => {$(
+        impl ToJsonValue for $t {
+            fn to_json_value(&self) -> Value {
+                // `as` truncation matches hand-written codecs for the
+                // (JSON-unrepresentable) values above `i64::MAX`.
+                Value::Int(*self as i64)
+            }
+        }
+        impl FromJsonValue for $t {
+            fn from_json_value(v: &Value) -> Result<Self> {
+                v.as_i64()
+                    .and_then(|n| <$t>::try_from(n).ok())
+                    .ok_or_else(|| expected("an integer", v))
+            }
+        }
+    )*};
+}
+int_json_impls!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+macro_rules! float_json_impls {
+    ($($t:ty),* $(,)?) => {$(
+        impl ToJsonValue for $t {
+            fn to_json_value(&self) -> Value {
+                Value::Float(*self as f64)
+            }
+        }
+        impl FromJsonValue for $t {
+            fn from_json_value(v: &Value) -> Result<Self> {
+                v.as_f64()
+                    .map(|x| x as $t)
+                    .ok_or_else(|| expected("a number", v))
+            }
+        }
+    )*};
+}
+float_json_impls!(f32, f64);
+
+impl ToJsonValue for () {
+    fn to_json_value(&self) -> Value {
+        Value::Null
+    }
+}
+impl FromJsonValue for () {
+    fn from_json_value(v: &Value) -> Result<Self> {
+        match v {
+            Value::Null | Value::Void => Ok(()),
+            other => Err(expected("null", other)),
+        }
+    }
+}
+
+impl<T: ToJsonValue> ToJsonValue for Vec<T> {
+    fn to_json_value(&self) -> Value {
+        Value::Vec(self.iter().map(ToJsonValue::to_json_value).collect())
+    }
+}
+impl<T: FromJsonValue> FromJsonValue for Vec<T> {
+    fn from_json_value(v: &Value) -> Result<Self> {
+        match v.as_array() {
+            Some(items) => items.iter().map(T::from_json_value).collect(),
+            None => Err(expected("an array", v)),
+        }
+    }
+}
+
+impl<T: ToJsonValue> ToJsonValue for [T] {
+    fn to_json_value(&self) -> Value {
+        Value::Vec(self.iter().map(ToJsonValue::to_json_value).collect())
+    }
+}
+impl<T: FromJsonValue, const N: usize> FromJsonValue for [T; N] {
+    fn from_json_value(v: &Value) -> Result<Self> {
+        let items: Vec<T> = Vec::from_json_value(v)?;
+        let got = items.len();
+        items
+            .try_into()
+            .map_err(|_| Error::host(format!("expected an array of {N} element(s), got {got}")))
+    }
+}
+
+impl<T: ToJsonValue> ToJsonValue for Option<T> {
+    fn to_json_value(&self) -> Value {
+        match self {
+            Some(inner) => inner.to_json_value(),
+            None => Value::Null,
+        }
+    }
+}
+impl<T: FromJsonValue> FromJsonValue for Option<T> {
+    fn from_json_value(v: &Value) -> Result<Self> {
+        match v {
+            Value::Null => Ok(None),
+            other => T::from_json_value(other).map(Some),
+        }
+    }
+}
+
+macro_rules! map_json_impls {
+    ($map:ident) => {
+        impl<T: ToJsonValue> ToJsonValue for $map<String, T> {
+            fn to_json_value(&self) -> Value {
+                Value::Object(Object {
+                    type_name: None,
+                    fields: self
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.to_json_value()))
+                        .collect(),
+                })
+            }
+        }
+        impl<T: FromJsonValue> FromJsonValue for $map<String, T> {
+            fn from_json_value(v: &Value) -> Result<Self> {
+                match v {
+                    Value::Object(o) => o
+                        .fields
+                        .iter()
+                        .map(|(k, f)| T::from_json_value(f).map(|t| (k.clone(), t)))
+                        .collect(),
+                    other => Err(expected("an object", other)),
+                }
+            }
+        }
+    };
+}
+map_json_impls!(BTreeMap);
+map_json_impls!(HashMap);
 
 // ---- parser ---------------------------------------------------------------
 
@@ -86,7 +497,10 @@ struct Parser {
 
 impl Parser {
     fn err(&self, msg: &str) -> Error {
-        Error::runtime(format!("invalid JSON: {msg} at position {}", self.pos), None)
+        Error::runtime(
+            format!("invalid JSON: {msg} at position {}", self.pos),
+            None,
+        )
     }
 
     fn peek(&self) -> Option<char> {
@@ -146,7 +560,10 @@ impl Parser {
         self.skip_ws();
         if self.peek() == Some('}') {
             self.pos += 1;
-            return Ok(Value::Object(Object { type_name: None, fields }));
+            return Ok(Value::Object(Object {
+                type_name: None,
+                fields,
+            }));
         }
         loop {
             self.skip_ws();
@@ -166,7 +583,10 @@ impl Parser {
                 _ => return Err(self.err("expected `,` or `}`")),
             }
         }
-        Ok(Value::Object(Object { type_name: None, fields }))
+        Ok(Value::Object(Object {
+            type_name: None,
+            fields,
+        }))
     }
 
     fn array(&mut self, depth: usize) -> Result<Value> {
@@ -223,8 +643,12 @@ impl Parser {
     fn hex4(&mut self) -> Result<u32> {
         let mut n = 0u32;
         for _ in 0..4 {
-            let c = self.bump().ok_or_else(|| self.err("truncated \\u escape"))?;
-            let d = c.to_digit(16).ok_or_else(|| self.err("invalid \\u escape"))?;
+            let c = self
+                .bump()
+                .ok_or_else(|| self.err("truncated \\u escape"))?;
+            let d = c
+                .to_digit(16)
+                .ok_or_else(|| self.err("invalid \\u escape"))?;
             n = n * 16 + d;
         }
         Ok(n)
@@ -325,7 +749,10 @@ fn write_value(v: &Value, out: &mut String, depth: usize, layout: Layout) -> Res
         Value::Int(n) => out.push_str(&n.to_string()),
         Value::Float(x) => {
             if !x.is_finite() {
-                return Err(Error::runtime("NaN and infinity cannot be written as JSON", None));
+                return Err(Error::runtime(
+                    "NaN and infinity cannot be written as JSON",
+                    None,
+                ));
             }
             if x.fract() == 0.0 && x.abs() < 1e15 {
                 out.push_str(&format!("{x:.1}"));
@@ -416,11 +843,7 @@ fn write_string(s: &str, out: &mut String) {
 /// - `option<T>` accepts `null` (and a missing object field) as `none`
 /// - a schema needs every field (except `option` ones); extra keys are ignored
 /// - errors carry a path such as `$.address.city` or `$.tags[2]`
-pub fn decode(
-    value: &Value,
-    ty: &Type,
-    info: &TypeInfo,
-) -> std::result::Result<Value, String> {
+pub fn decode(value: &Value, ty: &Type, info: &TypeInfo) -> std::result::Result<Value, String> {
     decode_at(value, ty, info, "$", 0)
 }
 
@@ -467,7 +890,13 @@ fn decode_at(
             Value::Vec(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for (i, item) in items.iter().enumerate() {
-                    out.push(decode_at(item, inner, info, &format!("{path}[{i}]"), depth + 1)?);
+                    out.push(decode_at(
+                        item,
+                        inner,
+                        info,
+                        &format!("{path}[{i}]"),
+                        depth + 1,
+                    )?);
                 }
                 Ok(Value::Vec(out))
             }
@@ -475,7 +904,13 @@ fn decode_at(
         },
         Type::Option(inner) => match v {
             Value::Null | Value::Option(None) => Ok(Value::Option(None)),
-            _ => Ok(Value::Option(Some(Box::new(decode_at(v, inner, info, path, depth + 1)?)))),
+            _ => Ok(Value::Option(Some(Box::new(decode_at(
+                v,
+                inner,
+                info,
+                path,
+                depth + 1,
+            )?)))),
         },
         Type::Object(name) => {
             let Some(schema) = info.objects.get(name) else {
@@ -499,7 +934,10 @@ fn decode_at(
                     },
                 }
             }
-            Ok(Value::Object(Object { type_name: Some(name.clone()), fields }))
+            Ok(Value::Object(Object {
+                type_name: Some(name.clone()),
+                fields,
+            }))
         }
         Type::Enum(name) => {
             let Some(schema) = info.enums.get(name) else {
@@ -523,3 +961,330 @@ fn decode_at(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accessors() {
+        let v = Value::from_json(
+            r#"{"name":"Ann","age":30,"ratio":2.0,"half":2.5,"neg":-1,"ok":true,"tags":["a"]}"#,
+        )
+        .unwrap();
+        assert_eq!(v.get("name").and_then(Value::as_str), Some("Ann"));
+        assert_eq!(v.get("age").and_then(Value::as_i64), Some(30));
+        assert_eq!(v.get("age").and_then(Value::as_u64), Some(30));
+        assert_eq!(v.get("age").and_then(Value::as_f64), Some(30.0));
+        // integral floats count as integers; fractional ones do not
+        assert_eq!(v.get("ratio").and_then(Value::as_i64), Some(2));
+        assert_eq!(v.get("half").and_then(Value::as_i64), None);
+        assert_eq!(v.get("half").and_then(Value::as_f64), Some(2.5));
+        assert_eq!(v.get("neg").and_then(Value::as_i64), Some(-1));
+        assert_eq!(v.get("neg").and_then(Value::as_u64), None);
+        assert_eq!(v.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(v.get("name").and_then(Value::as_bool), None);
+        assert_eq!(
+            v.get("tags").and_then(Value::as_array).map(|a| a.len()),
+            Some(1)
+        );
+        assert!(v.as_object().is_some());
+        assert!(v.as_array().is_none());
+        // mismatches and missing keys are None, never panics
+        assert_eq!(v.get("missing"), None);
+        assert_eq!(Value::Int(1).get("name"), None);
+        assert_eq!(Value::Str("x".into()).as_str(), Some("x"));
+        assert_eq!(Value::Null.as_str(), None);
+        assert_eq!(Value::Bool(true).as_i64(), None);
+    }
+
+    #[test]
+    fn fallible_accessors() {
+        let v = Value::from_json(
+            r#"{"name":"Ann","age":30,"ratio":2.5,"bad":"x","items":[1,2],"opt":null}"#,
+        )
+        .unwrap();
+        assert_eq!(v.req_str("name").unwrap(), "Ann");
+        assert_eq!(v.req_i64("age").unwrap(), 30);
+        assert_eq!(v.req_i32("age").unwrap(), 30);
+        assert_eq!(v.req_u32("age").unwrap(), 30);
+        assert_eq!(v.req_u8("age").unwrap(), 30);
+        assert_eq!(v.req_f64("ratio").unwrap(), 2.5);
+        assert_eq!(v.req_array("items").unwrap().len(), 2);
+        assert_eq!(v.field("name").unwrap().as_str(), Some("Ann"));
+        // optional: missing and null both read as None
+        assert_eq!(v.opt_str("missing").unwrap(), None);
+        assert_eq!(v.opt_str("opt").unwrap(), None);
+        assert_eq!(v.opt_str("name").unwrap().as_deref(), Some("Ann"));
+        assert!(v.opt_field("opt").is_none());
+        assert!(v.opt_field("name").is_some());
+        // errors name the field and the expected kind
+        let e = v.req_str("missing").unwrap_err();
+        assert!(e.message.contains("missing field `missing`"), "{e}");
+        let e = v.req_i64("bad").unwrap_err();
+        assert!(
+            e.message.contains("field `bad`: expected an integer"),
+            "{e}"
+        );
+        let e = v.req_str("age").unwrap_err();
+        assert!(e.message.contains("expected a string"), "{e}");
+        let e = Value::Int(1).field("x").unwrap_err();
+        assert!(e.message.contains("expected an object"), "{e}");
+    }
+
+    #[test]
+    fn json_value_blanket_impls() {
+        // Vec / Option<T> / map round-trips through the trait pair
+        let v = vec!["a".to_string(), "b".to_string()];
+        let encoded = v.to_json_value();
+        assert_eq!(encoded, Value::from_json(r#"["a","b"]"#).unwrap());
+        assert_eq!(Vec::<String>::from_json_value(&encoded).unwrap(), v);
+
+        let none: Option<String> = None;
+        assert_eq!(none.to_json_value(), Value::Null);
+        assert_eq!(
+            Option::<String>::from_json_value(&Value::Null).unwrap(),
+            None
+        );
+
+        let mut map = BTreeMap::new();
+        map.insert("x".to_string(), 3i32);
+        let encoded = map.to_json_value();
+        assert_eq!(encoded, Value::from_json(r#"{"x":3}"#).unwrap());
+        assert_eq!(
+            BTreeMap::<String, i32>::from_json_value(&encoded).unwrap(),
+            map
+        );
+
+        // range-checked scalar decode
+        assert!(u8::from_json_value(&Value::Int(300)).is_err());
+        assert_eq!(u8::from_json_value(&Value::Int(3)).unwrap(), 3);
+        // Value passes through untouched
+        let raw = Value::from_json(r#"{"k":[1,2]}"#).unwrap();
+        assert_eq!(raw.to_json_value(), raw);
+        assert_eq!(Value::from_json_value(&raw).unwrap(), raw);
+    }
+}
+
+#[cfg(all(test, feature = "derive"))]
+mod derive_tests {
+    use super::*;
+    use crate::{FromJsonValue, ToJsonValue};
+
+    #[derive(Debug, PartialEq, ToJsonValue, FromJsonValue)]
+    #[ntek(rename_all = "camelCase")]
+    struct PixelImage {
+        width: u32,
+        color_space: String,
+    }
+
+    #[derive(Debug, PartialEq, ToJsonValue, FromJsonValue)]
+    #[ntek(rename_all = "lowercase")]
+    enum CaptureSource {
+        Selection,
+        Subject,
+        Layer,
+    }
+
+    #[derive(Debug, PartialEq, ToJsonValue, FromJsonValue)]
+    #[ntek(tag = "kind", rename_all = "lowercase")]
+    enum PlaceSource {
+        Pixels { image: PixelImage },
+        File { path: String },
+    }
+
+    #[derive(Debug, PartialEq, ToJsonValue, FromJsonValue)]
+    #[ntek(tag = "kind", rename_all = "lowercase")]
+    enum LayerRef {
+        Active,
+        Id {
+            #[ntek(rename = "layerId")]
+            layer_id: u32,
+        },
+    }
+
+    #[derive(Debug, PartialEq, ToJsonValue, FromJsonValue)]
+    struct AdjustParams {
+        channel: String,
+        delta: i32,
+        range: Option<String>,
+    }
+
+    fn default_upscale() -> bool {
+        true
+    }
+
+    #[derive(Debug, PartialEq, ToJsonValue, FromJsonValue)]
+    struct ConfigItem {
+        name: String,
+        #[ntek(default)]
+        prompts: Vec<String>,
+        #[ntek(default = "default_upscale")]
+        upscale: bool,
+    }
+
+    #[derive(Debug, PartialEq, ToJsonValue, FromJsonValue)]
+    struct Wrapper {
+        id: u64,
+    }
+
+    #[derive(Debug, PartialEq, ToJsonValue, FromJsonValue)]
+    struct ResponseLike {
+        #[ntek(null)]
+        id: Option<String>,
+        result: Option<i32>,
+    }
+
+    #[test]
+    fn struct_camel_case_roundtrip() {
+        let img = PixelImage {
+            width: 4,
+            color_space: "srgb".into(),
+        };
+        let encoded = img.to_json_value();
+        assert_eq!(
+            encoded,
+            Value::from_json(r#"{"width":4,"colorSpace":"srgb"}"#).unwrap()
+        );
+        assert_eq!(PixelImage::from_json_value(&encoded).unwrap(), img);
+        // missing required field names the field
+        let e =
+            PixelImage::from_json_value(&Value::from_json(r#"{"width":4}"#).unwrap()).unwrap_err();
+        assert!(e.message.contains("missing field `colorSpace`"), "{e}");
+        // wrong type names the field and the expected kind
+        let e = PixelImage::from_json_value(
+            &Value::from_json(r#"{"width":"x","colorSpace":"srgb"}"#).unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            e.message.contains("field `width`: expected an integer"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn unit_enum_is_its_wire_name() {
+        assert_eq!(
+            CaptureSource::Subject.to_json_value(),
+            Value::Str("subject".into())
+        );
+        assert_eq!(
+            CaptureSource::from_json_value(&Value::Str("layer".into())).unwrap(),
+            CaptureSource::Layer
+        );
+        assert!(CaptureSource::from_json_value(&Value::Str("nope".into())).is_err());
+        assert!(CaptureSource::from_json_value(&Value::Int(1)).is_err());
+    }
+
+    #[test]
+    fn tagged_enums_roundtrip() {
+        let p = PlaceSource::Pixels {
+            image: PixelImage {
+                width: 1,
+                color_space: "srgb".into(),
+            },
+        };
+        let encoded = p.to_json_value();
+        assert_eq!(
+            encoded,
+            Value::from_json(r#"{"kind":"pixels","image":{"width":1,"colorSpace":"srgb"}}"#)
+                .unwrap()
+        );
+        assert_eq!(PlaceSource::from_json_value(&encoded).unwrap(), p);
+
+        let f = PlaceSource::File {
+            path: "x.psd".into(),
+        };
+        assert_eq!(PlaceSource::from_json_value(&f.to_json_value()).unwrap(), f);
+
+        let id = LayerRef::Id { layer_id: 7 };
+        assert_eq!(
+            id.to_json_value(),
+            Value::from_json(r#"{"kind":"id","layerId":7}"#).unwrap()
+        );
+        assert_eq!(LayerRef::from_json_value(&id.to_json_value()).unwrap(), id);
+        assert_eq!(
+            LayerRef::from_json_value(&LayerRef::Active.to_json_value()).unwrap(),
+            LayerRef::Active
+        );
+        let e =
+            LayerRef::from_json_value(&Value::from_json(r#"{"kind":"wat"}"#).unwrap()).unwrap_err();
+        assert!(e.message.contains("unknown variant `wat`"), "{e}");
+    }
+
+    #[test]
+    fn option_fields_skip_when_none() {
+        let a = AdjustParams {
+            channel: "hue".into(),
+            delta: -1,
+            range: None,
+        };
+        let encoded = a.to_json_value();
+        assert_eq!(
+            encoded,
+            Value::from_json(r#"{"channel":"hue","delta":-1}"#).unwrap()
+        );
+        assert_eq!(AdjustParams::from_json_value(&encoded).unwrap(), a);
+        // missing and explicit null both decode as None
+        assert_eq!(
+            AdjustParams::from_json_value(
+                &Value::from_json(r#"{"channel":"hue","delta":1,"range":null}"#).unwrap()
+            )
+            .unwrap()
+            .range,
+            None
+        );
+    }
+
+    #[test]
+    fn defaults_fill_missing_fields() {
+        let c = ConfigItem::from_json_value(&Value::from_json(r#"{"name":"x"}"#).unwrap()).unwrap();
+        assert_eq!(
+            c,
+            ConfigItem {
+                name: "x".into(),
+                prompts: vec![],
+                upscale: true
+            }
+        );
+        // present values win over defaults
+        let c = ConfigItem::from_json_value(
+            &Value::from_json(r#"{"name":"x","upscale":false,"prompts":["a"]}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(c.prompts, vec!["a".to_string()]);
+        assert!(!c.upscale);
+        // u64 field (HelloParams-shaped)
+        assert_eq!(
+            Wrapper { id: 9 }.to_json_value(),
+            Value::from_json(r#"{"id":9}"#).unwrap()
+        );
+    }
+
+    #[test]
+    fn null_attr_encodes_none_as_explicit_null() {
+        let r = ResponseLike {
+            id: None,
+            result: Some(3),
+        };
+        assert_eq!(
+            r.to_json_value(),
+            Value::from_json(r#"{"id":null,"result":3}"#).unwrap()
+        );
+        // the other Option field is still omitted when None
+        let r = ResponseLike {
+            id: Some("r1".into()),
+            result: None,
+        };
+        assert_eq!(
+            r.to_json_value(),
+            Value::from_json(r#"{"id":"r1"}"#).unwrap()
+        );
+        assert_eq!(
+            ResponseLike::from_json_value(&Value::from_json(r#"{"id":null}"#).unwrap()).unwrap(),
+            ResponseLike {
+                id: None,
+                result: None
+            }
+        );
+    }
+}

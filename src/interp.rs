@@ -13,19 +13,19 @@ use crate::ast::{
     ArmBody, AssignOp, BinaryOp, Block, ElseBranch, Expr, ExprKind, FnDecl, IfCond, IfStmt,
     MatchArm, Pat, PatKind, Pattern, Stmt, StmtKind, TemplatePiece, UnaryOp,
 };
-use crate::check::{expr_key, SOFT_BUILTINS};
-use crate::stdlib;
+use crate::check::{SOFT_BUILTINS, expr_key};
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::host::HostRegistry;
 use crate::json;
 use crate::limits::Limits;
+use crate::stdlib;
 use std::time::Instant;
 
+use crate::Script;
 use crate::span::Span;
 use crate::types::Type;
 use crate::value::{Object, Value};
-use crate::Script;
 
 /// Control-flow signal from executing a statement.
 #[derive(Debug)]
@@ -116,7 +116,10 @@ impl<'a> Interpreter<'a> {
     fn check_depth(&self, v: &Value, span: Span) -> Result<()> {
         if v.nesting_exceeds(self.limits.max_value_depth) {
             return Err(Error::runtime(
-                format!("value is nested more than {} levels deep", self.limits.max_value_depth),
+                format!(
+                    "value is nested more than {} levels deep",
+                    self.limits.max_value_depth
+                ),
                 Some(span),
             ));
         }
@@ -154,7 +157,11 @@ impl<'a> Interpreter<'a> {
         };
         if args.len() < sig.required_params() || args.len() > sig.params.len() {
             return Err(Error::runtime(
-                format!("`{name}` expects {} argument(s), got {}", sig.params.len(), args.len()),
+                format!(
+                    "`{name}` expects {} argument(s), got {}",
+                    sig.params.len(),
+                    args.len()
+                ),
                 None,
             ));
         }
@@ -166,7 +173,12 @@ impl<'a> Interpreter<'a> {
             };
             if !value_conforms(&v, &p.ty) {
                 return Err(Error::runtime(
-                    format!("argument {} of `{name}` must be `{}`, got `{}`", i + 1, p.ty, v.type_of()),
+                    format!(
+                        "argument {} of `{name}` must be `{}`, got `{}`",
+                        i + 1,
+                        p.ty,
+                        v.type_of()
+                    ),
                     None,
                 ));
             }
@@ -414,7 +426,10 @@ impl<'a> Interpreter<'a> {
                     "float" => Ok(Value::Type(Type::Float)),
                     "bool" => Ok(Value::Type(Type::Bool)),
                     "str" => Ok(Value::Type(Type::Str)),
-                    _ => Err(Error::runtime(format!("undefined variable `{name}`"), Some(e.span))),
+                    _ => Err(Error::runtime(
+                        format!("undefined variable `{name}`"),
+                        Some(e.span),
+                    )),
                 }
             }
             ExprKind::Array(items) => {
@@ -437,7 +452,10 @@ impl<'a> Interpreter<'a> {
                 }
                 let type_name = self.script.info.object_types.get(&expr_key(e)).cloned();
                 let nested = map.values().any(is_container);
-                let result = Value::Object(Object { type_name, fields: map });
+                let result = Value::Object(Object {
+                    type_name,
+                    fields: map,
+                });
                 if nested {
                     self.check_depth(&result, e.span)?;
                 }
@@ -500,7 +518,11 @@ impl<'a> Interpreter<'a> {
                 *slot = new.clone();
                 Ok(new)
             }
-            ExprKind::Ternary { cond, then, otherwise } => {
+            ExprKind::Ternary {
+                cond,
+                then,
+                otherwise,
+            } => {
                 if self.eval_bool(cond)? {
                     self.eval_expr(then)
                 } else {
@@ -528,7 +550,10 @@ impl<'a> Interpreter<'a> {
             ExprKind::Decode { from_text, arg, .. } => {
                 let script = self.script;
                 let Some(ty) = script.info.decode_types.get(&expr_key(e)) else {
-                    return Err(Error::runtime("internal error: missing decode type", Some(e.span)));
+                    return Err(Error::runtime(
+                        "internal error: missing decode type",
+                        Some(e.span),
+                    ));
                 };
                 let input = self.eval_expr(arg)?;
                 let tree = if *from_text {
@@ -619,7 +644,11 @@ impl<'a> Interpreter<'a> {
                 match base {
                     Value::Object(obj) => object_slot_mut(obj, &name.name, create, max_len, span),
                     other => Err(Error::runtime(
-                        format!("cannot access field `{}` on `{}`", name.name, other.type_of()),
+                        format!(
+                            "cannot access field `{}` on `{}`",
+                            name.name,
+                            other.type_of()
+                        ),
                         Some(span),
                     )),
                 }
@@ -629,7 +658,9 @@ impl<'a> Interpreter<'a> {
                 let idx = self.eval_expr(index)?;
                 let base = self.place_mut(target, false)?;
                 match (base, idx) {
-                    (Value::Object(obj), Value::Str(key)) => object_slot_mut(obj, &key, create, max_len, span),
+                    (Value::Object(obj), Value::Str(key)) => {
+                        object_slot_mut(obj, &key, create, max_len, span)
+                    }
                     (Value::Vec(items), Value::Int(i)) => {
                         let len = items.len();
                         if i < 0 || (i as usize) >= len {
@@ -644,7 +675,10 @@ impl<'a> Interpreter<'a> {
                     _ => Err(Error::runtime("invalid index operation", Some(span))),
                 }
             }
-            _ => Err(Error::runtime("expression is not assignable", Some(expr.span))),
+            _ => Err(Error::runtime(
+                "expression is not assignable",
+                Some(expr.span),
+            )),
         }
     }
 
@@ -677,7 +711,10 @@ impl<'a> Interpreter<'a> {
                 self.output_bytes = self.output_bytes.saturating_add(line.len() + 1);
                 if self.output_bytes > self.limits.max_output_bytes {
                     return Err(Error::runtime(
-                        format!("script printed more than {} bytes", self.limits.max_output_bytes),
+                        format!(
+                            "script printed more than {} bytes",
+                            self.limits.max_output_bytes
+                        ),
                         Some(e.span),
                     ));
                 }
@@ -732,7 +769,10 @@ impl<'a> Interpreter<'a> {
         if let Some(f) = host.get(name) {
             return f.call(&values).map_err(|err| at(err, e.span));
         }
-        Err(Error::runtime(format!("unknown function `{name}`"), Some(e.span)))
+        Err(Error::runtime(
+            format!("unknown function `{name}`"),
+            Some(e.span),
+        ))
     }
 
     // ---- match ------------------------------------------------------------------
@@ -752,7 +792,10 @@ impl<'a> Interpreter<'a> {
                 return Ok((arm, bindings));
             }
         }
-        Err(Error::runtime("no arm of the `match` matched the value", Some(span)))
+        Err(Error::runtime(
+            "no arm of the `match` matched the value",
+            Some(span),
+        ))
     }
 
     fn exec_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> Result<Flow> {
@@ -821,7 +864,13 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn eval_method_call(&mut self, e: &Expr, target: &Expr, name: &str, args: &[Expr]) -> Result<Value> {
+    fn eval_method_call(
+        &mut self,
+        e: &Expr,
+        target: &Expr,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Value> {
         let mut values = Vec::with_capacity(args.len());
         for a in args {
             values.push(self.eval_expr(a)?);
@@ -902,7 +951,10 @@ impl<'a> Interpreter<'a> {
 // ---- helpers --------------------------------------------------------------------
 
 fn is_container(v: &Value) -> bool {
-    matches!(v, Value::Vec(_) | Value::Object(_) | Value::Option(_) | Value::Result(_))
+    matches!(
+        v,
+        Value::Vec(_) | Value::Object(_) | Value::Option(_) | Value::Result(_)
+    )
 }
 
 fn at(mut err: Error, span: Span) -> Error {
@@ -971,7 +1023,10 @@ fn to_int(v: Option<Value>, span: Span) -> Result<Value> {
             if x.is_finite() && x >= lo && x < -lo {
                 Ok(Value::Int(x as i64))
             } else {
-                Err(Error::runtime("float is out of range for `int`", Some(span)))
+                Err(Error::runtime(
+                    "float is out of range for `int`",
+                    Some(span),
+                ))
             }
         }
         _ => Err(Error::runtime("int expects a number", Some(span))),
@@ -1011,7 +1066,11 @@ fn binary_op(op: BinaryOp, l: Value, r: Value, span: Span) -> Result<Value> {
     }
     let bad = |l: &Value, r: &Value| {
         Error::runtime(
-            format!("cannot apply operator to `{}` and `{}`", l.type_of(), r.type_of()),
+            format!(
+                "cannot apply operator to `{}` and `{}`",
+                l.type_of(),
+                r.type_of()
+            ),
             Some(span),
         )
     };
@@ -1130,4 +1189,3 @@ fn object_slot_mut<'v>(
             .ok_or_else(|| Error::runtime(format!("no field `{key}`"), Some(span)))
     }
 }
-

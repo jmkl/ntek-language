@@ -1,14 +1,31 @@
-// Canonical example from spec §19. Use it as the first end-to-end target.
+// Canonical example: the core program from spec §19, expanded to exercise
+// the whole language as implemented. Run with:
+//   cargo run --bin ntek -- run examples/spec_example.ntek
+// (Modules/`import` are covered in examples/modules/pan.ntek; host
+// functions and execution limits are embedding/CLI features, see README.)
 
 const APP_NAME: str = "PhotoCraft";
 
-json Person = {
-    name: str,
-    age: int
+// ---- top-level mutable state: visible and mutable inside functions ----
+let counter: int = 0;
+let ticket_counter: int = 0;
+
+json Address = {
+    city: str,
+    zip: option<str>
 };
 
+json Person = {
+    name: str,
+    age: int,
+    address: Address,
+    nick: option<str>
+};
+
+enum Color { Red, Green, Blue }
+
 fn greet(person: Person, prefix: str = "Hello") {
-    print("{}, {}", prefix, person.name);
+    print("{prefix}, {person.name}");
 }
 
 fn get_age(): int {
@@ -19,40 +36,332 @@ fn is_adult(age: int): bool {
     return age >= 18;
 }
 
+// Match as an expression: every arm is an expression.
+fn color_name(c: Color): str {
+    return match c {
+        Color::Red => "red",
+        Color::Green | Color::Blue => "not red",
+    };
+}
+
+fn fib(n: int): int {
+    if n < 2 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn bump() {
+    counter += 1;
+}
+
+// Parameters are passed by value: pushing here does not affect the caller.
+fn push_ninety_nine(v: vec<int>) {
+    v.push(99);
+}
+
+fn next_ticket(): int {
+    ticket_counter += 1;
+    return ticket_counter;
+}
+
+// Default arguments are evaluated at call time, not at declaration time.
+fn ticket(id: int = next_ticket()): int {
+    return id;
+}
+
+// Probes short-circuit evaluation: prints only when actually called.
+fn probe(): bool {
+    print("probe called");
+    return true;
+}
+
 fn main() {
     let person: Person = {
         name: "John",
-        age: get_age()
+        age: get_age(),
+        address: { city: "Paris", zip: null },
+        nick: null
     };
 
     let people: vec<Person> = [
         person,
-        { name: "Jane", age: 25 }
+        { name: "Jane", age: 25, address: { city: "Oslo", zip: "0101" }, nick: "JJ" }
     ];
 
     greet(person);
     greet(person, "Welcome");
 
+    /* ---- primitives, inference, conversions ---- */
+    let inferred = 42;              // int, inferred
+    let ratio: float = inferred;    // int converts to float implicitly
+    let scores = [10, 20, 30];      // vec<int>, inferred
+    let word: str = 'single quotes work too';
+    print("{} {} {} {}", inferred, ratio, scores, word);
+    print("typeof: {} {} {}", typeof(inferred) == int, typeof(ratio) == float, typeof(scores));
+    print("explicit: {} {} {} {}", int(2.9), int(-2.9), float(3), str([1, 2]));
+
+    // ---- operators ----
+    print("arith: {} {} {} {} {}", 7 + 2, 7 - 2, 7 * 2, 7 / 2, 7 % 2);
+    print("float arith: {}", 7.0 / 2);
+    print("cmp: {} {} {}", 1 < 2, 2 <= 2, 3 != 4);
+    print("logic: {} {} {}", true && false, true || false, !false);
+    let sc1 = false && probe();     // probe is NOT called
+    let sc2 = true || probe();      // probe is NOT called
+    let sc3 = true && probe();      // probe IS called
+    print("short-circuit: {} {} {}", sc1, sc2, sc3);
     let count: int = 0;
-    let ratio: float = count + 2.5;
+    count += 1;
+    count -= 1;
+    count *= 5;
+    count /= 5;
+    count += 1;
+    print("compound: {}", count);
+    let status: str = person.age >= 18 ? "adult" : "minor";
+    print("ternary status: {}", status);
 
-    for i in 0..=10 {
-        print("Index: {}", i);
+    // ---- strings ----
+    let esc: str = "tab\there \"quoted\" backslash\\";
+    print("escapes: {}", esc);
+    let raw: str = `C:\temp\{"key": 1} stays verbatim`;   // braces are literal; ${} interpolates
+    print("raw: {}", raw);
+    let multi: str = `line one
+line two`;
+    print("{}", multi);
+    let greeting: str = "Hello";
+    greeting += ", world";
+    print("concat: {}", greeting);
+
+    let text: str = "  Hello, ntek world  ";
+    print("len: {} empty: {}", text.len(), "".is_empty());
+    print("case/trim: {} | {} | {} | {} | {}",
+        "AbC".to_upper(), "AbC".to_lower(), text.trim(), text.trim_start().len(), text.trim_end().len());
+    print("contains: {} {} {}", text.contains("ntek"), text.starts_with("  H"), text.ends_with("  "));
+    print("find: {} replace: {}", text.find("ntek"), "a-b-a".replace("a", "x"));
+    print("split: {} chars: {}", "a,b,c".split(","), "abc".chars());
+    print("slice: {} repeat: {}", "hello world".slice(0, 5), "ab".repeat(3));
+    if let some(n) = "42".to_int() {
+        print("to_int: {}", n);
+    }
+    if let some(x) = "2.5".to_float() {
+        print("to_float: {}", x);
+    }
+    print("to_int none: {}", "nope".to_int());
+
+    // ---- vectors ----
+    let mut_nums: vec<int> = [3, 1, 2];
+    print("vec: {} elem0 {} len {} first {} last {}",
+        mut_nums, mut_nums[0], mut_nums.len(), mut_nums.first(), mut_nums.last());
+    mut_nums[1] = 25;
+    mut_nums.push(40);
+    print("after assign+push: {} pop: {}", mut_nums, mut_nums.pop());
+    mut_nums.insert(1, 99);
+    print("insert: {} remove: {}", mut_nums, mut_nums.remove(0));
+    mut_nums.extend([7, 8]);
+    mut_nums.sort();
+    mut_nums.reverse();
+    print("extend/sort/reverse: {}", mut_nums);
+    print("contains/index_of/get/joined: {} {} {} {}",
+        mut_nums.contains(7), mut_nums.index_of(7), mut_nums.get(1), mut_nums.join("-"));
+    print("slice: {} is_empty: {}", mut_nums.slice(0, 2), mut_nums.is_empty());
+    let empty: vec<int> = [];
+    print("empty pop: {} empty? {}", empty.pop(), empty.is_empty());
+    empty.clear();
+    push_ninety_nine(mut_nums);
+    print("passed by value, caller unchanged: {}", mut_nums);
+    print("people[1]: {} lives in {}", people[1].name, people[1].address.city);
+
+    // ---- typed objects and option fields ----
+    print("person: {} {} {} nick: {}", person.name, person.age, person.address.city, person.nick);
+    person.age = person.age + 1;
+    print("mutated age: {}", person.age);
+    let jane_nick: option<str> = people[1].nick;
+    print("jane zip/nick (option fields): {} {}", people[1].address.zip, jane_nick);
+
+    // ---- dynamic json ----
+    let d: json = {
+        "name": "Ann",
+        age: 30,
+        tags: ["a", 1, true],
+        address: { city: "Paris", zip: null }
+    };
+    print("json: {} {} {} {}", d.name, d["age"], d.tags[1], d.address.city);
+    d.email = "ann@example.com";
+    d["tags"][0] = "z";
+    d.tags.push(false);
+    print("json mutated: {}", serialize(d));
+    print("json compare: {} is_null: {} null is_null: {}",
+        d.age == 30, d.is_null(), d.address.zip.is_null());
+    print("json len/keys: {} {}", d.len(), d.keys());
+    print("json values: {}", d.values());
+    print("json has/get: {} {} {}", d.has("name"), d.has("nope"), d.get("nope"));
+    print("json removed: {}", d.remove("email"));
+    if let some(n) = d.age.as_int() {
+        print("as_int: {}", n);
+    }
+    if let some(f) = d.age.as_float() {
+        print("as_float: {}", f);
+    }
+    if let some(s) = d.name.as_str() {
+        print("as_str: {}", s);
+    }
+    print("as_bool/as_vec on tags: {} {}", d.tags[2].as_bool(), d.tags.as_vec());
+    let nothing: json = null;
+    print("null json: {} is_null {}", nothing, nothing.is_null());
+    let box_j: json = { owner: person };
+    print("typed in json: {}", box_j.owner.name);
+    if let ok(p2) = decode<Person>(box_j.owner) {
+        print("decoded back: {} {}", p2.name, p2.age);
     }
 
-    while count < 5 {
-        count += 1;
-    }
-
-    if is_adult(person.age) {
+    // ---- control flow ----
+    if person.age >= 65 {
+        print("senior");
+    } else if is_adult(person.age) {
         print("Adult");
     } else {
         print("Minor");
     }
 
-    let status: str = person.age >= 18
-        ? "adult"
-        : "minor";
+    let total: int = 0;
+    let n: int = 1;
+    while n <= 4 {
+        total += n;
+        n += 1;
+    }
+    print("while sum 1..=4: {}", total);
+
+    for i in 0..3 {
+        print("Index: {}", i);
+    }
+    for i in 2..=3 {
+        print("inclusive: {}", i);
+    }
+
+    let fruits = ["fig", "pear"];
+    for fruit in fruits {
+        print("fruit: {}", fruit);
+    }
+    for i, fruit in fruits {
+        print("fruit[{}] = {}", i, fruit);
+    }
+    for key, value in d {
+        print("d.{} = {}", key, value);
+    }
+
+    // The collection is iterated as a snapshot.
+    let snap = [1, 2];
+    let seen: int = 0;
+    for x in snap {
+        snap.push(99);
+        seen += 1;
+    }
+    print("snapshot: seen {} but len {}", seen, snap.len());
+
+    // ---- if let, option/result ----
+    if let some(first) = scores.first() {
+        print("first score: {}", first);
+    }
+    if let none = empty.first() {
+        print("empty has no first");
+    }
+    let parsed: result<int, str> = deserialize<int>("17");
+    if let ok(v) = parsed {
+        print("parsed int: {}", v);
+    }
+    if let err(e) = parsed {
+        print("unexpected: {}", e);
+    }
+    if let plain = word {
+        print("plain binding: {}", plain);
+    }
+
+    // ---- enums and match ----
+    let c: Color = Color::Green;
+    print("enum: {} == Green? {} != Red? {}", c, c == Color::Green, c != Color::Red);
+    print("color_name: {}", color_name(c));
+    match c {
+        Red => print("match stmt: red"),
+        Color::Green => { print("match stmt: green"); }
+        Blue => print("match stmt: blue"),
+    }
+    let score_cat = match scores.len() {
+        0 => "none",
+        1 | 2 => "few",
+        other => "many",
+    };
+    print("match literals+alt+binding ({}) : {}", scores.len(), score_cat);
+    let grade: str = match "yes" {
+        "yes" => "affirmative",
+        _ => "other",
+    };
+    print("match str literal: {}", grade);
+    let got = match mut_nums.get(99) {
+        some(v) => "got a value",
+        none => "nothing at 99",
+    };
+    print("match option: {}", got);
+    print("enum as json: {} {}", serialize(Color::Red), deserialize<Color>("\"Green\""));
+
+    // ---- functions: recursion, defaults, forward refs, globals ----
+    print("fib(10): {}", fib(10));
+    print("tickets: {} {} {}", ticket(), ticket(), ticket(7));
+    bump();
+    bump();
+    print("global counter: {}", counter);
+    print("forward-ref helper: {}", age_next_year(person.age));
+
+    // ---- scope and shadowing ----
+    let shadow: int = 1;
+    {
+        let shadow: int = 2;
+        print("inner shadow: {}", shadow);
+    }
+    print("outer shadow: {}", shadow);
+
+    // ---- print / format ----
+    let user = { name: "Zed", address: { city: "Oslo" } };
+    print("{user.name} lives in {user.address.city}");
+    print("{{braces}} and {}", 42);
+    print(42);
+    print(true);
+    print([1, 2]);
+    let not_template: str = "100% {not rescanned}";
+    print(not_template);    // a variable's text is never re-scanned
+    let built: str = format("{user.name} is {} years old", person.age);
+    print("format(): {}", built);
+    print("format().len(): {}", format("{}", 3).len());
+    let code: str = `const x = ${total + 1};
+console.log(x)`;
+    print("{}", code);
+
+    // ---- JSON functions ----
+    let user_text: str = `{"name":"Bo","age":41,"address":{"city":"Rome","zip":"00100"}}`;
+    if let ok(u) = deserialize<Person>(user_text) {
+        print("deserialized: {} ({})", u.name, u.address.city);
+    }
+    if let err(e) = deserialize<Person>(`{"name":"Bo"}`) {
+        print("decode error: {}", e);
+    }
+    if let ok(j) = json_parse(`[1, "x", null]`) {
+        print("json_parse: {} item1 {}", j, j[1]);
+    }
+    if let err(e) = json_parse("{oops") {
+        print("parse error reported, not fatal: {}", e);
+    }
+    print("pretty:\n{}", serialize_pretty(person));
+
+    // ---- math built-ins ----
+    print("math: {} {} {} {} {} {} {} {}",
+        abs(-5), min(3, 7), max(3.5, 2), floor(2.7), ceil(2.1), round(2.5), sqrt(16), pow(2, 10));
+
+    print("done: {} after {} bumps, status {}", APP_NAME, counter, status);
+}
+
+// Defined after main on purpose: functions may be called before their
+// declaration appears in the file.
+fn age_next_year(age: int): int {
+    return age + 1;
 }
 
 main();

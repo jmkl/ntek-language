@@ -1,6 +1,6 @@
 mod common;
 
-use common::{lines, run, run_with, Outcome};
+use common::{Outcome, lines, run, run_with};
 use ntek::{Engine, ErrorKind, Limits};
 
 #[test]
@@ -135,7 +135,16 @@ fn math_functions() {
         print("{}", str(1.5) + str(true) + str([1, 2]));
         "#,
     );
-    assert_eq!(out, ["5 2.5 3", "7.5 2 3", "3 -3 4.0", "1024.0 42!", "1.5true[1, 2]"]);
+    assert_eq!(
+        out,
+        [
+            "5 2.5 3",
+            "7.5 2 3",
+            "3 -3 4.0",
+            "1024.0 42!",
+            "1.5true[1, 2]"
+        ]
+    );
 }
 
 #[test]
@@ -150,7 +159,9 @@ fn math_names_can_be_shadowed_but_core_names_cannot() {
     .1;
     assert_eq!(out, ["5"]);
 
-    let e = Engine::new().compile("fn str(x: int): str { return \"\"; }").unwrap_err();
+    let e = Engine::new()
+        .compile("fn str(x: int): str { return \"\"; }")
+        .unwrap_err();
     assert!(e.message.contains("conflicts"), "{e}");
 }
 
@@ -167,7 +178,10 @@ fn type_errors() {
         ("let v = [1]; v.join(1);", "expected `str`"),
         ("let v = [1]; v.push(1, 2);", "expects 1"),
         ("let v = [\"a\"]; v.contains(1);", "expected `str`"),
-        ("let v = [1]; let x: str = v.first();", "expected `str`, found `option<int>`"),
+        (
+            "let v = [1]; let x: str = v.first();",
+            "expected `str`, found `option<int>`",
+        ),
         ("abs(\"x\");", "expects numbers"),
         ("sqrt();", "expects 1"),
         ("let x: int = max(1, 2.5);", "expected `int`, found `float`"),
@@ -176,7 +190,11 @@ fn type_errors() {
     ] {
         let e = engine.compile(src).unwrap_err();
         assert_eq!(e.kind, ErrorKind::Type, "{src}: {e}");
-        assert!(e.message.contains(needle), "{src}\n  wanted `{needle}`\n  got    `{}`", e.message);
+        assert!(
+            e.message.contains(needle),
+            "{src}\n  wanted `{needle}`\n  got    `{}`",
+            e.message
+        );
     }
 }
 
@@ -213,16 +231,31 @@ fn the_standard_library_respects_the_limits() {
     };
     for (src, needle) in [
         (r#"let s = "ab".repeat(1000000000);"#, "string is longer"),
-        (r#"let s = "x".repeat(60); let t = s.replace("x", "yy");"#, "string is longer"),
-        (r#"let p = "a,b,c,d,e,f,g".split(",");"#, "more than 5 items"),
+        (
+            r#"let s = "x".repeat(60); let t = s.replace("x", "yy");"#,
+            "string is longer",
+        ),
+        (
+            r#"let p = "a,b,c,d,e,f,g".split(",");"#,
+            "more than 5 items",
+        ),
         (r#"let c = "abcdefgh".chars();"#, "more than 5 items"),
         (
             r#"let v = [""]; for i in 0..30 { v.push("0123456789"); } let j = v.join("-");"#,
             "more than 5 items",
         ),
-        (r#"let v = [1]; while true { v.push(1); }"#, "more than 5 items"),
-        (r#"let v = [1, 2, 3]; v.extend([4, 5, 6]);"#, "more than 5 items"),
-        (r#"let v = [1, 2, 3, 4, 5]; v.insert(0, 9);"#, "more than 5 items"),
+        (
+            r#"let v = [1]; while true { v.push(1); }"#,
+            "more than 5 items",
+        ),
+        (
+            r#"let v = [1, 2, 3]; v.extend([4, 5, 6]);"#,
+            "more than 5 items",
+        ),
+        (
+            r#"let v = [1, 2, 3, 4, 5]; v.insert(0, 9);"#,
+            "more than 5 items",
+        ),
     ] {
         let err = limited(src, limits).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Runtime, "{src}");
@@ -230,7 +263,10 @@ fn the_standard_library_respects_the_limits() {
     }
 
     // join checks the text length
-    let limits = Limits { max_string_len: 100, ..Limits::default() };
+    let limits = Limits {
+        max_string_len: 100,
+        ..Limits::default()
+    };
     let err = limited(
         r#"let v = [""]; for i in 0..30 { v.push("0123456789"); } let j = v.join("-");"#,
         limits,

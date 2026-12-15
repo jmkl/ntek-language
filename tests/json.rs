@@ -22,21 +22,40 @@ fn numbers_become_int_or_float() {
     assert_eq!(json::parse("2.5").unwrap(), Value::Float(2.5));
     assert_eq!(json::parse("1e3").unwrap(), Value::Float(1000.0));
     // too big for i64 falls back to float
-    assert!(matches!(json::parse("123456789012345678901234567890").unwrap(), Value::Float(_)));
+    assert!(matches!(
+        json::parse("123456789012345678901234567890").unwrap(),
+        Value::Float(_)
+    ));
 }
 
 #[test]
 fn unicode_escapes() {
     assert_eq!(json::parse(r#""\u00e9""#).unwrap(), Value::Str("é".into()));
-    assert_eq!(json::parse(r#""\ud83d\ude00""#).unwrap(), Value::Str("😀".into()));
+    assert_eq!(
+        json::parse(r#""\ud83d\ude00""#).unwrap(),
+        Value::Str("😀".into())
+    );
     assert!(json::parse(r#""\ud83d""#).is_err());
 }
 
 #[test]
 fn malformed_json_is_an_error_not_a_panic() {
     for bad in [
-        "", "{", "[1,", "{\"a\"}", "{\"a\":1,}", "[1 2]", "tru", "01", "1.", "\"abc",
-        "{'a':1}", "[1] x", "nul", "-", "\"\\x\"",
+        "",
+        "{",
+        "[1,",
+        "{\"a\"}",
+        "{\"a\":1,}",
+        "[1 2]",
+        "tru",
+        "01",
+        "1.",
+        "\"abc",
+        "{'a':1}",
+        "[1] x",
+        "nul",
+        "-",
+        "\"\\x\"",
     ] {
         let err = json::parse(bad).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Runtime, "input: {bad:?}");
@@ -213,12 +232,18 @@ fn typed_objects_can_be_stored_in_json() {
 fn json_runtime_errors() {
     let cases = [
         ("let d: json = { a: 1 }; print(\"{}\", d.zzz);", "no field"),
-        ("let d: json = { a: 1 }; print(\"{}\", d[\"zzz\"]);", "no field"),
+        (
+            "let d: json = { a: 1 }; print(\"{}\", d[\"zzz\"]);",
+            "no field",
+        ),
         ("let d: json = [1, 2]; print(\"{}\", d[5]);", "out of range"),
-        ("let d: json = 5; print(\"{}\", d.x);", "cannot access field"),
+        (
+            "let d: json = 5; print(\"{}\", d.x);",
+            "cannot access field",
+        ),
         ("let d: json = { a: 1 }; d.a.b = 2;", "cannot access field"),
         ("let d: json = {}; d.x.y = 1;", "no field"),
-        ("let d: json = 5; d.push(1);", "cannot push"),
+        ("let d: json = 5; d.push(1);", "cannot call `push`"),
         ("let d: json = 5; print(\"{}\", d.keys());", "not available"),
     ];
     for (src, needle) in cases {
@@ -231,7 +256,9 @@ fn json_runtime_errors() {
 // ---- type checking ---------------------------------------------------------------------
 
 fn type_err(src: &str) -> String {
-    let e = Engine::new().compile(src).expect_err("expected a type error");
+    let e = Engine::new()
+        .compile(src)
+        .expect_err("expected a type error");
     assert_eq!(e.kind, ErrorKind::Type, "{src}: {e}");
     e.message
 }
@@ -239,8 +266,14 @@ fn type_err(src: &str) -> String {
 #[test]
 fn json_is_still_statically_typed_at_the_edges() {
     let cases = [
-        ("let d: json = {}; let n: int = d.a;", "expected `int`, found `json`"),
-        ("let d: json = {}; let n: int = d.a + 1;", "cannot be applied"),
+        (
+            "let d: json = {}; let n: int = d.a;",
+            "expected `int`, found `json`",
+        ),
+        (
+            "let d: json = {}; let n: int = d.a + 1;",
+            "cannot be applied",
+        ),
         ("let d: json = {}; d.has(1);", "expected `str`"),
         ("let d: json = {}; d.nope();", "no method"),
         ("let d: json = {}; d.keys(1);", "expects 0"),
@@ -255,16 +288,31 @@ fn json_is_still_statically_typed_at_the_edges() {
     ];
     for (src, needle) in cases {
         let msg = type_err(src);
-        assert!(msg.contains(needle), "{src}\n  wanted `{needle}`\n  got    `{msg}`");
+        assert!(
+            msg.contains(needle),
+            "{src}\n  wanted `{needle}`\n  got    `{msg}`"
+        );
     }
 }
 
 #[test]
 fn json_arrays_may_mix_types_but_typed_vectors_may_not() {
-    assert!(Engine::new().compile("let d: json = [1, \"a\", true, [null], {}];").is_ok());
-    assert!(Engine::new().compile("let d: json = { xs: [1, \"a\"] };").is_ok());
+    assert!(
+        Engine::new()
+            .compile("let d: json = [1, \"a\", true, [null], {}];")
+            .is_ok()
+    );
+    assert!(
+        Engine::new()
+            .compile("let d: json = { xs: [1, \"a\"] };")
+            .is_ok()
+    );
     assert!(Engine::new().compile("let d: json = [];").is_ok());
-    assert!(Engine::new().compile("let v: vec<int> = [1, \"a\"];").is_err());
+    assert!(
+        Engine::new()
+            .compile("let v: vec<int> = [1, \"a\"];")
+            .is_err()
+    );
 }
 
 // ---- host boundary ------------------------------------------------------------------------
@@ -295,12 +343,9 @@ fn host_functions_can_take_and_return_maps() {
 
 #[test]
 fn host_functions_can_take_a_whole_json_value() {
-    let out = run_with(
-        r#"print("{}", describe({ k: [1, 2] }));"#,
-        |e| {
-            e.register_fn("describe", |v: Value| v.to_json().unwrap_or_default());
-        },
-    )
+    let out = run_with(r#"print("{}", describe({ k: [1, 2] }));"#, |e| {
+        e.register_fn("describe", |v: Value| v.to_json().unwrap_or_default());
+    })
     .unwrap()
     .1;
     assert_eq!(out, [r#"{"k":[1,2]}"#]);

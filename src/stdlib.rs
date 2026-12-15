@@ -37,14 +37,23 @@ fn option_of(v: Option<Value>) -> Value {
 
 fn check_str(len: usize, span: Span, limits: &Limits) -> Result<()> {
     if len > limits.max_string_len {
-        return Err(err(span, format!("string is longer than {} bytes", limits.max_string_len)));
+        return Err(err(
+            span,
+            format!("string is longer than {} bytes", limits.max_string_len),
+        ));
     }
     Ok(())
 }
 
 fn check_items(len: usize, span: Span, limits: &Limits) -> Result<()> {
     if len > limits.max_collection_len {
-        return Err(err(span, format!("collection has more than {} items", limits.max_collection_len)));
+        return Err(err(
+            span,
+            format!(
+                "collection has more than {} items",
+                limits.max_collection_len
+            ),
+        ));
     }
     Ok(())
 }
@@ -99,7 +108,11 @@ pub fn math(name: &str, args: &[Value], span: Span, limits: &Limits) -> Result<V
             })),
             _ => {
                 let (a, b) = (num(0)?, num(1)?);
-                Ok(Value::Float(if name == "min" { a.min(b) } else { a.max(b) }))
+                Ok(Value::Float(if name == "min" {
+                    a.min(b)
+                } else {
+                    a.max(b)
+                }))
             }
         },
         "floor" | "ceil" | "round" => match args.first() {
@@ -208,14 +221,21 @@ pub fn call_method(
         (Value::Str(s), "split") => {
             let sep = arg_str(0)?;
             if sep.is_empty() {
-                return Err(err(span, "`split` needs a non-empty separator (use `chars()`)"));
+                return Err(err(
+                    span,
+                    "`split` needs a non-empty separator (use `chars()`)",
+                ));
             }
             check_items(s.matches(sep).count() + 1, span, limits)?;
-            Ok(Value::Vec(s.split(sep).map(|p| Value::Str(p.to_string())).collect()))
+            Ok(Value::Vec(
+                s.split(sep).map(|p| Value::Str(p.to_string())).collect(),
+            ))
         }
         (Value::Str(s), "chars") => {
             check_items(s.chars().count(), span, limits)?;
-            Ok(Value::Vec(s.chars().map(|c| Value::Str(c.to_string())).collect()))
+            Ok(Value::Vec(
+                s.chars().map(|c| Value::Str(c.to_string())).collect(),
+            ))
         }
         (Value::Str(s), "slice") => {
             let len = s.chars().count();
@@ -270,7 +290,11 @@ pub fn call_method(
         (Value::Vec(items), "slice") => {
             let len = items.len();
             let (a, b) = (clamp_index(arg_int(0)?, len), clamp_index(arg_int(1)?, len));
-            Ok(Value::Vec(if a < b { items[a..b].to_vec() } else { Vec::new() }))
+            Ok(Value::Vec(if a < b {
+                items[a..b].to_vec()
+            } else {
+                Vec::new()
+            }))
         }
         (Value::Vec(items), "join") => {
             let sep = arg_str(0)?;
@@ -325,12 +349,7 @@ pub fn mutate(
     span: Span,
     limits: &Limits,
 ) -> Result<Value> {
-    let bad_type = |v: &Value| {
-        err(
-            span,
-            format!("cannot call `{name}` on a `{}`", v.type_of()),
-        )
-    };
+    let bad_type = |v: &Value| err(span, format!("cannot call `{name}` on a `{}`", v.type_of()));
     let mut args = args.into_iter();
     let mut next = || {
         args.next()
@@ -351,7 +370,10 @@ pub fn mutate(
                 return Err(err(span, "`insert` expects an int index"));
             };
             if i < 0 || (i as usize) > items.len() {
-                return Err(err(span, format!("index {i} out of range (length {})", items.len())));
+                return Err(err(
+                    span,
+                    format!("index {i} out of range (length {})", items.len()),
+                ));
             }
             check_items(items.len() + 1, span, limits)?;
             items.insert(i as usize, v);
@@ -362,7 +384,10 @@ pub fn mutate(
                 return Err(err(span, "`remove` on a vec expects an int index"));
             };
             if i < 0 || (i as usize) >= items.len() {
-                return Err(err(span, format!("index {i} out of range (length {})", items.len())));
+                return Err(err(
+                    span,
+                    format!("index {i} out of range (length {})", items.len()),
+                ));
             }
             Ok(items.remove(i as usize))
         }
@@ -411,7 +436,10 @@ fn sort_values(items: &mut [Value], span: Span) -> Result<()> {
             (Value::Int(x), Value::Int(y)) => x.cmp(y),
             _ => Ordering::Equal,
         });
-    } else if items.iter().all(|v| matches!(v, Value::Int(_) | Value::Float(_))) {
+    } else if items
+        .iter()
+        .all(|v| matches!(v, Value::Int(_) | Value::Float(_)))
+    {
         items.sort_by(|a, b| as_f64(a).partial_cmp(&as_f64(b)).unwrap_or(Ordering::Equal));
     } else if items.iter().all(|v| matches!(v, Value::Str(_))) {
         items.sort_by(|a, b| match (a, b) {
@@ -419,7 +447,10 @@ fn sort_values(items: &mut [Value], span: Span) -> Result<()> {
             _ => Ordering::Equal,
         });
     } else {
-        return Err(err(span, "`sort` needs a vec of numbers or a vec of strings"));
+        return Err(err(
+            span,
+            "`sort` needs a vec of numbers or a vec of strings",
+        ));
     }
     Ok(())
 }

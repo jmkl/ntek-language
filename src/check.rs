@@ -140,10 +140,16 @@ impl<'a> Checker<'a> {
                 if Type::from_primitive_name(name).is_some()
                     || matches!(name.as_str(), "vec" | "option" | "result")
                 {
-                    return Err(terr(format!("`{name}` is a reserved type name"), en.name.span));
+                    return Err(terr(
+                        format!("`{name}` is a reserved type name"),
+                        en.name.span,
+                    ));
                 }
                 if self.info.enums.contains_key(name) {
-                    return Err(terr(format!("type `{name}` is already declared"), en.name.span));
+                    return Err(terr(
+                        format!("type `{name}` is already declared"),
+                        en.name.span,
+                    ));
                 }
                 self.info.enums.insert(
                     name.clone(),
@@ -165,14 +171,23 @@ impl<'a> Checker<'a> {
                 if Type::from_primitive_name(name).is_some()
                     || matches!(name.as_str(), "vec" | "option" | "result")
                 {
-                    return Err(terr(format!("`{name}` is a reserved type name"), o.name.span));
+                    return Err(terr(
+                        format!("`{name}` is a reserved type name"),
+                        o.name.span,
+                    ));
                 }
                 if self.info.objects.contains_key(name) || self.info.enums.contains_key(name) {
-                    return Err(terr(format!("type `{name}` is already declared"), o.name.span));
+                    return Err(terr(
+                        format!("type `{name}` is already declared"),
+                        o.name.span,
+                    ));
                 }
                 self.info.objects.insert(
                     name.clone(),
-                    ObjectSchema { name: name.clone(), fields: Vec::new() },
+                    ObjectSchema {
+                        name: name.clone(),
+                        fields: Vec::new(),
+                    },
                 );
             }
         }
@@ -200,7 +215,9 @@ impl<'a> Checker<'a> {
 
     fn collect_functions(&mut self, program: &Program) -> Result<()> {
         for stmt in &program.items {
-            let StmtKind::Fn(f) = &stmt.kind else { continue };
+            let StmtKind::Fn(f) = &stmt.kind else {
+                continue;
+            };
             let name = &f.name.name;
             if BUILTIN_FNS.contains(&name.as_str()) || self.host.get(name).is_some() {
                 return Err(terr(
@@ -209,7 +226,10 @@ impl<'a> Checker<'a> {
                 ));
             }
             if self.info.functions.contains_key(name) {
-                return Err(terr(format!("function `{name}` is already declared"), f.name.span));
+                return Err(terr(
+                    format!("function `{name}` is already declared"),
+                    f.name.span,
+                ));
             }
 
             let mut params: Vec<ParamSig> = Vec::new();
@@ -239,7 +259,11 @@ impl<'a> Checker<'a> {
             };
             self.info.functions.insert(
                 name.clone(),
-                FnSig { name: name.clone(), params, ret },
+                FnSig {
+                    name: name.clone(),
+                    params,
+                    ret,
+                },
             );
         }
         Ok(())
@@ -271,7 +295,13 @@ impl<'a> Checker<'a> {
 
         let mut scope = HashMap::new();
         for ps in &sig.params {
-            scope.insert(ps.name.clone(), VarInfo { ty: ps.ty.clone(), mutable: true });
+            scope.insert(
+                ps.name.clone(),
+                VarInfo {
+                    ty: ps.ty.clone(),
+                    mutable: true,
+                },
+            );
         }
         self.scopes.push(scope);
         let saved = self.ret.replace(sig.ret.clone());
@@ -319,7 +349,13 @@ impl<'a> Checker<'a> {
     }
 
     /// Check a block in a scope that already contains one extra binding.
-    fn check_block_binding(&mut self, b: &Block, name: &Ident, ty: Type, mutable: bool) -> Result<()> {
+    fn check_block_binding(
+        &mut self,
+        b: &Block,
+        name: &Ident,
+        ty: Type,
+        mutable: bool,
+    ) -> Result<()> {
         self.check_block_bindings(b, vec![(name.clone(), ty)], mutable)
     }
 
@@ -389,9 +425,9 @@ impl<'a> Checker<'a> {
                 "`import` is resolved before checking; it must appear at the top level of a script",
                 path.first().map(|p| p.span).unwrap_or(stmt.span),
             )),
-            StmtKind::Match { scrutinee, arms } => {
-                self.check_match(stmt.span, scrutinee, arms, false, None).map(|_| ())
-            }
+            StmtKind::Match { scrutinee, arms } => self
+                .check_match(stmt.span, scrutinee, arms, false, None)
+                .map(|_| ()),
             StmtKind::Fn(f) => Err(terr(
                 "functions may only be declared at the top level",
                 f.name.span,
@@ -423,20 +459,24 @@ impl<'a> Checker<'a> {
                 let bindings: Vec<(Ident, Type)> = match (&it, vars.len()) {
                     (Type::Vec(t), 1) => vec![(vars[0].clone(), (**t).clone())],
                     (Type::Vec(t), 2) => {
-                        self.info.foreach_indexed.insert((stmt.span.start, stmt.span.end));
+                        self.info
+                            .foreach_indexed
+                            .insert((stmt.span.start, stmt.span.end));
                         vec![
                             (vars[0].clone(), Type::Int),
                             (vars[1].clone(), (**t).clone()),
                         ]
                     }
                     (Type::Json, 1) => vec![(vars[0].clone(), Type::Json)],
-                    (Type::Json, 2) => vec![
-                        (vars[0].clone(), Type::Str),
-                        (vars[1].clone(), Type::Json),
-                    ],
+                    (Type::Json, 2) => {
+                        vec![(vars[0].clone(), Type::Str), (vars[1].clone(), Type::Json)]
+                    }
                     _ => {
                         return Err(terr(
-                            format!("cannot iterate over `{it}` with {} loop variable(s)", vars.len()),
+                            format!(
+                                "cannot iterate over `{it}` with {} loop variable(s)",
+                                vars.len()
+                            ),
                             iter.span,
                         ));
                     }
@@ -457,14 +497,20 @@ impl<'a> Checker<'a> {
             }
             (Some(Type::Void), None) => Ok(()),
             (Some(ret), Some(e)) => self.check_expr_to(e, &ret, "return value"),
-            (Some(ret), None) => Err(terr(format!("expected a return value of type `{ret}`"), span)),
+            (Some(ret), None) => Err(terr(
+                format!("expected a return value of type `{ret}`"),
+                span,
+            )),
         }
     }
 
     fn check_cond(&mut self, e: &Expr) -> Result<()> {
         let t = self.check_expr(e, None)?;
         if t != Type::Bool {
-            return Err(terr(format!("condition must be `bool`, found `{t}`"), e.span));
+            return Err(terr(
+                format!("condition must be `bool`, found `{t}`"),
+                e.span,
+            ));
         }
         Ok(())
     }
@@ -506,7 +552,8 @@ impl<'a> Checker<'a> {
     fn coerce(&mut self, e: &Expr, got: &Type, target: &Type, what: &str) -> Result<()> {
         if let Type::Option(inner) = target {
             // The `null` literal is `none` wherever an `option<T>` is expected.
-            if matches!(&e.kind, ExprKind::Ident(n) if n == "null") && self.lookup("null").is_none() {
+            if matches!(&e.kind, ExprKind::Ident(n) if n == "null") && self.lookup("null").is_none()
+            {
                 self.info.null_as_none.insert(expr_key(e));
                 return Ok(());
             }
@@ -567,7 +614,11 @@ impl<'a> Checker<'a> {
                 })
             }
             ExprKind::Assign { op, target, value } => self.check_assign(e, *op, target, value),
-            ExprKind::Ternary { cond, then, otherwise } => {
+            ExprKind::Ternary {
+                cond,
+                then,
+                otherwise,
+            } => {
                 self.check_cond(cond)?;
                 let a = self.check_expr(then, expected)?;
                 let b = self.check_expr(otherwise, expected)?;
@@ -599,7 +650,10 @@ impl<'a> Checker<'a> {
                     format!("enum `{}` has no variant `{}`", en.name, variant.name),
                     variant.span,
                 )),
-                None => Err(terr(format!("unknown enum `{}`", enum_name.name), enum_name.span)),
+                None => Err(terr(
+                    format!("unknown enum `{}`", enum_name.name),
+                    enum_name.span,
+                )),
             },
             ExprKind::Match { scrutinee, arms } => {
                 self.check_match(e.span, scrutinee, arms, true, expected)
@@ -633,7 +687,10 @@ impl<'a> Checker<'a> {
                 ExprKind::Field { target, name } => {
                     self.check_method_call(e, target, &name.name, args)
                 }
-                _ => Err(terr("only named functions and methods can be called", callee.span)),
+                _ => Err(terr(
+                    "only named functions and methods can be called",
+                    callee.span,
+                )),
             },
             ExprKind::Index { target, index } => {
                 let tt = self.check_expr(target, None)?;
@@ -671,7 +728,10 @@ impl<'a> Checker<'a> {
                             .and_then(|s| s.fields.iter().find(|(n, _)| *n == name.name))
                             .map(|(_, t)| t.clone());
                         found.ok_or_else(|| {
-                            terr(format!("type `{obj}` has no field `{}`", name.name), name.span)
+                            terr(
+                                format!("type `{obj}` has no field `{}`", name.name),
+                                name.span,
+                            )
                         })
                     }
                     Type::Json => Ok(Type::Json),
@@ -747,7 +807,10 @@ impl<'a> Checker<'a> {
         let mut seen: HashSet<&str> = HashSet::new();
         for f in fields {
             if !seen.insert(f.name.name.as_str()) {
-                return Err(terr(format!("duplicate field `{}`", f.name.name), f.name.span));
+                return Err(terr(
+                    format!("duplicate field `{}`", f.name.name),
+                    f.name.span,
+                ));
             }
         }
 
@@ -784,7 +847,13 @@ impl<'a> Checker<'a> {
         Ok(Type::Json)
     }
 
-    fn check_assign(&mut self, e: &Expr, op: AssignOp, target: &Expr, value: &Expr) -> Result<Type> {
+    fn check_assign(
+        &mut self,
+        e: &Expr,
+        op: AssignOp,
+        target: &Expr,
+        value: &Expr,
+    ) -> Result<Type> {
         let tt = self.check_expr(target, None)?;
         self.require_mutable_place(target, "assign to")?;
         match compound_op(op) {
@@ -801,10 +870,7 @@ impl<'a> Checker<'a> {
                     )
                 })?;
                 if !tt.accepts(&result) {
-                    return Err(terr(
-                        format!("cannot store `{result}` into `{tt}`"),
-                        e.span,
-                    ));
+                    return Err(terr(format!("cannot store `{result}` into `{tt}`"), e.span));
                 }
             }
         }
@@ -819,7 +885,9 @@ impl<'a> Checker<'a> {
         match self.lookup(root) {
             Some(v) if v.mutable => Ok(()),
             Some(_) => Err(terr(
-                format!("cannot {verb} `{root}`: it is immutable (declared with `const` or a loop variable)"),
+                format!(
+                    "cannot {verb} `{root}`: it is immutable (declared with `const` or a loop variable)"
+                ),
                 target.span,
             )),
             None => Err(terr(format!("undefined variable `{root}`"), target.span)),
@@ -830,17 +898,22 @@ impl<'a> Checker<'a> {
 
     fn check_named_call(&mut self, e: &Expr, name: &str, args: &[Expr]) -> Result<Type> {
         if self.lookup(name).is_some() {
-            return Err(terr(format!("`{name}` is a variable, not a function"), e.span));
+            return Err(terr(
+                format!("`{name}` is a variable, not a function"),
+                e.span,
+            ));
         }
 
         let overridden = SOFT_BUILTINS.contains(&name)
             && (self.info.functions.contains_key(name) || self.host.get(name).is_some());
 
         match name {
-            "abs" | "min" | "max" | "floor" | "ceil" | "round" | "sqrt" | "pow"
-                if !overridden =>
-            {
-                let want = if matches!(name, "min" | "max" | "pow") { 2 } else { 1 };
+            "abs" | "min" | "max" | "floor" | "ceil" | "round" | "sqrt" | "pow" if !overridden => {
+                let want = if matches!(name, "min" | "max" | "pow") {
+                    2
+                } else {
+                    1
+                };
                 expect_arity(e, name, args.len(), want)?;
                 let mut all_int = true;
                 let mut first = Type::Int;
@@ -896,7 +969,11 @@ impl<'a> Checker<'a> {
                         args[0].span,
                     ));
                 }
-                return Ok(if name == "int" { Type::Int } else { Type::Float });
+                return Ok(if name == "int" {
+                    Type::Int
+                } else {
+                    Type::Float
+                });
             }
             "json_parse" => {
                 expect_arity(e, name, args.len(), 1)?;
@@ -977,7 +1054,10 @@ impl<'a> Checker<'a> {
             self.scopes.push(HashMap::new());
             let mut outcome: Result<()> = Ok(());
             for (name, ty) in &binds {
-                let id = Ident { name: name.clone(), span: arm.pattern.span };
+                let id = Ident {
+                    name: name.clone(),
+                    span: arm.pattern.span,
+                };
                 if let Err(err) = self.declare(&id, ty.clone(), false) {
                     outcome = Err(err);
                     break;
@@ -1020,7 +1100,10 @@ impl<'a> Checker<'a> {
         let mut result = first.clone();
         for (t, body) in &arm_results {
             if *t == Type::Void {
-                return Err(terr("every arm of a `match` used as a value must produce a value", body.span));
+                return Err(terr(
+                    "every arm of a `match` used as a value must produce a value",
+                    body.span,
+                ));
             }
             if result.accepts(t) {
                 continue;
@@ -1048,7 +1131,10 @@ impl<'a> Checker<'a> {
     /// binds are appended to `binds`.
     fn check_pat(&mut self, pat: &Pat, ty: &Type, binds: &mut Vec<(String, Type)>) -> Result<()> {
         let mismatch = |what: &str| {
-            terr(format!("pattern {what} cannot match a value of type `{ty}`"), pat.span)
+            terr(
+                format!("pattern {what} cannot match a value of type `{ty}`"),
+                pat.span,
+            )
         };
         match &pat.kind {
             PatKind::Wildcard => Ok(()),
@@ -1061,7 +1147,9 @@ impl<'a> Checker<'a> {
                         .map(|schema| schema.variants.iter().any(|v| v == name))
                         .unwrap_or(false);
                     if is_variant {
-                        self.info.variant_patterns.insert((pat.span.start, pat.span.end));
+                        self.info
+                            .variant_patterns
+                            .insert((pat.span.start, pat.span.end));
                         return Ok(());
                     }
                 }
@@ -1079,19 +1167,34 @@ impl<'a> Checker<'a> {
                     if known {
                         Ok(())
                     } else {
-                        Err(terr(format!("enum `{en}` has no variant `{variant}`"), pat.span))
+                        Err(terr(
+                            format!("enum `{en}` has no variant `{variant}`"),
+                            pat.span,
+                        ))
                     }
                 }
                 _ => Err(mismatch(&format!("`{enum_name}::{variant}`"))),
             },
             PatKind::Int(_) => {
-                if matches!(ty, Type::Int | Type::Json) { Ok(()) } else { Err(mismatch("with an int")) }
+                if matches!(ty, Type::Int | Type::Json) {
+                    Ok(())
+                } else {
+                    Err(mismatch("with an int"))
+                }
             }
             PatKind::Str(_) => {
-                if matches!(ty, Type::Str | Type::Json) { Ok(()) } else { Err(mismatch("with a string")) }
+                if matches!(ty, Type::Str | Type::Json) {
+                    Ok(())
+                } else {
+                    Err(mismatch("with a string"))
+                }
             }
             PatKind::Bool(_) => {
-                if matches!(ty, Type::Bool | Type::Json) { Ok(()) } else { Err(mismatch("with a bool")) }
+                if matches!(ty, Type::Bool | Type::Json) {
+                    Ok(())
+                } else {
+                    Err(mismatch("with a bool"))
+                }
             }
             PatKind::None => match ty {
                 Type::Option(_) => Ok(()),
@@ -1138,7 +1241,10 @@ impl<'a> Checker<'a> {
     fn is_catch_all(&self, pat: &Pat) -> bool {
         match &pat.kind {
             PatKind::Wildcard => true,
-            PatKind::Ident(_) => !self.info.variant_patterns.contains(&(pat.span.start, pat.span.end)),
+            PatKind::Ident(_) => !self
+                .info
+                .variant_patterns
+                .contains(&(pat.span.start, pat.span.end)),
             _ => false,
         }
     }
@@ -1151,13 +1257,18 @@ impl<'a> Checker<'a> {
         }
         match ty {
             Type::Enum(en) => {
-                let Some(schema) = self.info.enums.get(en) else { return Vec::new() };
+                let Some(schema) = self.info.enums.get(en) else {
+                    return Vec::new();
+                };
                 let covered: HashSet<&str> = pats
                     .iter()
                     .filter_map(|p| match &p.kind {
                         PatKind::Variant { variant, .. } => Some(variant.as_str()),
                         PatKind::Ident(name)
-                            if self.info.variant_patterns.contains(&(p.span.start, p.span.end)) =>
+                            if self
+                                .info
+                                .variant_patterns
+                                .contains(&(p.span.start, p.span.end)) =>
                         {
                             Some(name.as_str())
                         }
@@ -1174,7 +1285,10 @@ impl<'a> Checker<'a> {
             Type::Bool => {
                 let mut missing = Vec::new();
                 for want in [true, false] {
-                    if !pats.iter().any(|p| matches!(p.kind, PatKind::Bool(b) if b == want)) {
+                    if !pats
+                        .iter()
+                        .any(|p| matches!(p.kind, PatKind::Bool(b) if b == want))
+                    {
                         missing.push(want.to_string());
                     }
                 }
@@ -1265,7 +1379,11 @@ impl<'a> Checker<'a> {
             "contains" | "index_of" => {
                 expect_arity(e, name, args.len(), 1)?;
                 self.check_expr_to(&args[0], elem, "argument")?;
-                Ok(if name == "contains" { Type::Bool } else { opt(&Type::Int) })
+                Ok(if name == "contains" {
+                    Type::Bool
+                } else {
+                    opt(&Type::Int)
+                })
             }
             "get" => {
                 expect_arity(e, name, args.len(), 1)?;
@@ -1330,7 +1448,10 @@ impl<'a> Checker<'a> {
                 self.check_expr_to(&args[0], &vec_ty, "argument")?;
                 Ok(Type::Void)
             }
-            _ => Err(terr(format!("type `{vec_ty}` has no method `{name}`"), e.span)),
+            _ => Err(terr(
+                format!("type `{vec_ty}` has no method `{name}`"),
+                e.span,
+            )),
         }
     }
 
@@ -1495,11 +1616,17 @@ fn op_symbol(op: BinaryOp) -> &'static str {
 fn binary_type(op: BinaryOp, l: &Type, r: &Type) -> Option<Type> {
     let both_numeric = l.is_numeric() && r.is_numeric();
     match op {
-        BinaryOp::And | BinaryOp::Or => (*l == Type::Bool && *r == Type::Bool).then_some(Type::Bool),
+        BinaryOp::And | BinaryOp::Or => {
+            (*l == Type::Bool && *r == Type::Bool).then_some(Type::Bool)
+        }
         BinaryOp::Add if *l == Type::Str && *r == Type::Str => Some(Type::Str),
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
             if both_numeric {
-                Some(if *l == Type::Int && *r == Type::Int { Type::Int } else { Type::Float })
+                Some(if *l == Type::Int && *r == Type::Int {
+                    Type::Int
+                } else {
+                    Type::Float
+                })
             } else {
                 None
             }
@@ -1518,7 +1645,12 @@ fn binary_type(op: BinaryOp, l: &Type, r: &Type) -> Option<Type> {
 
 /// What `if let <pattern> = <value>` binds, given the value's type.
 fn bind_pattern(p: &Pattern, vt: &Type, span: Span) -> Result<Option<(Ident, Type)>> {
-    let mismatch = |what: &str| terr(format!("pattern `{what}` cannot match a value of type `{vt}`"), span);
+    let mismatch = |what: &str| {
+        terr(
+            format!("pattern `{what}` cannot match a value of type `{vt}`"),
+            span,
+        )
+    };
     match p {
         Pattern::Binding(id) => {
             if *vt == Type::Void {

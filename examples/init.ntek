@@ -1,0 +1,29 @@
+// A WezTerm-style config file, written in ntek.
+//
+// The host (`config.rs`) compiles this file, calls `config()`, and reads
+// back the JSON object it returns. Fields the script omits fall back to
+// the host's defaults, like `wezterm.config_builder()` in Lua.
+
+fn config(): json {
+    // Host-registered function: the script can talk back to the app.
+    log("evaluating init.ntek");
+
+    return {
+        font: "JetBrains Mono",
+        font_size: 14.0,
+        color_scheme: "Catppuccin Mocha",
+        cols: 120,
+        rows: 35,
+        enable_tab_bar: false,
+        keys: [
+            { key: "c", mods: "CTRL|SHIFT", action: "CopyToClipboard" },
+            { key: "v", mods: "CTRL|SHIFT", action: "PasteFromClipboard" },
+            { key: "t", mods: "CTRL|SHIFT", action: "SpawnTab" }
+        ],
+        colors: {
+            foreground: "#cdd6f4",
+            background: "#1e1e2e",
+            cursor: "#f5e0dc",
+        },
+    };
+}

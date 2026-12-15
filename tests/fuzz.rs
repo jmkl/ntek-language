@@ -2,11 +2,11 @@
 //! panics, overflows the stack or hangs. Failures print the iteration and the
 //! exact input, so they are reproducible.
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use ntek::lexer::Lexer;
 use ntek::lsp::Server;
-use ntek::{json, Engine, Limits, Value};
+use ntek::{Engine, Limits, Value, json};
 
 struct Rng(u64);
 
@@ -63,12 +63,85 @@ print("{} {}", d.keys(), d.remove("x"));"####,
 ];
 
 const POOL: &[&str] = &[
-    "{", "}", "(", ")", "[", "]", "<", ">", "\"", "\"\"\"", "'", "`", "\\", ";", ":", ",", ".",
-    "..", "..=", "+", "-", "*", "/", "%", "=", "==", "!", "&&", "||", "?", "0", "1",
-    "99999999999999999999", "9223372036854775807", "2.5", "let ", "const ", "fn ", "return ",
-    "if ", "else ", "for ", "in ", "while ", "json ", "true", "false", "null", "print",
-    "decode<", "deserialize<", "match ", "enum ", "import ", "=>", "::", "|", "_", "format(", "Color::Red", "{{", "}}", "\n", "\r\n", "é", "😀", "\u{0}", "/*", "*/", "//",
-    "x", "int", "vec<int>", "some(", "none", "$", "#", "@", "\u{202e}",
+    "{",
+    "}",
+    "(",
+    ")",
+    "[",
+    "]",
+    "<",
+    ">",
+    "\"",
+    "\"\"\"",
+    "'",
+    "`",
+    "\\",
+    ";",
+    ":",
+    ",",
+    ".",
+    "..",
+    "..=",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "=",
+    "==",
+    "!",
+    "&&",
+    "||",
+    "?",
+    "0",
+    "1",
+    "99999999999999999999",
+    "9223372036854775807",
+    "2.5",
+    "let ",
+    "const ",
+    "fn ",
+    "return ",
+    "if ",
+    "else ",
+    "for ",
+    "in ",
+    "while ",
+    "json ",
+    "true",
+    "false",
+    "null",
+    "print",
+    "decode<",
+    "deserialize<",
+    "match ",
+    "enum ",
+    "import ",
+    "=>",
+    "::",
+    "|",
+    "_",
+    "format(",
+    "Color::Red",
+    "{{",
+    "}}",
+    "\n",
+    "\r\n",
+    "é",
+    "😀",
+    "\u{0}",
+    "/*",
+    "*/",
+    "//",
+    "x",
+    "int",
+    "vec<int>",
+    "some(",
+    "none",
+    "$",
+    "#",
+    "@",
+    "\u{202e}",
 ];
 const CHARS: &str = "{}()[]<>\"'`\\;:,.+-*/%=!&|?0123456789abx \n\té😀\u{0}$#@";
 
@@ -208,7 +281,10 @@ fn the_json_parser_never_panics_and_what_it_accepts_can_be_written() {
                 if let Ok(value) = json::parse(&text) {
                     // anything it accepts must serialise without error
                     let written = value.to_json().expect("accepted json must serialise");
-                    assert!(json::parse(&written).is_ok(), "re-parse failed for {written:?}");
+                    assert!(
+                        json::parse(&written).is_ok(),
+                        "re-parse failed for {written:?}"
+                    );
                     let _ = value.to_json_pretty();
                     let _ = value.to_string();
                 }

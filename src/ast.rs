@@ -32,14 +32,28 @@ pub enum StmtKind {
     Expr(Expr),
     Return(Option<Expr>),
     If(IfStmt),
-    While { cond: Expr, body: Block },
-    For { var: Ident, range: RangeExpr, body: Block },
+    While {
+        cond: Expr,
+        body: Block,
+    },
+    For {
+        var: Ident,
+        range: RangeExpr,
+        body: Block,
+    },
     /// `for x in items { }`, `for i, x in vec { }`, `for key, value in json { }`
-    ForEach { vars: Vec<Ident>, iter: Expr, body: Block },
+    ForEach {
+        vars: Vec<Ident>,
+        iter: Expr,
+        body: Block,
+    },
     /// `enum Name { A, B }`
     Enum(EnumDecl),
     /// `match value { pattern => { .. } pattern => expr, }` used as a statement
-    Match { scrutinee: Expr, arms: Vec<MatchArm> },
+    Match {
+        scrutinee: Expr,
+        arms: Vec<MatchArm>,
+    },
     /// `import a::b;` (top level only)
     Import(Vec<Ident>),
     Block(Block),
@@ -95,7 +109,10 @@ pub enum PatKind {
     /// variant, otherwise a variable that binds the value.
     Ident(String),
     /// `Color::Red`
-    Variant { enum_name: String, variant: String },
+    Variant {
+        enum_name: String,
+        variant: String,
+    },
     Int(i64),
     Str(String),
     Bool(bool),
@@ -147,7 +164,10 @@ pub struct IfStmt {
 pub enum IfCond {
     Expr(Expr),
     /// `if let pattern = value { ... }`
-    Let { pattern: Pattern, value: Expr },
+    Let {
+        pattern: Pattern,
+        value: Expr,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -210,24 +230,59 @@ pub enum ExprKind {
     Ident(String),
     Array(Vec<Expr>),
     Object(Vec<ObjectField>),
-    Unary { op: UnaryOp, expr: Box<Expr> },
-    Binary { op: BinaryOp, lhs: Box<Expr>, rhs: Box<Expr> },
-    Assign { op: AssignOp, target: Box<Expr>, value: Box<Expr> },
-    Ternary { cond: Box<Expr>, then: Box<Expr>, otherwise: Box<Expr> },
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Assign {
+        op: AssignOp,
+        target: Box<Expr>,
+        value: Box<Expr>,
+    },
+    Ternary {
+        cond: Box<Expr>,
+        then: Box<Expr>,
+        otherwise: Box<Expr>,
+    },
     /// Also covers method calls such as `numbers.push(1)`, which parse as
     /// `Call { callee: Field { .. }, .. }`.
-    Call { callee: Box<Expr>, args: Vec<Expr> },
-    Index { target: Box<Expr>, index: Box<Expr> },
-    Field { target: Box<Expr>, name: Ident },
-    /// Text with embedded expressions. Not written directly: `format("..{x}..")`
-    /// and `print("..{x}..")` are desugared into it by the parser.
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    Index {
+        target: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Field {
+        target: Box<Expr>,
+        name: Ident,
+    },
+    /// Text with embedded expressions: backtick template strings written
+    /// directly, plus `format("..{x}..")`/`print("..{x}..")` literals
+    /// desugared into it by the parser.
     Template(Vec<TemplatePiece>),
     /// `Color::Red`
-    Path { enum_name: Ident, variant: Ident },
+    Path {
+        enum_name: Ident,
+        variant: Ident,
+    },
     /// `match` used as an expression (all arms are expressions)
-    Match { scrutinee: Box<Expr>, arms: Vec<MatchArm> },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
     /// `decode<T>(json)` (`from_text == false`) or `deserialize<T>(text)`.
-    Decode { from_text: bool, ty: TypeExpr, arg: Box<Expr> },
+    Decode {
+        from_text: bool,
+        ty: TypeExpr,
+        arg: Box<Expr>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -16,7 +16,16 @@ fn kinds(src: &str) -> Vec<TokenKind> {
 fn variable_declaration() {
     assert_eq!(
         kinds("let x: int = 1;"),
-        vec![Let, Ident("x".into()), Colon, Ident("int".into()), Eq, Int(1), Semi, Eof]
+        vec![
+            Let,
+            Ident("x".into()),
+            Colon,
+            Ident("int".into()),
+            Eq,
+            Int(1),
+            Semi,
+            Eof
+        ]
     );
 }
 
@@ -24,7 +33,9 @@ fn variable_declaration() {
 fn const_and_keywords() {
     assert_eq!(
         kinds("const fn return if else for in while json true false typeof"),
-        vec![Const, Fn, Return, If, Else, For, In, While, Json, True, False, Typeof, Eof]
+        vec![
+            Const, Fn, Return, If, Else, For, In, While, Json, True, False, Typeof, Eof
+        ]
     );
 }
 
@@ -44,7 +55,10 @@ fn floats_and_underscores() {
 fn operators() {
     assert_eq!(
         kinds("+= -= *= /= == != <= >= && || ? :"),
-        vec![PlusEq, MinusEq, StarEq, SlashEq, EqEq, BangEq, LtEq, GtEq, AndAnd, OrOr, Question, Colon, Eof]
+        vec![
+            PlusEq, MinusEq, StarEq, SlashEq, EqEq, BangEq, LtEq, GtEq, AndAnd, OrOr, Question,
+            Colon, Eof
+        ]
     );
 }
 
@@ -53,7 +67,14 @@ fn nested_generics_use_separate_gt_tokens() {
     assert_eq!(
         kinds("vec<vec<int>>"),
         vec![
-            Ident("vec".into()), Lt, Ident("vec".into()), Lt, Ident("int".into()), Gt, Gt, Eof
+            Ident("vec".into()),
+            Lt,
+            Ident("vec".into()),
+            Lt,
+            Ident("int".into()),
+            Gt,
+            Gt,
+            Eof
         ]
     );
 }
@@ -62,7 +83,7 @@ fn nested_generics_use_separate_gt_tokens() {
 fn string_styles() {
     assert_eq!(kinds(r#""a\nb""#), vec![Str("a\nb".into()), Eof]);
     assert_eq!(kinds("'hi'"), vec![Str("hi".into()), Eof]);
-    assert_eq!(kinds("`one\ntwo`"), vec![Str("one\ntwo".into()), Eof]);
+    assert_eq!(kinds("`one\ntwo`"), vec![Template("one\ntwo".into()), Eof]);
 }
 
 #[test]
@@ -91,18 +112,42 @@ fn lex_errors() {
 #[test]
 fn empty_strings_are_not_templates() {
     assert_eq!(kinds("\"\""), vec![Str(String::new()), Eof]);
-    assert_eq!(kinds("\"\" \"\""), vec![Str(String::new()), Str(String::new()), Eof]);
+    assert_eq!(
+        kinds("\"\" \"\""),
+        vec![Str(String::new()), Str(String::new()), Eof]
+    );
 }
-
 
 #[test]
 fn match_enum_import_are_keywords_and_the_new_symbols_lex() {
     assert_eq!(kinds("match enum import"), vec![Match, Enum, Import, Eof]);
     assert_eq!(
         kinds("Color::Red => 1 | 2"),
-        vec![Ident("Color".into()), ColonColon, Ident("Red".into()), FatArrow, Int(1), Pipe, Int(2), Eof]
+        vec![
+            Ident("Color".into()),
+            ColonColon,
+            Ident("Red".into()),
+            FatArrow,
+            Int(1),
+            Pipe,
+            Int(2),
+            Eof
+        ]
     );
     // `:` and `||` still work next to the new tokens
-    assert_eq!(kinds("a : b || c"), vec![Ident("a".into()), Colon, Ident("b".into()), OrOr, Ident("c".into()), Eof]);
-    assert_eq!(kinds("x == y"), vec![Ident("x".into()), EqEq, Ident("y".into()), Eof]);
+    assert_eq!(
+        kinds("a : b || c"),
+        vec![
+            Ident("a".into()),
+            Colon,
+            Ident("b".into()),
+            OrOr,
+            Ident("c".into()),
+            Eof
+        ]
+    );
+    assert_eq!(
+        kinds("x == y"),
+        vec![Ident("x".into()), EqEq, Ident("y".into()), Eof]
+    );
 }

@@ -3,7 +3,8 @@
 //! Notes:
 //! - There is no `>>` token, so `vec<vec<int>>` lexes as two `Gt` tokens.
 //! - `'...'` and `"..."` are single-line strings with escapes.
-//! - `` `...` `` is a multiline string with no escapes and no interpolation.
+//! - `` `...` `` is a multiline template string: no escapes, and `${expr}`
+//!   interpolation (resolved by the parser); other braces are literal.
 
 use crate::error::{Error, Result};
 use crate::span::Span;
@@ -18,7 +19,12 @@ pub struct Lexer<'a> {
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a str) -> Self {
-        Self { src, pos: 0, line: 1, col: 1 }
+        Self {
+            src,
+            pos: 0,
+            line: 1,
+            col: 1,
+        }
     }
 
     /// Lex the whole input. The returned vector always ends with `Eof`.
@@ -43,22 +49,62 @@ impl<'a> Lexer<'a> {
                 '[' => TokenKind::LBracket,
                 ']' => TokenKind::RBracket,
                 ',' => TokenKind::Comma,
-                ':' => if self.eat(':') { TokenKind::ColonColon } else { TokenKind::Colon },
+                ':' => {
+                    if self.eat(':') {
+                        TokenKind::ColonColon
+                    } else {
+                        TokenKind::Colon
+                    }
+                }
                 ';' => TokenKind::Semi,
                 '?' => TokenKind::Question,
                 '%' => TokenKind::Percent,
                 '.' => {
                     if self.eat('.') {
-                        if self.eat('=') { TokenKind::DotDotEq } else { TokenKind::DotDot }
+                        if self.eat('=') {
+                            TokenKind::DotDotEq
+                        } else {
+                            TokenKind::DotDot
+                        }
                     } else {
                         TokenKind::Dot
                     }
                 }
-                '+' => if self.eat('=') { TokenKind::PlusEq } else { TokenKind::Plus },
-                '-' => if self.eat('=') { TokenKind::MinusEq } else { TokenKind::Minus },
-                '*' => if self.eat('=') { TokenKind::StarEq } else { TokenKind::Star },
-                '/' => if self.eat('=') { TokenKind::SlashEq } else { TokenKind::Slash },
-                '!' => if self.eat('=') { TokenKind::BangEq } else { TokenKind::Bang },
+                '+' => {
+                    if self.eat('=') {
+                        TokenKind::PlusEq
+                    } else {
+                        TokenKind::Plus
+                    }
+                }
+                '-' => {
+                    if self.eat('=') {
+                        TokenKind::MinusEq
+                    } else {
+                        TokenKind::Minus
+                    }
+                }
+                '*' => {
+                    if self.eat('=') {
+                        TokenKind::StarEq
+                    } else {
+                        TokenKind::Star
+                    }
+                }
+                '/' => {
+                    if self.eat('=') {
+                        TokenKind::SlashEq
+                    } else {
+                        TokenKind::Slash
+                    }
+                }
+                '!' => {
+                    if self.eat('=') {
+                        TokenKind::BangEq
+                    } else {
+                        TokenKind::Bang
+                    }
+                }
                 '=' => {
                     if self.eat('=') {
                         TokenKind::EqEq
@@ -68,8 +114,20 @@ impl<'a> Lexer<'a> {
                         TokenKind::Eq
                     }
                 }
-                '<' => if self.eat('=') { TokenKind::LtEq } else { TokenKind::Lt },
-                '>' => if self.eat('=') { TokenKind::GtEq } else { TokenKind::Gt },
+                '<' => {
+                    if self.eat('=') {
+                        TokenKind::LtEq
+                    } else {
+                        TokenKind::Lt
+                    }
+                }
+                '>' => {
+                    if self.eat('=') {
+                        TokenKind::GtEq
+                    } else {
+                        TokenKind::Gt
+                    }
+                }
                 '&' => {
                     if self.eat('&') {
                         TokenKind::AndAnd
@@ -78,9 +136,15 @@ impl<'a> Lexer<'a> {
                         return Err(Error::lex("expected `&&`", span));
                     }
                 }
-                '|' => if self.eat('|') { TokenKind::OrOr } else { TokenKind::Pipe },
+                '|' => {
+                    if self.eat('|') {
+                        TokenKind::OrOr
+                    } else {
+                        TokenKind::Pipe
+                    }
+                }
                 '"' | '\'' => self.string(c, start, line, col)?,
-                '`' => self.multiline_string(start, line, col)?,
+                '`' => self.template_string(start, line, col)?,
                 c if c.is_ascii_digit() => self.number(start, line, col)?,
                 c if is_ident_start(c) => self.ident(start),
                 other => {
@@ -184,15 +248,21 @@ impl<'a> Lexer<'a> {
             }
         }
         let span = Span::new(start, self.pos, line, col);
-        let text: String = self.src[start..self.pos].chars().filter(|c| *c != '_').collect();
+        let text: String = self.src[start..self.pos]
+            .chars()
+            .filter(|c| *c != '_')
+            .collect();
         if is_float {
             text.parse::<f64>()
                 .map(TokenKind::Float)
                 .map_err(|_| Error::lex(format!("invalid float literal `{text}`"), span))
         } else {
-            text.parse::<i64>()
-                .map(TokenKind::Int)
-                .map_err(|_| Error::lex(format!("integer literal `{text}` is out of range for `int`"), span))
+            text.parse::<i64>().map(TokenKind::Int).map_err(|_| {
+                Error::lex(
+                    format!("integer literal `{text}` is out of range for `int`"),
+                    span,
+                )
+            })
         }
     }
 
@@ -223,7 +293,10 @@ impl<'a> Lexer<'a> {
                     Some('\'') => value.push('\''),
                     Some(other) => {
                         let span = Span::new(start, self.pos, line, col);
-                        return Err(Error::lex(format!("unknown escape sequence `\\{other}`"), span));
+                        return Err(Error::lex(
+                            format!("unknown escape sequence `\\{other}`"),
+                            span,
+                        ));
                     }
                     None => {
                         let span = Span::new(start, self.pos, line, col);
@@ -235,16 +308,18 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// The opening backtick has already been consumed. Newlines are preserved.
-    fn multiline_string(&mut self, start: usize, line: u32, col: u32) -> Result<TokenKind> {
+    /// The opening backtick has already been consumed. Newlines are preserved
+    /// (CRLF is normalized to LF); the raw content is returned for the parser
+    /// to split into template pieces.
+    fn template_string(&mut self, start: usize, line: u32, col: u32) -> Result<TokenKind> {
         let mut value = String::new();
         loop {
             match self.bump() {
                 None => {
                     let span = Span::new(start, self.pos, line, col);
-                    return Err(Error::lex("unterminated multiline string", span));
+                    return Err(Error::lex("unterminated template string", span));
                 }
-                Some('`') => return Ok(TokenKind::Str(value)),
+                Some('`') => return Ok(TokenKind::Template(value)),
                 Some('\r') if self.peek() == Some('\n') => {}
                 Some(c) => value.push(c),
             }

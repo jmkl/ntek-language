@@ -3,7 +3,7 @@
 use std::io::{self, BufRead, Write};
 
 use ntek::lsp::Server;
-use ntek::{json, Value};
+use ntek::{Value, json};
 
 fn main() {
     // Deeply nested source recurses on the native stack; give the server a
@@ -74,7 +74,10 @@ fn read_message<R: BufRead>(input: &mut R) -> io::Result<Option<String>> {
         }
     }
     let Some(n) = length else {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing Content-Length header",
+        ));
     };
     let mut buf = vec![0u8; n];
     input.read_exact(&mut buf)?;

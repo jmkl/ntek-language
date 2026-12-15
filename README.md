@@ -11,7 +11,7 @@ building payloads. Tree-walking interpreter, zero dependencies, Rust 2024.
 > compiled by the author yet, so expect to fix a few compiler errors on the
 > first `cargo test`.
 
-Language spec: [`docs/language-specification-v0_2.md`](docs/language-specification-v0_2.md)
+Language spec: [`docs/language-specification.md`](docs/language-specification.md)
 
 ## Embedding
 
@@ -68,7 +68,6 @@ src/
   lsp.rs       language-server logic (bin: ntek-lsp, src/bin/ntek-lsp.rs)
   env.rs       scope stack                                     (§12)
   interp.rs    tree-walking evaluator                [done]    (§1)
-  builtins.rs  print template formatting + placeholder count   (§11)
 tests/         inference, stdlib, hardening, fuzz, lexer, parser, checker, interpreter, json, templates, typed json, lsp,
                for-each, builtins, types, host bridge
 examples/      embed.rs (JSON in/out of an app), payload.ntek, spec_example.ntek
@@ -125,7 +124,10 @@ a `json` (it keeps working as a plain object); to go the other way use
 `decode<T>(..)`.
 
 From Rust: `Value::from_json(text)`, `value.to_json()`,
-`Value::json_object([("k", Value::Int(1))])`, and `HashMap<String, T>` /
+`Value::json_object([("k", Value::Int(1))])`, serde_json-style accessors
+(`value.get("k")`, `as_str`, `as_bool`, `as_i64`, `as_u64`, `as_f64`,
+`as_array`, `as_object`) for reading fields out of a returned config/JSON
+value, and `HashMap<String, T>` /
 `BTreeMap<String, T>` convert to and from `json` in host functions (or take a
 `Value` for the whole tree).
 
@@ -152,15 +154,28 @@ let s = format("{name} is {n}");           // like print, but returns the string
 - Vectors, objects and `null` print as JSON; strings print as is.
 - `print(value)` with a single non-literal argument prints it unchanged, so text
   held in a variable is never re-interpreted.
-- Backtick strings are raw and may span lines, which makes them good format
-  strings for JSON or code:
+- Backtick strings are template strings and may span lines: `${expr}`
+  (JS-style) interpolates any expression right where the string is written.
+  Braces are otherwise literal text — embedded JS/JSON needs no escaping —
+  and no escapes are processed. A literal `${` cannot be written directly;
+  `$${x}` is a literal `$` followed by the value of `x`.
 
 ```ntek
+let data = 12;
+let result = `
+console.log(${data})
+`;
+// "\nconsole.log(12)\n"
+
 let id = 7;
 let name = "Ann";
-let body = format(`{{"id": {id}, "name": {}}}`, serialize(name));
+let body = `{"id": ${id}, "name": ${serialize(name)}}`;
 // {"id": 7, "name": "Ann"}
 ```
+
+  A backtick template cannot contain another backtick template inside an
+  interpolation; `format(`...`)` with a backtick template is accepted and
+  simply returns the template.
 
 To put a string *value* into JSON text with correct quoting use
 `serialize(value)`, as above.

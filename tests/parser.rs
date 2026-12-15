@@ -26,8 +26,9 @@ fn err_message(src: &str) -> String {
 #[test]
 fn spec_canonical_example_parses() {
     let p = ok(include_str!("../examples/spec_example.ntek"));
-    // const, json decl, 4 fns, and the trailing `main();`
-    assert_eq!(p.items.len(), 7);
+    // const, 2 top-level lets, 2 json decls, enum, 12 fns, and the
+    // trailing `main();`
+    assert_eq!(p.items.len(), 19);
 }
 
 #[test]
@@ -114,8 +115,18 @@ fn required_param_after_default_is_rejected() {
 #[test]
 fn precedence_mul_binds_tighter_than_add() {
     match expr("1 + 2 * 3").kind {
-        ExprKind::Binary { op: BinaryOp::Add, rhs, .. } => {
-            assert!(matches!(rhs.kind, ExprKind::Binary { op: BinaryOp::Mul, .. }));
+        ExprKind::Binary {
+            op: BinaryOp::Add,
+            rhs,
+            ..
+        } => {
+            assert!(matches!(
+                rhs.kind,
+                ExprKind::Binary {
+                    op: BinaryOp::Mul,
+                    ..
+                }
+            ));
         }
         other => panic!("{other:?}"),
     }
@@ -125,8 +136,18 @@ fn precedence_mul_binds_tighter_than_add() {
 fn binary_ops_are_left_associative() {
     // (10 - 3) - 2
     match expr("10 - 3 - 2").kind {
-        ExprKind::Binary { op: BinaryOp::Sub, lhs, .. } => {
-            assert!(matches!(lhs.kind, ExprKind::Binary { op: BinaryOp::Sub, .. }));
+        ExprKind::Binary {
+            op: BinaryOp::Sub,
+            lhs,
+            ..
+        } => {
+            assert!(matches!(
+                lhs.kind,
+                ExprKind::Binary {
+                    op: BinaryOp::Sub,
+                    ..
+                }
+            ));
         }
         other => panic!("{other:?}"),
     }
@@ -136,8 +157,18 @@ fn binary_ops_are_left_associative() {
 fn logical_precedence_and_over_or() {
     // a || (b && c)
     match expr("a || b && c").kind {
-        ExprKind::Binary { op: BinaryOp::Or, rhs, .. } => {
-            assert!(matches!(rhs.kind, ExprKind::Binary { op: BinaryOp::And, .. }));
+        ExprKind::Binary {
+            op: BinaryOp::Or,
+            rhs,
+            ..
+        } => {
+            assert!(matches!(
+                rhs.kind,
+                ExprKind::Binary {
+                    op: BinaryOp::And,
+                    ..
+                }
+            ));
         }
         other => panic!("{other:?}"),
     }
@@ -146,8 +177,18 @@ fn logical_precedence_and_over_or() {
 #[test]
 fn unary_binds_tighter_than_multiplication() {
     match expr("-a * b").kind {
-        ExprKind::Binary { op: BinaryOp::Mul, lhs, .. } => {
-            assert!(matches!(lhs.kind, ExprKind::Unary { op: UnaryOp::Neg, .. }));
+        ExprKind::Binary {
+            op: BinaryOp::Mul,
+            lhs,
+            ..
+        } => {
+            assert!(matches!(
+                lhs.kind,
+                ExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    ..
+                }
+            ));
         }
         other => panic!("{other:?}"),
     }
@@ -156,7 +197,11 @@ fn unary_binds_tighter_than_multiplication() {
 #[test]
 fn assignment_is_right_associative() {
     match expr("a = b = 1").kind {
-        ExprKind::Assign { op: AssignOp::Assign, value, .. } => {
+        ExprKind::Assign {
+            op: AssignOp::Assign,
+            value,
+            ..
+        } => {
             assert!(matches!(value.kind, ExprKind::Assign { .. }));
         }
         other => panic!("{other:?}"),
@@ -165,7 +210,13 @@ fn assignment_is_right_associative() {
 
 #[test]
 fn compound_assignment_and_targets() {
-    assert!(matches!(expr("x += 5").kind, ExprKind::Assign { op: AssignOp::Add, .. }));
+    assert!(matches!(
+        expr("x += 5").kind,
+        ExprKind::Assign {
+            op: AssignOp::Add,
+            ..
+        }
+    ));
     assert!(matches!(expr("v[1] = 2").kind, ExprKind::Assign { .. }));
     assert!(matches!(expr("p.age = 26").kind, ExprKind::Assign { .. }));
 }
@@ -205,7 +256,11 @@ fn postfix_chain() {
 #[test]
 fn typeof_parses_as_a_call() {
     match expr("typeof(age) == int").kind {
-        ExprKind::Binary { op: BinaryOp::Eq, lhs, rhs } => {
+        ExprKind::Binary {
+            op: BinaryOp::Eq,
+            lhs,
+            rhs,
+        } => {
             assert!(matches!(lhs.kind, ExprKind::Call { .. }));
             assert!(matches!(rhs.kind, ExprKind::Ident(_)));
         }
@@ -220,7 +275,13 @@ fn literals() {
     assert!(matches!(expr("{ a: 1, b: \"x\", }").kind, ExprKind::Object(f) if f.len() == 2));
     assert!(matches!(expr("{}").kind, ExprKind::Object(f) if f.is_empty()));
     assert!(matches!(expr("true").kind, ExprKind::Bool(true)));
-    assert!(matches!(expr("(1 + 2) * 3").kind, ExprKind::Binary { op: BinaryOp::Mul, .. }));
+    assert!(matches!(
+        expr("(1 + 2) * 3").kind,
+        ExprKind::Binary {
+            op: BinaryOp::Mul,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -229,7 +290,10 @@ fn if_else_if_else_chain() {
     match &p.items[0].kind {
         StmtKind::If(i) => match i.else_branch.as_deref() {
             Some(ElseBranch::If(inner)) => {
-                assert!(matches!(inner.else_branch.as_deref(), Some(ElseBranch::Block(_))));
+                assert!(matches!(
+                    inner.else_branch.as_deref(),
+                    Some(ElseBranch::Block(_))
+                ));
             }
             other => panic!("{other:?}"),
         },
@@ -248,8 +312,12 @@ fn if_let_patterns() {
     ];
     for (src, which) in cases {
         let p = ok(src);
-        let StmtKind::If(i) = &p.items[0].kind else { panic!("not an if: {src}") };
-        let IfCond::Let { pattern, .. } = &i.cond else { panic!("not if-let: {src}") };
+        let StmtKind::If(i) = &p.items[0].kind else {
+            panic!("not an if: {src}")
+        };
+        let IfCond::Let { pattern, .. } = &i.cond else {
+            panic!("not if-let: {src}")
+        };
         let got = match pattern {
             Pattern::Some(_) => "some",
             Pattern::Ok(_) => "ok",
@@ -292,7 +360,10 @@ fn decode_and_deserialize_take_a_type_argument() {
     }
     assert!(matches!(
         expr("deserialize<Person>(text)").kind,
-        ExprKind::Decode { from_text: true, .. }
+        ExprKind::Decode {
+            from_text: true,
+            ..
+        }
     ));
     // without `<` they are ordinary identifiers
     assert!(matches!(expr("decode").kind, ExprKind::Ident(_)));
@@ -352,7 +423,10 @@ fn print_and_format_literals_become_one_template() {
         other => panic!("{other:?}"),
     }
     // format(..) is just the template
-    assert!(matches!(expr("format(\"hi {x}\")").kind, ExprKind::Template(_)));
+    assert!(matches!(
+        expr("format(\"hi {x}\")").kind,
+        ExprKind::Template(_)
+    ));
     // escaped braces stay text
     match expr("format(\"{{x}}\")").kind {
         ExprKind::Template(pieces) => {
@@ -411,7 +485,9 @@ fn match_statements_and_expressions() {
     // in an expression `{` starts an object literal
     match expr("match x { 1 => { a: 1 }, _ => { a: 2 } }").kind {
         ExprKind::Match { arms, .. } => {
-            assert!(matches!(&arms[0].body, ArmBody::Expr(e) if matches!(e.kind, ExprKind::Object(_))));
+            assert!(
+                matches!(&arms[0].body, ArmBody::Expr(e) if matches!(e.kind, ExprKind::Object(_)))
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -427,7 +503,9 @@ fn patterns() {
             other => panic!("{other:?}"),
         }
     };
-    let k = kinds("match v { _ => 0, none => 0, some(n) => 0, ok(Color::Red) => 0, err(_) => 0, 7 => 0, -3 => 0, \"s\" => 0, true => 0, A | B => 0, name => 0, Color::Blue => 0 }");
+    let k = kinds(
+        "match v { _ => 0, none => 0, some(n) => 0, ok(Color::Red) => 0, err(_) => 0, 7 => 0, -3 => 0, \"s\" => 0, true => 0, A | B => 0, name => 0, Color::Blue => 0 }",
+    );
     assert!(matches!(k[0], PatKind::Wildcard));
     assert!(matches!(k[1], PatKind::None));
     assert!(matches!(k[2], PatKind::Some(_)));
@@ -439,7 +517,9 @@ fn patterns() {
     assert!(matches!(k[8], PatKind::Bool(true)));
     assert!(matches!(&k[9], PatKind::Or(alts) if alts.len() == 2));
     assert!(matches!(&k[10], PatKind::Ident(n) if n == "name"));
-    assert!(matches!(&k[11], PatKind::Variant { enum_name, variant } if enum_name == "Color" && variant == "Blue"));
+    assert!(
+        matches!(&k[11], PatKind::Variant { enum_name, variant } if enum_name == "Color" && variant == "Blue")
+    );
 }
 
 #[test]

@@ -1,0 +1,792 @@
+//! Token-based formatting (used by the language server's
+//! `textDocument/formatting`).
+//!
+//! The AST does not retain comments, so printing it back would lose them.
+//! Instead this works on the lexer token stream (plus comments recovered
+//! from the gaps between tokens):
+//!
+//! - bracket groups (`{}`, `[]`, `()`) render on one line with canonical
+//!   spacing when they were written on one line, contain no comments, and
+//!   fit within [`WIDTH`] columns;
+//! - otherwise a group breaks: one element/statement per line, indented
+//!   4 spaces per level, closing bracket on its own line;
+//! - blank lines between elements are preserved (collapsed to one max),
+//!   trailing whitespace is trimmed, and the file ends with a newline.
+//!
+//! Comments and the contents of backtick template strings (including
+//! `${...}` bodies) are preserved verbatim: a template's leading
+//! whitespace is string content, not indentation.
+
+use crate::error::{Error, Result};
+use crate::lexer::Lexer;
+use crate::token::TokenKind;
+
+const WIDTH: usize = 120;
+
+// ---- token stream (code tokens + comments) --------------------------------
+
+#[derive(Clone, Debug)]
+enum LeafKind {
+    Tok(TokenKind),
+    LineComment,
+    BlockComment,
+}
+
+#[derive(Clone, Debug)]
+struct Leaf {
+    start: usize,
+    end: usize,
+    line: u32,
+    end_line: u32,
+    kind: LeafKind,
+}
+
+impl Leaf {
+    fn text<'a>(&self, source: &'a str) -> &'a str {
+        &source[self.start..self.end]
+    }
+    fn is_opener(&self) -> bool {
+        matches!(
+            self.kind,
+            LeafKind::Tok(TokenKind::LBrace | TokenKind::LBracket | TokenKind::LParen)
+        )
+    }
+    fn is_closer(&self) -> bool {
+        matches!(
+            self.kind,
+            LeafKind::Tok(TokenKind::RBrace | TokenKind::RBracket | TokenKind::RParen)
+        )
+    }
+}
+
+/// Extract comments (in source order) from the gaps between code tokens.
+fn collect_comments(source: &str, tokens: &[crate::token::Token]) -> Vec<Leaf> {
+    let mut comments = Vec::new();
+    let mut prev_end = 0usize;
+    let mut bounds: Vec<usize> = tokens.iter().map(|t| t.span.start).collect();
+    bounds.push(source.len());
+    for &bound in &bounds {
+        let gap = &source.as_bytes()[prev_end..bound];
+        let mut i = 0;
+        while i + 1 < gap.len() {
+            if &gap[i..i + 2] == b"//" {
+                let start = prev_end + i;
+                let mut end = i;
+                while end < gap.len() && gap[end] != b'\n' {
+                    end += 1;
+                }
+                let text_end = prev_end + end;
+                comments.push(Leaf {
+                    start,
+                    end: text_end,
+                    line: line_of(source, start),
+                    end_line: line_of(source, text_end),
+                    kind: LeafKind::LineComment,
+                });
+                i = end;
+            } else if &gap[i..i + 2] == b"/*" {
+                let start = prev_end + i;
+                let mut end = i + 2;
+                while end + 1 < gap.len() && &gap[end..end + 2] != b"*/" {
+                    end += 1;
+                }
+                let text_end = (prev_end + end + 2).min(source.len());
+                comments.push(Leaf {
+                    start,
+                    end: text_end,
+                    line: line_of(source, start),
+                    end_line: line_of(source, text_end),
+                    kind: LeafKind::BlockComment,
+                });
+                i = (end + 2).min(gap.len());
+            } else {
+                i += 1;
+            }
+        }
+        prev_end = bound;
+        // advance past this token for the next gap
+        if let Some(tok) = tokens.iter().find(|t| t.span.start == bound) {
+            prev_end = tok.span.end;
+        }
+    }
+    comments
+}
+
+fn line_of(source: &str, byte: usize) -> u32 {
+    source[..byte].matches('\n').count() as u32 + 1
+}
+
+// ---- bracket tree ----------------------------------------------------------
+
+#[derive(Debug)]
+enum Node {
+    Leaf(usize),
+    Group {
+        open: usize,
+        close: usize,
+        children: Vec<Node>,
+    },
+}
+
+fn build_tree(items: &[Leaf]) -> Result<Vec<Node>> {
+    fn parse_seq(items: &[Leaf], pos: &mut usize, stop_at_closer: bool) -> Result<Vec<Node>> {
+        let mut nodes = Vec::new();
+        while *pos < items.len() {
+            let item = &items[*pos];
+            if item.is_closer() {
+                if stop_at_closer {
+                    return Ok(nodes);
+                }
+                return Err(Error::parse("unbalanced closing bracket", span_of(item)));
+            }
+            if item.is_opener() {
+                let open = *pos;
+                *pos += 1;
+                let children = parse_seq(items, pos, true)?;
+                if *pos >= items.len() {
+                    return Err(Error::parse("unclosed bracket", span_of(&items[open])));
+                }
+                let close = *pos;
+                *pos += 1;
+                nodes.push(Node::Group {
+                    open,
+                    close,
+                    children,
+                });
+            } else {
+                nodes.push(Node::Leaf(*pos));
+                *pos += 1;
+            }
+        }
+        if stop_at_closer {
+            return Err(Error::parse(
+                "unclosed bracket",
+                crate::span::Span::default(),
+            ));
+        }
+        Ok(nodes)
+    }
+    let mut pos = 0;
+    parse_seq(items, &mut pos, false)
+}
+
+fn span_of(leaf: &Leaf) -> crate::span::Span {
+    crate::span::Span::new(leaf.start, leaf.end, leaf.line, 1)
+}
+
+// ---- spacing ---------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+enum Prev {
+    Tok(TokenKind),
+    Comment,
+    Close(TokenKind),
+}
+
+#[derive(Clone, Default)]
+struct SpaceState {
+    prev: Option<Prev>,
+    prev2: Option<Prev>,
+    questions: usize,
+    generics: usize,
+    emitted: bool,
+}
+
+fn is_generic_lt(prev: &Option<Prev>) -> bool {
+    match prev {
+        Some(Prev::Tok(TokenKind::Ident(name))) => {
+            name.starts_with(|c: char| c.is_ascii_uppercase())
+                || matches!(
+                    name.as_str(),
+                    "vec"
+                        | "option"
+                        | "result"
+                        | "decode"
+                        | "deserialize"
+                        | "int"
+                        | "float"
+                        | "bool"
+                        | "str"
+                        | "void"
+                )
+        }
+        Some(Prev::Tok(TokenKind::Json)) => true,
+        _ => false,
+    }
+}
+
+fn is_value_end(p: &Prev) -> bool {
+    matches!(
+        p,
+        Prev::Tok(
+            TokenKind::Ident(_)
+                | TokenKind::Int(_)
+                | TokenKind::Float(_)
+                | TokenKind::Str(_)
+                | TokenKind::Template(_)
+                | TokenKind::True
+                | TokenKind::False
+                | TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::RBrace
+        ) | Prev::Close(_)
+    )
+}
+
+fn is_unary_prev(p: &Option<Prev>) -> bool {
+    match p {
+        None => true,
+        Some(Prev::Tok(k)) => {
+            matches!(
+                k,
+                TokenKind::LParen
+                    | TokenKind::LBracket
+                    | TokenKind::LBrace
+                    | TokenKind::Comma
+                    | TokenKind::Semi
+                    | TokenKind::Colon
+                    | TokenKind::Question
+                    | TokenKind::FatArrow
+                    | TokenKind::Bang
+                    | TokenKind::Minus
+                    | TokenKind::Plus
+                    | TokenKind::Star
+                    | TokenKind::Slash
+                    | TokenKind::Percent
+                    | TokenKind::Eq
+                    | TokenKind::EqEq
+                    | TokenKind::BangEq
+                    | TokenKind::Lt
+                    | TokenKind::Gt
+                    | TokenKind::LtEq
+                    | TokenKind::GtEq
+                    | TokenKind::AndAnd
+                    | TokenKind::OrOr
+                    | TokenKind::PlusEq
+                    | TokenKind::MinusEq
+                    | TokenKind::StarEq
+                    | TokenKind::SlashEq
+                    | TokenKind::Pipe
+                    | TokenKind::DotDot
+                    | TokenKind::DotDotEq
+                    | TokenKind::Let
+                    | TokenKind::Const
+                    | TokenKind::Return
+                    | TokenKind::If
+                    | TokenKind::Else
+                    | TokenKind::For
+                    | TokenKind::In
+                    | TokenKind::While
+                    | TokenKind::Match
+            )
+        }
+        Some(Prev::Comment) => false,
+        Some(Prev::Close(_)) => false,
+    }
+}
+
+fn needs_space(st: &SpaceState, curr: &LeafKind) -> bool {
+    let Some(prev) = &st.prev else { return false };
+    // No space before these.
+    match curr {
+        LeafKind::Tok(
+            TokenKind::Comma
+            | TokenKind::Semi
+            | TokenKind::Dot
+            | TokenKind::ColonColon
+            | TokenKind::DotDot
+            | TokenKind::DotDotEq
+            | TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::RBrace,
+        ) => return false,
+        LeafKind::Tok(TokenKind::Colon) => return st.questions > 0,
+        LeafKind::Tok(TokenKind::Gt) if st.generics > 0 => return false,
+        LeafKind::Tok(TokenKind::LParen) => {
+            // calls/indexes hug their target; keywords keep a space
+            return !matches!(prev, Prev::Tok(TokenKind::Ident(_)) | Prev::Close(_))
+                && !matches!(prev, Prev::Tok(TokenKind::RParen | TokenKind::RBracket))
+                && !(matches!(prev, Prev::Tok(TokenKind::Gt)) && st.generics == 0);
+        }
+        LeafKind::Tok(TokenKind::LBracket) => return !is_value_end(prev),
+        LeafKind::Tok(TokenKind::Lt) => return !is_generic_lt(&st.prev),
+        _ => {}
+    }
+    match prev {
+        Prev::Tok(
+            TokenKind::LParen
+            | TokenKind::LBracket
+            | TokenKind::Dot
+            | TokenKind::ColonColon
+            | TokenKind::DotDot
+            | TokenKind::DotDotEq
+            | TokenKind::Bang,
+        ) => false,
+        Prev::Tok(TokenKind::LBrace) => false, // brace padding is added by the group renderer
+        Prev::Tok(TokenKind::Minus | TokenKind::Plus) => !is_unary_prev(&st.prev2),
+        Prev::Tok(TokenKind::Lt) => st.generics == 0,
+        _ => true,
+    }
+}
+
+fn bump_state(st: &mut SpaceState, leaf: &Leaf) {
+    if let LeafKind::Tok(k) = &leaf.kind {
+        if matches!(k, TokenKind::Lt) {
+            // genericity was decided from the previous leaf before this one
+            if is_generic_lt(&st.prev) {
+                st.generics += 1;
+            }
+        } else if matches!(k, TokenKind::Gt) && st.generics > 0 {
+            st.generics -= 1;
+        } else if matches!(k, TokenKind::Question) {
+            st.questions += 1;
+        } else if matches!(k, TokenKind::Colon) && st.questions > 0 {
+            st.questions -= 1;
+        }
+    }
+    st.prev2 = st.prev.clone();
+    st.prev = Some(match &leaf.kind {
+        LeafKind::Tok(k) => Prev::Tok(k.clone()),
+        LeafKind::LineComment | LeafKind::BlockComment => Prev::Comment,
+    });
+    st.emitted = true;
+}
+
+// ---- rendering -------------------------------------------------------------
+
+struct Renderer<'a> {
+    source: &'a str,
+    items: &'a [Leaf],
+}
+
+impl<'a> Renderer<'a> {
+    fn contains_comment(&self, node: &Node) -> bool {
+        match node {
+            Node::Leaf(i) => matches!(
+                self.items[*i].kind,
+                LeafKind::LineComment | LeafKind::BlockComment
+            ),
+            Node::Group { children, .. } => children.iter().any(|c| self.contains_comment(c)),
+        }
+    }
+
+    fn originally_multiline(&self, open: usize, close: usize) -> bool {
+        self.items[open].line != self.items[close].line
+    }
+
+    /// Flat (single-line) rendering; used both for output and width checks.
+    fn flat(&self, node: &Node, st: &mut SpaceState) -> String {
+        match node {
+            Node::Leaf(i) => {
+                let leaf = &self.items[*i];
+                let mut out = String::new();
+                if st.emitted && needs_space(st, &leaf.kind) {
+                    out.push(' ');
+                }
+                out.push_str(leaf.text(self.source));
+                bump_state(st, leaf);
+                out
+            }
+            Node::Group {
+                open,
+                close,
+                children,
+            } => {
+                let open_leaf = &self.items[*open];
+                let mut out = String::new();
+                if st.emitted && needs_space(st, &open_leaf.kind) {
+                    out.push(' ');
+                }
+                out.push_str(open_leaf.text(self.source));
+                bump_state(st, open_leaf);
+                let brace = matches!(open_leaf.kind, LeafKind::Tok(TokenKind::LBrace));
+                if brace && !children.is_empty() {
+                    out.push(' ');
+                }
+                for child in children {
+                    out.push_str(&self.flat(child, st));
+                }
+                if brace && !children.is_empty() {
+                    out.push(' ');
+                }
+                let close_leaf = &self.items[*close];
+                out.push_str(close_leaf.text(self.source));
+                st.prev2 = st.prev.clone();
+                st.prev = Some(match &close_leaf.kind {
+                    LeafKind::Tok(k) => Prev::Close(k.clone()),
+                    _ => Prev::Comment,
+                });
+                st.emitted = true;
+                out
+            }
+        }
+    }
+
+    fn first_kind(&self, node: &Node) -> &LeafKind {
+        match node {
+            Node::Leaf(i) => &self.items[*i].kind,
+            Node::Group { open, .. } => &self.items[*open].kind,
+        }
+    }
+
+    /// Multiline sequence rendering: each element on its own line.
+    /// `out`/`col` are updated in place; the caller has already emitted
+    /// any opening bracket + newline+indent for the first element.
+    fn node_start_line(&self, node: &Node) -> u32 {
+        match node {
+            Node::Leaf(i) => self.items[*i].line,
+            Node::Group { open, .. } => self.items[*open].line,
+        }
+    }
+
+    fn node_end_line(&self, node: &Node) -> u32 {
+        match node {
+            Node::Leaf(i) => self.items[*i].end_line,
+            Node::Group { close, .. } => self.items[*close].end_line,
+        }
+    }
+
+    fn newline_indent(out: &mut String, col: &mut usize, indent: usize, blank: bool) {
+        if blank {
+            out.push('\n');
+        }
+        out.push('\n');
+        out.push_str(&"    ".repeat(indent));
+        *col = indent * 4;
+    }
+
+    /// Renders a sequence of sibling nodes. The cursor must already be at
+    /// the indentation position for the first node (start of file, or just
+    /// after an opening bracket + newline + indent from the caller).
+    /// Newlines are inserted at element boundaries only: after `,`/`;`,
+    /// after a statement-ending group, and after line comments; blank
+    /// lines from the source are preserved (collapsed to one).
+    fn render_seq(
+        &self,
+        nodes: &[Node],
+        indent: usize,
+        out: &mut String,
+        col: &mut usize,
+        st: &mut SpaceState,
+    ) {
+        let mut prev_end_line: Option<u32> = None;
+        let mut need_newline = false;
+        let mut prev_separator = false;
+
+        for (idx, node) in nodes.iter().enumerate() {
+            let first = self.first_kind(node).clone();
+            let start_line = self.node_start_line(node);
+            let blank = prev_end_line.is_some_and(|l| start_line > l + 1);
+
+            // Continuations cancel a pending newline: `} else {`, `;`,
+            // `.len()`, call/index groups after a value, block after a
+            // condition/`=`/`:`. Separators as the *current* node also
+            // cancel (they cling to the previous element).
+            if need_newline && !prev_separator {
+                match &first {
+                    LeafKind::Tok(
+                        TokenKind::Comma
+                        | TokenKind::Semi
+                        | TokenKind::Dot
+                        | TokenKind::ColonColon
+                        | TokenKind::DotDot
+                        | TokenKind::DotDotEq
+                        | TokenKind::Else
+                        | TokenKind::LParen
+                        | TokenKind::LBracket
+                        | TokenKind::LBrace
+                        | TokenKind::EqEq
+                        | TokenKind::BangEq
+                        | TokenKind::Lt
+                        | TokenKind::Gt
+                        | TokenKind::LtEq
+                        | TokenKind::GtEq
+                        | TokenKind::Plus
+                        | TokenKind::Minus
+                        | TokenKind::Star
+                        | TokenKind::Slash
+                        | TokenKind::Percent
+                        | TokenKind::AndAnd
+                        | TokenKind::OrOr
+                        | TokenKind::Question
+                        | TokenKind::FatArrow
+                        | TokenKind::Pipe,
+                    ) => need_newline = false,
+                    _ => {}
+                }
+            }
+
+            let is_line_comment = matches!(first, LeafKind::LineComment);
+            let mut own_line = idx == 0;
+            if idx > 0 {
+                if is_line_comment && prev_end_line.is_some_and(|l| l == start_line) {
+                    // trailing comment stays on the element's line
+                    out.push_str("  ");
+                    *col += 2;
+                } else if need_newline
+                    || (matches!(first, LeafKind::LineComment | LeafKind::BlockComment)
+                        && prev_end_line.is_some_and(|l| start_line > l))
+                {
+                    Self::newline_indent(out, col, indent, blank);
+                    own_line = true;
+                    // At a fresh line start no separating space is due;
+                    // prev/prev2/question/generic state carries over.
+                    st.emitted = false;
+                } else if matches!(node, Node::Leaf(_)) && st.emitted && needs_space(st, &first) {
+                    out.push(' ');
+                    *col += 1;
+                }
+                // Group nodes emit their own leading space (flat) or
+                // handle it in the multiline branch of render_node.
+            }
+
+            let _was_multiline_group = self.render_node(node, indent, out, col, st);
+
+            // A comma inside a generic argument list (`result<User, str>`)
+            // is not an element separator.
+            prev_separator = match node {
+                Node::Leaf(i) => match &self.items[*i].kind {
+                    LeafKind::Tok(TokenKind::Semi) => true,
+                    LeafKind::Tok(TokenKind::Comma) => st.generics == 0,
+                    _ => false,
+                },
+                Node::Group { .. } => false,
+            };
+            need_newline = is_line_comment
+                || prev_separator
+                || (matches!(first, LeafKind::BlockComment) && own_line)
+                || matches!(node, Node::Group { close, .. } if matches!(self.items[*close].kind, LeafKind::Tok(TokenKind::RBrace)));
+            prev_end_line = Some(self.node_end_line(node));
+        }
+    }
+
+    /// Renders one node; the caller has positioned the cursor (indent and
+    /// any separating space). Returns true if a group rendered multiline.
+    fn render_node(
+        &self,
+        node: &Node,
+        indent: usize,
+        out: &mut String,
+        col: &mut usize,
+        st: &mut SpaceState,
+    ) -> bool {
+        match node {
+            Node::Leaf(i) => {
+                let leaf = &self.items[*i];
+                let text = leaf.text(self.source);
+                let text = if matches!(leaf.kind, LeafKind::LineComment) {
+                    text.strip_suffix('\r').unwrap_or(text)
+                } else {
+                    text
+                };
+                out.push_str(text);
+                *col = out.rsplit('\n').next().unwrap_or("").chars().count();
+                bump_state(st, leaf);
+                false
+            }
+            Node::Group {
+                open,
+                close,
+                children,
+            } => {
+                let flat = {
+                    let mut fresh = SpaceState::default();
+                    self.flat(node, &mut fresh)
+                };
+                let fits = !self.contains_comment(node)
+                    && !self.originally_multiline(*open, *close)
+                    && *col + flat.chars().count() <= WIDTH;
+                let open_leaf = &self.items[*open];
+                if fits {
+                    out.push_str(&self.flat(node, st));
+                    *col = out.rsplit('\n').next().unwrap_or("").chars().count();
+                    false
+                } else if children.is_empty() {
+                    if st.emitted && needs_space(st, &open_leaf.kind) {
+                        out.push(' ');
+                        *col += 1;
+                    }
+                    out.push_str(open_leaf.text(self.source));
+                    bump_state(st, open_leaf);
+                    let close_leaf = &self.items[*close];
+                    out.push_str(close_leaf.text(self.source));
+                    st.prev2 = st.prev.clone();
+                    st.prev = Some(match &close_leaf.kind {
+                        LeafKind::Tok(k) => Prev::Close(k.clone()),
+                        _ => Prev::Comment,
+                    });
+                    st.emitted = true;
+                    *col += 1;
+                    false
+                } else {
+                    if st.emitted && needs_space(st, &open_leaf.kind) {
+                        out.push(' ');
+                        *col += 1;
+                    }
+                    out.push_str(open_leaf.text(self.source));
+                    bump_state(st, open_leaf);
+                    out.push('\n');
+                    out.push_str(&"    ".repeat(indent + 1));
+                    *col = (indent + 1) * 4;
+                    self.render_seq(children, indent + 1, out, col, st);
+                    out.push('\n');
+                    out.push_str(&"    ".repeat(indent));
+                    *col = indent * 4;
+                    let close_leaf = &self.items[*close];
+                    out.push_str(close_leaf.text(self.source));
+                    *col += close_leaf.text(self.source).chars().count();
+                    st.prev2 = st.prev.clone();
+                    st.prev = Some(match &close_leaf.kind {
+                        LeafKind::Tok(k) => Prev::Close(k.clone()),
+                        _ => Prev::Comment,
+                    });
+                    st.emitted = true;
+                    true
+                }
+            }
+        }
+    }
+}
+
+pub fn format_source(source: &str) -> Result<String> {
+    let tokens: Vec<crate::token::Token> = Lexer::new(source)
+        .tokenize()?
+        .into_iter()
+        .filter(|t| t.kind != TokenKind::Eof)
+        .collect();
+    let comments = collect_comments(source, &tokens);
+
+    // Merge code tokens and comments in source order.
+    let mut items: Vec<Leaf> = Vec::new();
+    let mut ci = 0;
+    for tok in &tokens {
+        while ci < comments.len() && comments[ci].start < tok.span.start {
+            items.push(comments[ci].clone());
+            ci += 1;
+        }
+        items.push(Leaf {
+            start: tok.span.start,
+            end: tok.span.end,
+            line: tok.span.line,
+            end_line: line_of(source, tok.span.end),
+            kind: LeafKind::Tok(tok.kind.clone()),
+        });
+    }
+    while ci < comments.len() {
+        items.push(comments[ci].clone());
+        ci += 1;
+    }
+
+    let nodes = build_tree(&items)?;
+    let renderer = Renderer {
+        source,
+        items: &items,
+    };
+    let mut out = String::new();
+    let mut col = 0usize;
+    renderer.render_seq(&nodes, 0, &mut out, &mut col, &mut SpaceState::default());
+    if out.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(out.trim_end_matches('\n').to_string() + "\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_source;
+
+    fn fmt(src: &str) -> String {
+        format_source(src).expect("must format")
+    }
+
+    #[test]
+    fn reindents_blocks() {
+        let src = "fn f() {\nlet x = 1;\nif true {\nprint(\"{}\", x);\n}\n}\n";
+        assert_eq!(
+            fmt(src),
+            "fn f() {\n    let x = 1;\n    if true {\n        print(\"{}\", x);\n    }\n}\n"
+        );
+    }
+
+    #[test]
+    fn dedents_closing_brace_and_else_lines() {
+        let src = "fn f() {\nif true {\na();\n} else if false {\nb();\n} else {\nc();\n}\n}\n";
+        assert_eq!(
+            fmt(src),
+            "fn f() {\n    if true {\n        a();\n    } else if false {\n        b();\n    } else {\n        c();\n    }\n}\n"
+        );
+    }
+
+    #[test]
+    fn comments_and_blank_lines() {
+        let src = "// top\n\n\nfn f() {\n// inside\nx();   \n\n\ny();\n}\n";
+        assert_eq!(
+            fmt(src),
+            "// top\n\nfn f() {\n    // inside\n    x();\n\n    y();\n}\n"
+        );
+    }
+
+    #[test]
+    fn template_contents_are_preserved() {
+        // Outer lines re-indent; lines inside the template (indented
+        // content, tabbed continuation, closing backtick line) are
+        // string content and stay byte-for-byte.
+        let src = "fn f() {\nlet s = `\n  indented content\n\tmore {braces}\n`;\nprint(s);\n}\n";
+        assert_eq!(
+            fmt(src),
+            "fn f() {\n    let s = `\n  indented content\n\tmore {braces}\n`;\n    print(s);\n}\n"
+        );
+    }
+
+    #[test]
+    fn brackets_in_strings_and_comments_do_not_count() {
+        let src = "fn f() {\nlet s = \"}}}\";\n// }}}\nlet t = `{{{`;\nx();\n}\n";
+        assert_eq!(
+            fmt(src),
+            "fn f() {\n    let s = \"}}}\";\n    // }}}\n    let t = `{{{`;\n    x();\n}\n"
+        );
+    }
+
+    #[test]
+    fn match_arms_indent() {
+        let src = "fn f(c: int): int {\nreturn match c {\n0 => 1,\n_ => 2,\n};\n}\n";
+        assert_eq!(
+            fmt(src),
+            "fn f(c: int): int {\n    return match c {\n        0 => 1,\n        _ => 2,\n    };\n}\n"
+        );
+    }
+
+    #[test]
+    fn breaks_long_objects_one_field_per_line() {
+        let src = "let d = { label: \"New Document\", action: batchplay({ _obj: \"make\", new: { _obj: \"document\", artboard: false, preset: \"Thumbnail\" } }) };\n";
+        // >120 cols total: the outer object breaks; the inner call/object
+        // segments are then re-evaluated at their new indent.
+        let out = fmt(src);
+        assert!(out.contains("{\n"), "expected a break:\n{out}");
+        assert!(out.contains("    label:"), "{out}");
+        assert_eq!(fmt(&out), out, "must be idempotent");
+    }
+
+    #[test]
+    fn crlf_is_normalized_and_final_newline_added() {
+        assert_eq!(fmt("let x = 1;\r\nlet y = 2;"), "let x = 1;\nlet y = 2;\n");
+    }
+
+    #[test]
+    fn idempotent() {
+        let src = "fn f() {\nlet x = [1,\n2];\nif true {\nprint(\"{}\", x);\n}\n}\n";
+        let once = fmt(src);
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn lex_errors_are_errors() {
+        assert!(format_source("let s = \"unterminated").is_err());
+    }
+
+    #[test]
+    fn unbalanced_brackets_are_errors() {
+        assert!(format_source("fn f() {\nlet x = 1;\n").is_err());
+    }
+}

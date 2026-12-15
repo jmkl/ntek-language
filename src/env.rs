@@ -30,7 +30,10 @@ impl Default for Env {
 
 impl Env {
     pub fn new() -> Self {
-        Self { scopes: vec![HashMap::new()], frame_starts: Vec::new() }
+        Self {
+            scopes: vec![HashMap::new()],
+            frame_starts: Vec::new(),
+        }
     }
 
     fn frame_start(&self) -> usize {

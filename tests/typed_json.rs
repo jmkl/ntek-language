@@ -167,7 +167,13 @@ fn printing_containers_shows_json() {
         print("{}", v);
         "#,
     );
-    assert_eq!(out, [r#"{"label": "one", "n": 1}"#, r#"[{"label": "one", "n": 1}]"#]);
+    assert_eq!(
+        out,
+        [
+            r#"{"label": "one", "n": 1}"#,
+            r#"[{"label": "one", "n": 1}]"#
+        ]
+    );
 }
 
 #[test]
@@ -178,16 +184,27 @@ fn decode_type_errors() {
         ("deserialize<int>(5);", "expected `str`"),
         ("decode<result<int, str>>(1);", "cannot be decoded"),
         ("decode<void>(1);", "void"),
-        ("let x: int = deserialize<int>(\"1\");", "expected `int`, found `result<int, str>`"),
+        (
+            "let x: int = deserialize<int>(\"1\");",
+            "expected `int`, found `result<int, str>`",
+        ),
         ("fn decode() { }", "conflicts"),
         ("fn serialize() { }", "conflicts"),
         ("serialize();", "expects 1"),
     ] {
         let e = engine.compile(src).unwrap_err();
         assert_eq!(e.kind, ErrorKind::Type, "{src}: {e}");
-        assert!(e.message.contains(needle), "{src}\n  wanted `{needle}`\n  got    `{}`", e.message);
+        assert!(
+            e.message.contains(needle),
+            "{src}\n  wanted `{needle}`\n  got    `{}`",
+            e.message
+        );
     }
-    assert!(engine.compile("let r: result<int, str> = deserialize<int>(\"5\");").is_ok());
+    assert!(
+        engine
+            .compile("let r: result<int, str> = deserialize<int>(\"5\");")
+            .is_ok()
+    );
 }
 
 #[test]
@@ -209,7 +226,15 @@ fn null_and_plain_values_fit_option_slots() {
         print("{} {} {}", pick(), pick(null), pick("given"));
         "#,
     );
-    assert_eq!(out, ["none some(x) some(2.0) null", "a is none", "o is x", "default default given"]);
+    assert_eq!(
+        out,
+        [
+            "none some(x) some(2.0) null",
+            "a is none",
+            "o is x",
+            "default default given"
+        ]
+    );
 }
 
 #[test]
@@ -225,6 +250,8 @@ fn option_fields_in_object_literals() {
     ));
     assert_eq!(
         out,
-        [r#"{"address":{"city":"Y","zip":"9"},"age":3,"name":"Bo","nick":"Al","score":1.0,"tags":[]}"#]
+        [
+            r#"{"address":{"city":"Y","zip":"9"},"age":3,"name":"Bo","nick":"Al","score":1.0,"tags":[]}"#
+        ]
     );
 }

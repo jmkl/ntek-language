@@ -1,6 +1,6 @@
 use ntek::Type;
 use ntek::ast::{TypeExpr, TypeExprKind};
-use ntek::check::{resolve_type, TypeInfo};
+use ntek::check::{TypeInfo, resolve_type};
 use ntek::lexer::Lexer;
 use ntek::parser::Parser;
 use ntek::span::Span;
@@ -17,7 +17,10 @@ fn only_int_to_float_is_implicit() {
 
 #[test]
 fn display_matches_source_syntax() {
-    let t = Type::Result(Box::new(Type::Vec(Box::new(Type::Int))), Box::new(Type::Str));
+    let t = Type::Result(
+        Box::new(Type::Vec(Box::new(Type::Int))),
+        Box::new(Type::Str),
+    );
     assert_eq!(t.to_string(), "result<vec<int>, str>");
 }
 

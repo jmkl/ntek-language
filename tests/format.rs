@@ -67,7 +67,7 @@ fn backtick_strings_work_as_multi_line_format_strings() {
     let out = lines(
         r####"let d = 10;
 let js = format(`
-const x = 10 + {d};
+const x = 10 + ${d};
 console.log(x)
 `);
 print(js);"####,
@@ -81,7 +81,7 @@ fn building_a_json_payload() {
         r####"
         let id = 7;
         let name = "Ann \"the\" Great";
-        let body = format(`{{"id": {id}, "name": {}}}`, serialize(name));
+        let body = `{"id": ${id}, "name": ${serialize(name)}}`;
         print(body);
         if let ok(d) = json_parse(body) {
             print("{} {}", d.id, d.name);
@@ -109,7 +109,10 @@ fn printing_a_value_prints_it_as_is() {
         print(2.5);
         "#,
     );
-    assert_eq!(out, ["100% {not a placeholder}", "5", "true", "[1, 2]", "2.5"]);
+    assert_eq!(
+        out,
+        ["100% {not a placeholder}", "5", "true", "[1, 2]", "2.5"]
+    );
 }
 
 #[test]

@@ -66,10 +66,17 @@ fn modules_share_functions_types_enums_and_constants() {
 fn import_problems_are_errors() {
     let e = engine().compile("import cycle_a;").unwrap_err();
     assert_eq!(e.kind, ErrorKind::Parse);
-    assert!(e.message.contains("import cycle: cycle_a -> cycle_b -> cycle_a"), "{e}");
+    assert!(
+        e.message
+            .contains("import cycle: cycle_a -> cycle_b -> cycle_a"),
+        "{e}"
+    );
 
     let e = engine().compile("import nope;").unwrap_err();
-    assert!(e.message.contains("cannot import `nope`: no module `nope`"), "{e}");
+    assert!(
+        e.message.contains("cannot import `nope`: no module `nope`"),
+        "{e}"
+    );
 
     let e = Engine::new().compile("import x;").unwrap_err();
     assert!(e.message.contains("no module loader"), "{e}");
@@ -114,12 +121,19 @@ fn errors_in_the_main_script_are_unaffected() {
 
 #[test]
 fn import_works_with_files_next_to_the_script() {
-    let dir: PathBuf = std::env::temp_dir().join(format!("ntek-import-test-{}", std::process::id()));
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("ntek-import-test-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("lib")).unwrap();
     let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
-    write("main.ntek", "import helper;\nimport lib::util;\nprint(\"{} {}\", twice(4), util_name());\n");
+    write(
+        "main.ntek",
+        "import helper;\nimport lib::util;\nprint(\"{} {}\", twice(4), util_name());\n",
+    );
     write("helper.ntek", "fn twice(x: int): int { return x * 2; }\n");
-    write("lib/util.ntek", "fn util_name(): str { return \"util\"; }\n");
+    write(
+        "lib/util.ntek",
+        "fn util_name(): str { return \"util\"; }\n",
+    );
     write("bad_main.ntek", "import bad;\n");
     write("bad.ntek", "fn f(): int { return \"x\"; }\n");
     write("ghost_main.ntek", "import ghost;\n");
@@ -134,10 +148,14 @@ fn import_works_with_files_next_to_the_script() {
     let e = engine.compile_file(&dir.join("bad_main.ntek")).unwrap_err();
     assert_eq!(e.module.as_ref().map(|m| m.0.as_str()), Some("bad"));
 
-    let e = engine.compile_file(&dir.join("ghost_main.ntek")).unwrap_err();
+    let e = engine
+        .compile_file(&dir.join("ghost_main.ntek"))
+        .unwrap_err();
     assert!(e.message.contains("cannot import `ghost`"), "{e}");
 
-    let e = engine.compile_file(&dir.join("does_not_exist.ntek")).unwrap_err();
+    let e = engine
+        .compile_file(&dir.join("does_not_exist.ntek"))
+        .unwrap_err();
     assert!(e.message.contains("cannot read"), "{e}");
 
     let _ = std::fs::remove_dir_all(&dir);

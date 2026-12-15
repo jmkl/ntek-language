@@ -193,28 +193,43 @@ fn type_err(src: &str) -> String {
 fn match_and_enum_type_errors() {
     let enums = "enum Color { Red, Green, Blue }\nlet c = Color::Red;\n";
     for (body, needle) in [
-        ("match c { Color::Red => {} }", "missing `Color::Green`, `Color::Blue`"),
+        (
+            "match c { Color::Red => {} }",
+            "missing `Color::Green`, `Color::Blue`",
+        ),
         ("match c { Red => {} Green => {} }", "missing `Color::Blue`"),
         ("match 5 { 1 => {} }", "catch-all"),
         ("match true { true => {} }", "missing false"),
         ("match \"5\".to_int() { some(n) => {} }", "missing `none`"),
         ("match \"5\".to_int() { none => {} }", "missing `some(_)`"),
-        ("match \"5\".to_int() { none => {} some(1) => {} }", "missing `some(_)`"),
-        ("match c { Color::Pink => {} _ => {} }", "has no variant `Pink`"),
+        (
+            "match \"5\".to_int() { none => {} some(1) => {} }",
+            "missing `some(_)`",
+        ),
+        (
+            "match c { Color::Pink => {} _ => {} }",
+            "has no variant `Pink`",
+        ),
         ("match c { Other::Red => {} _ => {} }", "cannot match"),
         ("match c { 1 => {} _ => {} }", "cannot match"),
         ("match 1 { \"a\" => {} _ => {} }", "cannot match"),
         ("match 1 { some(x) => {} _ => {} }", "cannot match"),
         ("match 1 { x | 2 => {} _ => {} }", "cannot bind"),
         ("let x = match 1 { 1 => \"a\", _ => 2 };", "incompatible"),
-        ("let x = match 1 { 1 => print(\"a\"), _ => print(\"b\") };", "must produce a value"),
+        (
+            "let x = match 1 { 1 => print(\"a\"), _ => print(\"b\") };",
+            "must produce a value",
+        ),
         ("let c2 = Color::Pink;", "has no variant `Pink`"),
         ("let c2 = Nope::Red;", "unknown enum `Nope`"),
         ("let c2: Color = 5;", "expected `Color`, found `int`"),
         ("fn f() { } match f() { _ => {} }", "void"),
     ] {
         let msg = type_err(&format!("{enums}{body}"));
-        assert!(msg.contains(needle), "{body}\n  wanted `{needle}`\n  got    `{msg}`");
+        assert!(
+            msg.contains(needle),
+            "{body}\n  wanted `{needle}`\n  got    `{msg}`"
+        );
     }
 }
 
@@ -226,7 +241,11 @@ fn enum_declarations_are_checked() {
     assert!(type_err("fn f() { enum E { X } }").contains("top level"));
     assert!(type_err("json P = { c: Missing };").contains("unknown type"));
     // enums can be used before they are declared, like functions
-    assert!(Engine::new().compile("let c = Color::Red; enum Color { Red }").is_ok());
+    assert!(
+        Engine::new()
+            .compile("let c = Color::Red; enum Color { Red }")
+            .is_ok()
+    );
 }
 
 #[test]

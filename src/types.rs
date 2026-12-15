@@ -51,9 +51,7 @@ impl Type {
         if *other == Type::Void {
             return false;
         }
-        self == other
-            || *self == Type::Json
-            || matches!((self, other), (Type::Float, Type::Int))
+        self == other || *self == Type::Json || matches!((self, other), (Type::Float, Type::Int))
     }
 }
 

@@ -22,13 +22,19 @@ fn type_err(src: &str) -> String {
 
 fn expect(src: &str, needle: &str) {
     let msg = type_err(src);
-    assert!(msg.contains(needle), "for `{src}`\n  expected message containing `{needle}`\n  got `{msg}`");
+    assert!(
+        msg.contains(needle),
+        "for `{src}`\n  expected message containing `{needle}`\n  got `{msg}`"
+    );
 }
 
 #[test]
 fn mismatched_initializers() {
     expect(r#"let a: int = "x";"#, "expected `int`, found `str`");
-    expect("let f: float = 1.5; let i: int = f;", "expected `int`, found `float`");
+    expect(
+        "let f: float = 1.5; let i: int = f;",
+        "expected `int`, found `float`",
+    );
     expect("let b: bool = 1;", "expected `bool`, found `int`");
 }
 
@@ -36,7 +42,10 @@ fn mismatched_initializers() {
 fn only_int_to_float_is_implicit() {
     ok("let f: float = 3;");
     ok("let v: vec<float> = [1, 2, 3];");
-    expect("let a: vec<int> = [1]; let b: vec<float> = a;", "expected `vec<float>`");
+    expect(
+        "let a: vec<int> = [1]; let b: vec<float> = a;",
+        "expected `vec<float>`",
+    );
 }
 
 #[test]
@@ -44,7 +53,10 @@ fn immutability() {
     expect("const A: int = 1; A = 2;", "immutable");
     expect("for i in 0..3 { i = 5; }", "immutable");
     expect("const v: vec<int> = [1]; v.push(2);", "immutable");
-    expect("json P = { a: int }; const p: P = { a: 1 }; p.a = 2;", "immutable");
+    expect(
+        "json P = { a: int }; const p: P = { a: 1 }; p.a = 2;",
+        "immutable",
+    );
 }
 
 #[test]
@@ -52,27 +64,54 @@ fn names_and_scopes() {
     expect("print(\"{}\", nope);", "undefined variable");
     expect("let a: int = 1; let a: int = 2;", "already declared");
     ok("let a: int = 1; { let a: int = 2; }");
-    expect("fn f() { let inner: int = 1; } print(\"{}\", inner);", "undefined variable");
+    expect(
+        "fn f() { let inner: int = 1; } print(\"{}\", inner);",
+        "undefined variable",
+    );
     expect("nope();", "unknown function");
     expect("fn f() { } let x: int = f;", "is a function");
 }
 
 #[test]
 fn object_literals_follow_their_schema() {
-    expect("json P = { a: int, b: int }; let p: P = { a: 1 };", "missing field `b`");
-    expect("json P = { a: int }; let p: P = { a: 1, z: 2 };", "no field `z`");
-    expect(r#"json P = { a: int }; let p: P = { a: "s" };"#, "expected `int`");
-    expect("json P = { a: int }; let p: P = { a: 1 }; print(\"{}\", p.zz);", "no field `zz`");
-    expect("json P = { a: int }; json P = { b: int };", "already declared");
+    expect(
+        "json P = { a: int, b: int }; let p: P = { a: 1 };",
+        "missing field `b`",
+    );
+    expect(
+        "json P = { a: int }; let p: P = { a: 1, z: 2 };",
+        "no field `z`",
+    );
+    expect(
+        r#"json P = { a: int }; let p: P = { a: "s" };"#,
+        "expected `int`",
+    );
+    expect(
+        "json P = { a: int }; let p: P = { a: 1 }; print(\"{}\", p.zz);",
+        "no field `zz`",
+    );
+    expect(
+        "json P = { a: int }; json P = { b: int };",
+        "already declared",
+    );
     expect("json P = { a: Missing };", "unknown type");
     ok("json A = { b: vec<B> }; json B = { n: int };");
 }
 
 #[test]
 fn functions() {
-    expect(r#"fn f(a: int): int { return a; } let x: int = f("s");"#, "argument");
-    expect("fn f(a: int): int { return a; } let x: int = f(1, 2);", "expects");
-    expect("fn f(a: int, b: int = 1): int { return a; } let x: int = f();", "expects 1 to 2");
+    expect(
+        r#"fn f(a: int): int { return a; } let x: int = f("s");"#,
+        "argument",
+    );
+    expect(
+        "fn f(a: int): int { return a; } let x: int = f(1, 2);",
+        "expects",
+    );
+    expect(
+        "fn f(a: int, b: int = 1): int { return a; } let x: int = f();",
+        "expects 1 to 2",
+    );
     ok("fn f(a: int, b: int = 1): int { return a + b; } let x: int = f(1);");
     expect("fn f() { return 1; }", "cannot return a value");
     expect("fn f(): int { return; }", "expected a return value");
@@ -92,7 +131,10 @@ fn operators_and_conditions() {
     expect("let x: int = 1 + \"a\";", "cannot be applied");
     expect("let x: bool = !1;", "cannot be applied");
     expect("let x: int = true ? 1 : \"a\";", "incompatible");
-    expect("let i: int = 1; i += 1.5;", "cannot store `float` into `int`");
+    expect(
+        "let i: int = 1; i += 1.5;",
+        "cannot store `float` into `int`",
+    );
     ok("let f: float = 1.0; f += 1;");
     ok("let s: str = \"a\"; s += \"b\";");
     expect("for i in 0..2.5 { }", "range bounds");
@@ -103,10 +145,14 @@ fn vectors_and_indexing() {
     expect("print(\"{}\", []);", "empty vector");
     ok("let v: vec<int> = [];");
     expect("let v: vec<int> = [1, \"a\"];", "vector element");
-    expect("let v: vec<int> = [1]; let x: int = v[\"a\"];", "index must be `int`");
+    expect(
+        "let v: vec<int> = [1]; let x: int = v[\"a\"];",
+        "index must be `int`",
+    );
     expect("let x: int = 1; let y: int = x[0];", "cannot be indexed");
     expect("let v: vec<int> = [1]; v.push(\"s\");", "push argument");
-    expect("let v: vec<int> = [1]; v.pop();", "no method");
+    ok("let v: vec<int> = [1]; let x = v.pop();");
+    expect("let v: vec<int> = [1]; v.nope();", "no method");
 }
 
 #[test]
@@ -114,7 +160,10 @@ fn print_arguments_are_checked() {
     expect("print(nope);", "undefined variable");
     expect("print(\"{nope}\");", "undefined variable");
     expect("fn f() { } print(f());", "cannot print a `void`");
-    expect("fn f() { } print(\"{}\", f());", "cannot interpolate a `void`");
+    expect(
+        "fn f() { } print(\"{}\", f());",
+        "cannot interpolate a `void`",
+    );
     expect("print();", "expects 1");
     ok("print(\"100%\");");
     ok("print(5);");

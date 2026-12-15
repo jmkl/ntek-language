@@ -16,6 +16,9 @@ pub enum TokenKind {
     Int(i64),
     Float(f64),
     Str(String),
+    /// Backtick-delimited template string (raw content between the backticks;
+    /// `${expr}` interpolation is resolved by the parser).
+    Template(String),
     Ident(String),
 
     // Keywords: let const fn return if else for in while json true false typeof
@@ -113,6 +116,7 @@ impl fmt::Display for TokenKind {
             TokenKind::Int(n) => return write!(f, "{n}"),
             TokenKind::Float(x) => return write!(f, "{x}"),
             TokenKind::Str(s) => return write!(f, "{s:?}"),
+            TokenKind::Template(s) => return write!(f, "`{s}`"),
             TokenKind::Ident(s) => return write!(f, "{s}"),
             TokenKind::Let => "let",
             TokenKind::Const => "const",

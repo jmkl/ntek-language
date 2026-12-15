@@ -9,11 +9,15 @@ fn registers_and_calls_typed_host_fns() {
 
     assert!(engine.has_fn("add"));
     assert_eq!(
-        engine.call_host_fn("add", &[Value::Int(2), Value::Int(3)]).unwrap(),
+        engine
+            .call_host_fn("add", &[Value::Int(2), Value::Int(3)])
+            .unwrap(),
         Value::Int(5)
     );
     assert_eq!(
-        engine.call_host_fn("shout", &[Value::Str("hi".into())]).unwrap(),
+        engine
+            .call_host_fn("shout", &[Value::Str("hi".into())])
+            .unwrap(),
         Value::Str("HI".into())
     );
     assert_eq!(engine.call_host_fn("ping", &[]).unwrap(), Value::Bool(true));
@@ -33,7 +37,11 @@ fn int_is_accepted_where_float_is_expected() {
 fn bad_host_arguments_are_errors_not_panics() {
     let mut engine = Engine::new();
     engine.register_fn("add", |a: i64, b: i64| a + b);
-    assert!(engine.call_host_fn("add", &[Value::Str("x".into()), Value::Int(1)]).is_err());
+    assert!(
+        engine
+            .call_host_fn("add", &[Value::Str("x".into()), Value::Int(1)])
+            .is_err()
+    );
     assert!(engine.call_host_fn("add", &[Value::Int(1)]).is_err());
     assert!(engine.call_host_fn("missing", &[]).is_err());
 }

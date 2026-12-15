@@ -110,8 +110,30 @@ impl Engine {
             params,
             ret,
             callback: Rc::new(move |_args: &[Value]| -> Result<Value> {
-                Err(Error::host(format!("host function `{label}` is declared but not implemented")))
+                Err(Error::host(format!(
+                    "host function `{label}` is declared but not implemented"
+                )))
             }),
+        });
+        self
+    }
+
+    /// Register a host function from a raw callback over argument values.
+    /// Unlike [`register_fn`](Engine::register_fn), the callback may fail:
+    /// its error is raised at the call site. For signatures `register_fn`
+    /// cannot express (flexible argument shapes, fallible validation).
+    pub fn register_raw_fn(
+        &mut self,
+        name: &str,
+        params: Vec<Type>,
+        ret: Type,
+        f: impl Fn(&[Value]) -> Result<Value> + 'static,
+    ) -> &mut Self {
+        self.host.insert(HostFunction {
+            name: name.to_string(),
+            params,
+            ret,
+            callback: Rc::new(f),
         });
         self
     }
@@ -238,7 +260,11 @@ impl Engine {
             let span = stmt.span;
             match stmt.kind {
                 StmtKind::Import(path) => {
-                    let name = path.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join("::");
+                    let name = path
+                        .iter()
+                        .map(|p| p.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::");
                     if stack.contains(&name) {
                         return Err(Error::parse(
                             format!("import cycle: {} -> {name}", stack.join(" -> ")),
@@ -256,8 +282,9 @@ impl Engine {
                             span,
                         ));
                     };
-                    let source = load(&name)
-                        .map_err(|msg| Error::parse(format!("cannot import `{name}`: {msg}"), span))?;
+                    let source = load(&name).map_err(|msg| {
+                        Error::parse(format!("cannot import `{name}`: {msg}"), span)
+                    })?;
                     self.check_source_len(&source).map_err(|mut e| {
                         e.message = format!("module `{name}`: {}", e.message);
                         e.span = Some(span);
@@ -291,7 +318,10 @@ impl Engine {
                     if file_id != 0
                         && !matches!(
                             other,
-                            StmtKind::Fn(_) | StmtKind::Object(_) | StmtKind::Enum(_) | StmtKind::Var(_)
+                            StmtKind::Fn(_)
+                                | StmtKind::Object(_)
+                                | StmtKind::Enum(_)
+                                | StmtKind::Var(_)
                         )
                     {
                         return Err(Error::parse(
@@ -330,4 +360,29 @@ fn in_file(mut error: Error, file: u16) -> Error {
         span.file = file;
     }
     error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::convert::FromValue as _;
+
+    #[test]
+    fn raw_fn_can_raise_host_errors() {
+        let mut engine = Engine::new();
+        engine.register_raw_fn("fail", vec![], Type::Str, |_args| Err(Error::host("nope")));
+        engine.register_raw_fn("greet", vec![Type::Str], Type::Str, |args| {
+            let name = String::from_value(args[0].clone())?;
+            Ok(Value::Str(format!("hi {name}")))
+        });
+        let script = engine
+            .compile("fn get(): str { return greet(\"ann\"); } fn bad(): str { return fail(); }")
+            .unwrap();
+        assert_eq!(
+            engine.call_fn(&script, "get", vec![]).unwrap(),
+            Value::Str("hi ann".into())
+        );
+        let e = engine.call_fn(&script, "bad", vec![]).unwrap_err();
+        assert!(e.message.contains("nope"), "{e}");
+    }
 }

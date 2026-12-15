@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::check::resolve_type;
 use crate::engine::Engine;
+use crate::format::format_source;
 use crate::lexer::Lexer;
 use crate::parser::Parser;
 use crate::token::{Token, TokenKind};
@@ -28,17 +29,40 @@ const KEYWORDS: &[&str] = &[
     "match", "enum", "import",
 ];
 const CONTEXTUAL: &[&str] = &["some", "ok", "err", "none", "null"];
-const TYPES: &[&str] = &["int", "float", "bool", "str", "void", "json", "vec", "option", "result"];
+const TYPES: &[&str] = &[
+    "int", "float", "bool", "str", "void", "json", "vec", "option", "result",
+];
 
 const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
-    ("print", "`print(\"text {x} {}\", value)` prints a line. `{x}` / `{user.name}` embed variables, `{}` takes the next argument, `{{` and `}}` are literal braces. `print(value)` prints any single value as is."),
-    ("format", "`format(\"text {x} {}\", value): str` builds a string like `print` but returns it."),
-    ("typeof", "`typeof(value)` the type of a value; compare it with `int`, `float`, `bool`, `str`."),
-    ("int", "`int(number): int` converts a float to an int (truncates)."),
-    ("float", "`float(number): float` converts an int to a float."),
+    (
+        "print",
+        "`print(\"text {x} {}\", value)` prints a line. `{x}` / `{user.name}` embed variables, `{}` takes the next argument, `{{` and `}}` are literal braces. `print(value)` prints any single value as is.",
+    ),
+    (
+        "format",
+        "`format(\"text {x} {}\", value): str` builds a string like `print` but returns it.",
+    ),
+    (
+        "typeof",
+        "`typeof(value)` the type of a value; compare it with `int`, `float`, `bool`, `str`.",
+    ),
+    (
+        "int",
+        "`int(number): int` converts a float to an int (truncates).",
+    ),
+    (
+        "float",
+        "`float(number): float` converts an int to a float.",
+    ),
     ("serialize", "`serialize(value): str` compact JSON text."),
-    ("serialize_pretty", "`serialize_pretty(value): str` indented JSON text."),
-    ("json_parse", "`json_parse(text): result<json, str>` parses JSON text into a json value."),
+    (
+        "serialize_pretty",
+        "`serialize_pretty(value): str` indented JSON text.",
+    ),
+    (
+        "json_parse",
+        "`json_parse(text): result<json, str>` parses JSON text into a json value.",
+    ),
     ("str", "`str(value): str` converts any value to text."),
     ("abs", "`abs(n)` absolute value (int stays int)."),
     ("min", "`min(a, b)` the smaller number."),
@@ -48,31 +72,73 @@ const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
     ("round", "`round(x): int` halves round away from zero."),
     ("sqrt", "`sqrt(x): float`"),
     ("pow", "`pow(base, exp): float`"),
-    ("decode", "`decode<T>(json): result<T, str>` checks a json value against a type or schema."),
-    ("deserialize", "`deserialize<T>(text): result<T, str>` parses JSON text into a typed value."),
+    (
+        "decode",
+        "`decode<T>(json): result<T, str>` checks a json value against a type or schema.",
+    ),
+    (
+        "deserialize",
+        "`deserialize<T>(text): result<T, str>` parses JSON text into a typed value.",
+    ),
 ];
 
 const METHODS: &[(&str, &str)] = &[
-    ("len", "`len(): int` characters of a str, items of a vec or json array, keys of a json object."),
+    (
+        "len",
+        "`len(): int` characters of a str, items of a vec or json array, keys of a json object.",
+    ),
     ("is_empty", "`is_empty(): bool`"),
     ("push", "`push(value)` appends to a vec or json array."),
-    ("pop", "`pop(): option<T>` removes and returns the last item."),
-    ("insert", "`insert(index: int, value)` inserts before `index`."),
-    ("remove", "`remove(index: int): T` on a vec; `remove(key: str): option<json>` on a json object."),
+    (
+        "pop",
+        "`pop(): option<T>` removes and returns the last item.",
+    ),
+    (
+        "insert",
+        "`insert(index: int, value)` inserts before `index`.",
+    ),
+    (
+        "remove",
+        "`remove(index: int): T` on a vec; `remove(key: str): option<json>` on a json object.",
+    ),
     ("reverse", "`reverse()` reverses a vec in place."),
-    ("sort", "`sort()` sorts a vec of numbers or strings in place."),
-    ("extend", "`extend(other: vec<T>)` appends all items of another vec."),
+    (
+        "sort",
+        "`sort()` sorts a vec of numbers or strings in place.",
+    ),
+    (
+        "extend",
+        "`extend(other: vec<T>)` appends all items of another vec.",
+    ),
     ("clear", "`clear()` removes all items."),
-    ("contains", "`contains(x): bool` for a vec item or a substring."),
+    (
+        "contains",
+        "`contains(x): bool` for a vec item or a substring.",
+    ),
     ("index_of", "`index_of(x): option<int>`"),
     ("first", "`first(): option<T>`"),
     ("last", "`last(): option<T>`"),
-    ("get", "`get(key or index): option<..>` safe lookup that never fails."),
-    ("slice", "`slice(start: int, end: int)` a sub-vec or substring; indexes are clamped."),
+    (
+        "get",
+        "`get(key or index): option<..>` safe lookup that never fails.",
+    ),
+    (
+        "slice",
+        "`slice(start: int, end: int)` a sub-vec or substring; indexes are clamped.",
+    ),
     ("join", "`join(sep: str): str` joins the items of a vec."),
-    ("keys", "`keys(): vec<str>` the keys of a json object (sorted)."),
-    ("values", "`values(): vec<json>` the values of a json object."),
-    ("has", "`has(key: str): bool` whether a json object has the key."),
+    (
+        "keys",
+        "`keys(): vec<str>` the keys of a json object (sorted).",
+    ),
+    (
+        "values",
+        "`values(): vec<json>` the values of a json object.",
+    ),
+    (
+        "has",
+        "`has(key: str): bool` whether a json object has the key.",
+    ),
     ("as_int", "`as_int(): option<int>`"),
     ("as_float", "`as_float(): option<float>` (accepts ints)"),
     ("as_str", "`as_str(): option<str>`"),
@@ -86,8 +152,14 @@ const METHODS: &[(&str, &str)] = &[
     ("trim_end", "`trim_end(): str`"),
     ("starts_with", "`starts_with(prefix: str): bool`"),
     ("ends_with", "`ends_with(suffix: str): bool`"),
-    ("find", "`find(text: str): option<int>` character index of the first match."),
-    ("replace", "`replace(from: str, to: str): str` replaces every match."),
+    (
+        "find",
+        "`find(text: str): option<int>` character index of the first match.",
+    ),
+    (
+        "replace",
+        "`replace(from: str, to: str): str` replaces every match.",
+    ),
     ("split", "`split(sep: str): vec<str>`"),
     ("chars", "`chars(): vec<str>` one string per character."),
     ("repeat", "`repeat(n: int): str`"),
@@ -131,19 +203,30 @@ fn get_int(v: &Value, key: &str) -> Option<i64> {
 }
 
 fn response(id: &Value, result: Value) -> Value {
-    Value::json_object([("jsonrpc", s("2.0")), ("id", id.clone()), ("result", result)])
+    Value::json_object([
+        ("jsonrpc", s("2.0")),
+        ("id", id.clone()),
+        ("result", result),
+    ])
 }
 
 fn error_response(id: &Value, code: i64, message: &str) -> Value {
     Value::json_object([
         ("jsonrpc", s("2.0")),
         ("id", id.clone()),
-        ("error", Value::json_object([("code", i(code)), ("message", s(message))])),
+        (
+            "error",
+            Value::json_object([("code", i(code)), ("message", s(message))]),
+        ),
     ])
 }
 
 fn notification(method: &str, params: Value) -> Value {
-    Value::json_object([("jsonrpc", s("2.0")), ("method", s(method)), ("params", params)])
+    Value::json_object([
+        ("jsonrpc", s("2.0")),
+        ("method", s(method)),
+        ("params", params),
+    ])
 }
 
 // ---- positions ------------------------------------------------------------------
@@ -249,15 +332,24 @@ fn declarations(text: &str) -> Vec<Decl> {
             TokenKind::Enum => 10,
             TokenKind::Let => 13,
             TokenKind::Const => 14,
-            TokenKind::Json if matches!(tokens.get(idx + 2).map(|t| &t.kind), Some(TokenKind::Eq)) => 23,
+            TokenKind::Json
+                if matches!(tokens.get(idx + 2).map(|t| &t.kind), Some(TokenKind::Eq)) =>
+            {
+                23
+            }
             _ => continue,
         };
-        let Some(name_tok) = tokens.get(idx + 1) else { continue };
-        let TokenKind::Ident(name) = &name_tok.kind else { continue };
+        let Some(name_tok) = tokens.get(idx + 1) else {
+            continue;
+        };
+        let TokenKind::Ident(name) = &name_tok.kind else {
+            continue;
+        };
 
         let start = tokens[idx].span.start;
         let name_end = name_tok.span.end;
-        let find = |from: usize, want: &TokenKind| (from..tokens.len()).find(|&j| &tokens[j].kind == want);
+        let find =
+            |from: usize, want: &TokenKind| (from..tokens.len()).find(|&j| &tokens[j].kind == want);
 
         let (end, detail_end) = match kind {
             12 => match find(idx, &TokenKind::LBrace) {
@@ -280,8 +372,12 @@ fn declarations(text: &str) -> Vec<Decl> {
                 None => (name_end, name_end),
             },
             _ => {
-                let detail_end = find(idx, &TokenKind::Eq).map(|j| tokens[j].span.start).unwrap_or(name_end);
-                let end = find(idx, &TokenKind::Semi).map(|j| tokens[j].span.end).unwrap_or(name_end);
+                let detail_end = find(idx, &TokenKind::Eq)
+                    .map(|j| tokens[j].span.start)
+                    .unwrap_or(name_end);
+                let end = find(idx, &TokenKind::Semi)
+                    .map(|j| tokens[j].span.end)
+                    .unwrap_or(name_end);
                 (end, detail_end)
             }
         };
@@ -514,22 +610,31 @@ impl Server {
                     None => Vec::new(),
                 }
             }
+            ("textDocument/formatting", Some(id)) => vec![response(id, self.formatting(&params))],
             ("textDocument/hover", Some(id)) => vec![response(id, self.hover(&params))],
             ("textDocument/completion", Some(id)) => vec![response(id, self.completion(&params))],
             ("textDocument/definition", Some(id)) => vec![response(id, self.definition(&params))],
             ("textDocument/documentSymbol", Some(id)) => {
                 vec![response(id, self.document_symbols(&params))]
             }
-            (_, Some(id)) => vec![error_response(id, -32601, &format!("method not found: {method}"))],
+            (_, Some(id)) => vec![error_response(
+                id,
+                -32601,
+                &format!("method not found: {method}"),
+            )],
             _ => Vec::new(), // unknown notification
         }
     }
 
     fn configure(&mut self, params: &Value) {
         let list = get(params, "initializationOptions").and_then(|o| get(o, "hostFunctions"));
-        let Some(Value::Vec(items)) = list else { return };
+        let Some(Value::Vec(items)) = list else {
+            return;
+        };
         for item in items {
-            let Some(name) = get_str(item, "name") else { continue };
+            let Some(name) = get_str(item, "name") else {
+                continue;
+            };
             let param_types: Vec<Type> = match get(item, "params") {
                 Some(Value::Vec(ps)) => ps
                     .iter()
@@ -540,8 +645,14 @@ impl Server {
                     .collect(),
                 _ => Vec::new(),
             };
-            let ret = get_str(item, "ret").and_then(parse_type_str).unwrap_or(Type::Void);
-            self.host.push(HostDecl { name: name.to_string(), params: param_types, ret });
+            let ret = get_str(item, "ret")
+                .and_then(parse_type_str)
+                .unwrap_or(Type::Void);
+            self.host.push(HostDecl {
+                name: name.to_string(),
+                params: param_types,
+                ret,
+            });
         }
     }
 
@@ -582,14 +693,20 @@ impl Server {
             Err(e) if e.module.is_some() => {
                 // The error is in an imported file: show it on the first line.
                 let module = e.module.as_ref().map(|m| m.0.clone()).unwrap_or_default();
-                let at = e.span.map(|s| format!(" at {}:{}", s.line, s.col)).unwrap_or_default();
+                let at = e
+                    .span
+                    .map(|s| format!(" at {}:{}", s.line, s.col))
+                    .unwrap_or_default();
                 let end = text.chars().next().map(|c| c.len_utf8()).unwrap_or(0);
                 vec![Value::json_object([
                     ("range", range(text, 0, end)),
                     ("severity", i(1)),
                     ("source", s("ntek")),
                     ("code", s(e.kind.label())),
-                    ("message", s(&format!("in module `{module}`{at}: {}", e.message))),
+                    (
+                        "message",
+                        s(&format!("in module `{module}`{at}: {}", e.message)),
+                    ),
                 ])]
             }
             Err(e) => {
@@ -599,7 +716,11 @@ impl Server {
                         let mut end = sp.end.max(start).min(text.len());
                         if end == start {
                             // zero-width (e.g. end of file): highlight one character
-                            end = text[start..].chars().next().map(|c| start + c.len_utf8()).unwrap_or(start);
+                            end = text[start..]
+                                .chars()
+                                .next()
+                                .map(|c| start + c.len_utf8())
+                                .unwrap_or(start);
                         }
                         (start, end)
                     }
@@ -628,9 +749,42 @@ impl Server {
         Some((uri.to_string(), text, offset))
     }
 
+    /// Full-document formatting as a single whole-document edit (the
+    /// formatter is token-based; see `crate::format`). Unparseable or
+    /// already-formatted documents produce no edits.
+    fn formatting(&self, params: &Value) -> Value {
+        let Some(uri) = get(params, "textDocument").and_then(|d| get_str(d, "uri")) else {
+            return Value::Null;
+        };
+        let Some(text) = self.docs.get(uri) else {
+            return Value::Null;
+        };
+        let Ok(formatted) = format_source(text) else {
+            return Value::Null;
+        };
+        if formatted == *text {
+            return arr(Vec::new());
+        }
+        let (end_line, end_char) = offset_to_position(text, text.len());
+        let pos = |line: u32, character: u32| {
+            Value::json_object([("line", i(line as i64)), ("character", i(character as i64))])
+        };
+        arr(vec![Value::json_object([
+            (
+                "range",
+                Value::json_object([("start", pos(0, 0)), ("end", pos(end_line, end_char))]),
+            ),
+            ("newText", s(&formatted)),
+        ])])
+    }
+
     fn hover(&self, params: &Value) -> Value {
-        let Some((_, text, offset)) = self.locate(params) else { return Value::Null };
-        let Some((word, start, end)) = word_at(text, offset) else { return Value::Null };
+        let Some((_, text, offset)) = self.locate(params) else {
+            return Value::Null;
+        };
+        let Some((word, start, end)) = word_at(text, offset) else {
+            return Value::Null;
+        };
 
         let mut blocks: Vec<String> = Vec::new();
         if let Some(d) = declarations(text).iter().find(|d| d.name == word) {
@@ -654,8 +808,12 @@ impl Server {
     }
 
     fn definition(&self, params: &Value) -> Value {
-        let Some((uri, text, offset)) = self.locate(params) else { return Value::Null };
-        let Some((word, _, _)) = word_at(text, offset) else { return Value::Null };
+        let Some((uri, text, offset)) = self.locate(params) else {
+            return Value::Null;
+        };
+        let Some((word, _, _)) = word_at(text, offset) else {
+            return Value::Null;
+        };
         match declarations(text).iter().find(|d| d.name == word) {
             Some(d) => Value::json_object([
                 ("uri", s(&uri)),
@@ -667,7 +825,9 @@ impl Server {
 
     fn document_symbols(&self, params: &Value) -> Value {
         let uri = get(params, "textDocument").and_then(|t| get_str(t, "uri"));
-        let Some(text) = uri.and_then(|u| self.docs.get(u)) else { return arr(Vec::new()) };
+        let Some(text) = uri.and_then(|u| self.docs.get(u)) else {
+            return arr(Vec::new());
+        };
         let symbols: Vec<Value> = declarations(text)
             .iter()
             .map(|d| {
@@ -684,7 +844,9 @@ impl Server {
     }
 
     fn completion(&self, params: &Value) -> Value {
-        let Some((_, text, offset)) = self.locate(params) else { return arr(Vec::new()) };
+        let Some((_, text, offset)) = self.locate(params) else {
+            return arr(Vec::new());
+        };
         let mut items: Vec<Value> = Vec::new();
 
         if is_member_context(text, offset) {
@@ -705,7 +867,12 @@ impl Server {
         }
         for (name, doc) in BUILTIN_FUNCTIONS {
             if *name == "decode" || *name == "deserialize" {
-                items.push(snippet(name, 3, doc, &format!("{name}<${{1:Type}}>(${{2}})")));
+                items.push(snippet(
+                    name,
+                    3,
+                    doc,
+                    &format!("{name}<${{1:Type}}>(${{2}})"),
+                ));
             } else {
                 items.push(item(name, 3, doc));
             }
@@ -737,6 +904,7 @@ fn initialize_result() -> Value {
                 ("textDocumentSync", i(1)), // full document sync
                 ("hoverProvider", Value::Bool(true)),
                 ("definitionProvider", Value::Bool(true)),
+                ("documentFormattingProvider", Value::Bool(true)),
                 ("documentSymbolProvider", Value::Bool(true)),
                 (
                     "completionProvider",
@@ -746,13 +914,20 @@ fn initialize_result() -> Value {
         ),
         (
             "serverInfo",
-            Value::json_object([("name", s("ntek-lsp")), ("version", s(env!("CARGO_PKG_VERSION")))]),
+            Value::json_object([
+                ("name", s("ntek-lsp")),
+                ("version", s(env!("CARGO_PKG_VERSION"))),
+            ]),
         ),
     ])
 }
 
 fn item(label: &str, kind: i64, detail: &str) -> Value {
-    Value::json_object([("label", s(label)), ("kind", i(kind)), ("detail", s(detail))])
+    Value::json_object([
+        ("label", s(label)),
+        ("kind", i(kind)),
+        ("detail", s(detail)),
+    ])
 }
 
 fn snippet(label: &str, kind: i64, detail: &str, insert: &str) -> Value {

@@ -155,7 +155,10 @@ fn vectors() {
         print("{}", nested);
         "#,
     );
-    assert_eq!(out, ["[10, 7, 3, 4]", "4 4", "[1.0, 2.5]", "[[1, 2], [3, 9]]"]);
+    assert_eq!(
+        out,
+        ["[10, 7, 3, 4]", "4 4", "[1.0, 2.5]", "[[1, 2], [3, 9]]"]
+    );
 }
 
 #[test]
@@ -188,7 +191,10 @@ fn named_objects() {
         print("{}", p);
         "#,
     );
-    assert_eq!(out, ["Ann 32", "true", "6", r#"{"age": 32, "name": "Ann"}"#]);
+    assert_eq!(
+        out,
+        ["Ann 32", "true", "6", r#"{"age": 32, "name": "Ann"}"#]
+    );
 }
 
 #[test]
@@ -251,14 +257,22 @@ fn option_and_result_pattern_matching_with_host_functions() {
         "#,
         |e| {
             e.register_fn("maybe", |x: i64| if x > 0 { Some(x * 2) } else { None });
-            e.register_fn("parse", |s: String| s.parse::<i64>().map_err(|e| e.to_string()));
+            e.register_fn("parse", |s: String| {
+                s.parse::<i64>().map_err(|e| e.to_string())
+            });
         },
     )
     .unwrap()
     .1;
     assert_eq!(
         out,
-        ["got 8", "none", "is none", "ok 42", "err invalid digit found in string"]
+        [
+            "got 8",
+            "none",
+            "is none",
+            "ok 42",
+            "err invalid digit found in string"
+        ]
     );
 }
 
@@ -290,16 +304,31 @@ fn top_level_return_value_reaches_the_host() {
 fn runtime_errors_are_structured() {
     let cases = [
         ("let z: int = 0; let a: int = 1 / z;", "division by zero"),
-        ("let a: int = 9223372036854775807; let b: int = a + 1;", "overflow"),
-        ("let v: vec<int> = [1]; let i: int = 5; print(\"{}\", v[i]);", "out of range"),
-        ("let v: vec<int> = [1]; let i: int = 0 - 1; print(\"{}\", v[i]);", "out of range"),
-        ("fn f(n: int): int { return f(n + 1); } print(\"{}\", f(0));", "call stack overflow"),
+        (
+            "let a: int = 9223372036854775807; let b: int = a + 1;",
+            "overflow",
+        ),
+        (
+            "let v: vec<int> = [1]; let i: int = 5; print(\"{}\", v[i]);",
+            "out of range",
+        ),
+        (
+            "let v: vec<int> = [1]; let i: int = 0 - 1; print(\"{}\", v[i]);",
+            "out of range",
+        ),
+        (
+            "fn f(n: int): int { return f(n + 1); } print(\"{}\", f(0));",
+            "call stack overflow",
+        ),
     ];
     for (src, needle) in cases {
         let err = run(src).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Runtime, "{src}");
         assert!(err.message.contains(needle), "{src}: {err}");
-        assert!(err.span.is_some() || needle == "overflow", "{src}: missing span");
+        assert!(
+            err.span.is_some() || needle == "overflow",
+            "{src}: missing span"
+        );
     }
 }
 
@@ -317,14 +346,22 @@ fn calling_script_functions_from_rust() {
         .unwrap();
 
     assert_eq!(
-        engine.call_fn(&script, "add", vec![Value::Int(1), Value::Int(2)]).unwrap(),
+        engine
+            .call_fn(&script, "add", vec![Value::Int(1), Value::Int(2)])
+            .unwrap(),
         Value::Int(13)
     );
     assert_eq!(
-        engine.call_fn(&script, "half", vec![Value::Int(5)]).unwrap(),
+        engine
+            .call_fn(&script, "half", vec![Value::Int(5)])
+            .unwrap(),
         Value::Float(2.5)
     );
-    assert!(engine.call_fn(&script, "add", vec![Value::Str("x".into()), Value::Int(1)]).is_err());
+    assert!(
+        engine
+            .call_fn(&script, "add", vec![Value::Str("x".into()), Value::Int(1)])
+            .is_err()
+    );
     assert!(engine.call_fn(&script, "add", vec![Value::Int(1)]).is_err());
     assert!(engine.call_fn(&script, "nope", vec![]).is_err());
 }
@@ -332,10 +369,10 @@ fn calling_script_functions_from_rust() {
 #[test]
 fn the_spec_example_runs() {
     let out = lines(include_str!("../examples/spec_example.ntek"));
-    assert_eq!(out.len(), 14);
+    assert_eq!(out.len(), 101);
     assert_eq!(out[0], "Hello, John");
     assert_eq!(out[1], "Welcome, John");
-    assert_eq!(out[2], "Index: 0");
-    assert_eq!(out[12], "Index: 10");
-    assert_eq!(out[13], "Adult");
+    assert!(out.contains(&"Index: 0".to_string()));
+    assert!(out.contains(&"Index: 2".to_string()));
+    assert_eq!(out[100], "done: PhotoCraft after 2 bumps, status adult");
 }

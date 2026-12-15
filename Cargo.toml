@@ -22,8 +22,19 @@ path = "src/main.rs"
 name = "ntek-lsp"
 path = "src/bin/ntek-lsp.rs"
 
-# Zero dependencies on purpose: the interpreter core stays tiny and auditable.
+[workspace]
+members = ["crates/ntek-derive"]
+
+[features]
+default = ["derive"]
+# Derive macros for the host-side ToJsonValue/FromJsonValue traits
+# (see crates/ntek-derive). The interpreter core itself stays dependency-free.
+derive = ["dep:ntek-derive"]
+
+# Zero runtime dependencies on purpose: the interpreter core stays tiny and
+# auditable. The optional derive macro crate is proc-macro-only.
 [dependencies]
+ntek-derive = { path = "crates/ntek-derive", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

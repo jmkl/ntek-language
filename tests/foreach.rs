@@ -21,7 +21,18 @@ fn iterate_vectors_and_json() {
     );
     assert_eq!(
         out,
-        ["60", "0 10", "1 20", "2 30", "a 1", "b 2", "list [1, 2, 3]", "1", "2", "3"]
+        [
+            "60",
+            "0 10",
+            "1 20",
+            "2 30",
+            "a 1",
+            "b 2",
+            "list [1, 2, 3]",
+            "1",
+            "2",
+            "3"
+        ]
     );
 }
 
@@ -84,11 +95,20 @@ fn nested_loops_and_ranges_still_work() {
 fn loop_variables_are_immutable_and_must_be_distinct() {
     let engine = Engine::new();
     for (src, needle) in [
-        ("let xs: vec<int> = [1]; for x in xs { x = 2; }", "immutable"),
-        ("let xs: vec<int> = [1]; for a, a in xs { }", "already declared"),
+        (
+            "let xs: vec<int> = [1]; for x in xs { x = 2; }",
+            "immutable",
+        ),
+        (
+            "let xs: vec<int> = [1]; for a, a in xs { }",
+            "already declared",
+        ),
         ("for x in 5 { }", "cannot iterate"),
         ("let s: str = \"ab\"; for c in s { }", "cannot iterate"),
-        ("json P = { a: int }; let p: P = { a: 1 }; for k, v in p { }", "cannot iterate"),
+        (
+            "json P = { a: int }; let p: P = { a: 1 }; for k, v in p { }",
+            "cannot iterate",
+        ),
         ("let d: json = {}; for a, b, in d { }", ""),
     ] {
         let r = engine.compile(src);

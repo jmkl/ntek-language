@@ -11,6 +11,12 @@ fn print_me(){
     for i in 0..500 {
         print("counting: {}", i);
     }
-    // print("{}",fibonaci(30));
+    let data = 13;
+    let test = `
+    function something(){
+        console.log(${data})
+    }`;
+    print("{}",fibonaci(30));
+    print(test);
 }
 print_me();

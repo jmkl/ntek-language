@@ -13,7 +13,13 @@ pub struct Span {
 
 impl Span {
     pub fn new(start: usize, end: usize, line: u32, col: u32) -> Self {
-        Self { start, end, line, col, file: 0 }
+        Self {
+            start,
+            end,
+            line,
+            col,
+            file: 0,
+        }
     }
 
     pub fn in_file(mut self, file: u16) -> Self {

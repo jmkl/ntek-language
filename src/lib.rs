@@ -1,7 +1,7 @@
 //! # ntek
 //!
 //! A small, statically typed, Rust-inspired scripting language for embedding
-//! in Rust applications. See `docs/language-specification-v0_2.md`.
+//! in Rust applications. See `docs/language-specification.md`.
 //!
 //! Pipeline: `source -> Lexer -> Parser -> type checker -> tree-walking interpreter`.
 //!
@@ -10,8 +10,11 @@
 //!
 //! let mut engine = Engine::new();
 //! engine.register_fn("add", |a: i64, b: i64| a + b);
-//! let result = engine.run("let x: int = add(1, 2); print(\"%\", x);");
+//! let result = engine.run("let x: int = add(1, 2); print(\"{}\", x);");
 //! ```
+
+// So generated derive code can use `::ntek::...` paths even inside this crate.
+extern crate self as ntek;
 
 pub mod ast;
 pub mod check;
@@ -19,6 +22,7 @@ pub mod convert;
 pub mod engine;
 pub mod env;
 pub mod error;
+pub mod format;
 pub mod host;
 pub mod interp;
 pub mod json;
@@ -35,6 +39,11 @@ pub mod value;
 pub use convert::{FromValue, IntoValue, Typed};
 pub use engine::{Engine, Script};
 pub use error::{Error, ErrorKind, Result};
+#[doc(hidden)]
+pub use json::wrap_field_error;
+pub use json::{FromJsonValue, ToJsonValue};
 pub use limits::Limits;
+#[cfg(feature = "derive")]
+pub use ntek_derive::{FromJsonValue, ToJsonValue};
 pub use types::Type;
 pub use value::Value;
