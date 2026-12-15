@@ -1,0 +1,3 @@
+[submodule "tree-sitter-ntek"]
+path = "tree-sitter-ntek"
+url = https://github.com/jmkl/tree-sitter-ntek.git

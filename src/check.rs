@@ -1,0 +1,1571 @@
+//! Static type checker (spec §13).
+//!
+//! Runs before any execution. Passes:
+//!   1. collect `json Name = {..};` schemas (two-phase, so they can refer to each other)
+//!   2. collect function signatures (so calls may precede definitions)
+//!   3. walk top-level items in order, checking bodies with a scope stack
+//!
+//! Besides accepting/rejecting, the checker records two side tables the
+//! interpreter relies on (keyed by source span, see [`expr_key`]):
+//!   - `float_coercions`: expressions of type `int` that flow into a `float` slot
+//!   - `object_types`:    object literals that instantiate a named schema
+//!
+//! Current limits: fail-fast (first error only); functions and `json`
+//! declarations are only allowed at the top level.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::*;
+use crate::error::{Error, Result};
+use crate::host::HostRegistry;
+use crate::span::Span;
+use crate::types::{EnumSchema, FnSig, ObjectSchema, ParamSig, Type};
+
+/// Identifies an expression node by its source byte range.
+pub type ExprKey = (usize, usize);
+
+pub fn expr_key(e: &Expr) -> ExprKey {
+    (e.span.start, e.span.end)
+}
+
+/// Names that user code may not define as functions.
+/// Built-ins a script may shadow with its own function (or the app with a
+/// host function of the same name).
+pub const SOFT_BUILTINS: &[&str] = &["abs", "min", "max", "floor", "ceil", "round", "sqrt", "pow"];
+
+const BUILTIN_FNS: &[&str] = &[
+    "format",
+    "str",
+    "print",
+    "typeof",
+    "int",
+    "float",
+    "json_parse",
+    "serialize",
+    "serialize_pretty",
+    "decode",
+    "deserialize",
+];
+
+/// Everything later stages need to know about a checked program.
+#[derive(Debug, Default)]
+pub struct TypeInfo {
+    pub enums: HashMap<String, EnumSchema>,
+    /// `match` patterns that are a bare enum variant rather than a variable.
+    pub variant_patterns: HashSet<ExprKey>,
+    pub objects: HashMap<String, ObjectSchema>,
+    pub functions: HashMap<String, FnSig>,
+    pub float_coercions: HashSet<ExprKey>,
+    pub object_types: HashMap<ExprKey, String>,
+    /// Target type of each `decode<T>(..)` / `deserialize<T>(..)` expression.
+    pub decode_types: HashMap<ExprKey, Type>,
+    /// `null` literals that stand for `none` (they flow into an `option<T>` slot).
+    pub null_as_none: HashSet<ExprKey>,
+    /// Expressions of type `T` that flow into an `option<T>` slot (wrapped in `some`).
+    pub wrap_some: HashSet<ExprKey>,
+    /// `for i, x in vec` statements (index/element) as opposed to
+    /// `for key, value in json` (keyed by the statement's source range).
+    pub foreach_indexed: HashSet<ExprKey>,
+}
+
+pub fn check(program: &Program, host: &HostRegistry) -> Result<TypeInfo> {
+    let mut c = Checker {
+        host,
+        info: TypeInfo::default(),
+        scopes: vec![HashMap::new()],
+        ret: None,
+    };
+    c.collect_enums(program)?;
+    c.collect_objects(program)?;
+    c.collect_functions(program)?;
+    for stmt in &program.items {
+        match &stmt.kind {
+            StmtKind::Object(_) | StmtKind::Enum(_) => {}
+            StmtKind::Fn(f) => c.check_fn(f)?,
+            _ => c.check_stmt(stmt)?,
+        }
+    }
+    Ok(c.info)
+}
+
+/// Resolve a syntactic type to a semantic one.
+pub fn resolve_type(te: &TypeExpr, info: &TypeInfo) -> Result<Type> {
+    match &te.kind {
+        TypeExprKind::Named(name) => {
+            if let Some(prim) = Type::from_primitive_name(name) {
+                Ok(prim)
+            } else if info.enums.contains_key(name) {
+                Ok(Type::Enum(name.clone()))
+            } else if info.objects.contains_key(name) {
+                Ok(Type::Object(name.clone()))
+            } else {
+                Err(Error::type_error(format!("unknown type `{name}`"), te.span))
+            }
+        }
+        TypeExprKind::Vec(inner) => Ok(Type::Vec(Box::new(resolve_type(inner, info)?))),
+        TypeExprKind::Option(inner) => Ok(Type::Option(Box::new(resolve_type(inner, info)?))),
+        TypeExprKind::Result(ok, err) => Ok(Type::Result(
+            Box::new(resolve_type(ok, info)?),
+            Box::new(resolve_type(err, info)?),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+struct VarInfo {
+    ty: Type,
+    mutable: bool,
+}
+
+struct Checker<'a> {
+    host: &'a HostRegistry,
+    info: TypeInfo,
+    scopes: Vec<HashMap<String, VarInfo>>,
+    /// `Some(ret)` while checking a function body, `None` at script level.
+    ret: Option<Type>,
+}
+
+fn terr(message: impl Into<String>, span: Span) -> Error {
+    Error::type_error(message, span)
+}
+
+impl<'a> Checker<'a> {
+    // ---- pass 1 & 2: declarations ----------------------------------------
+
+    fn collect_enums(&mut self, program: &Program) -> Result<()> {
+        for stmt in &program.items {
+            if let StmtKind::Enum(en) = &stmt.kind {
+                let name = &en.name.name;
+                if Type::from_primitive_name(name).is_some()
+                    || matches!(name.as_str(), "vec" | "option" | "result")
+                {
+                    return Err(terr(format!("`{name}` is a reserved type name"), en.name.span));
+                }
+                if self.info.enums.contains_key(name) {
+                    return Err(terr(format!("type `{name}` is already declared"), en.name.span));
+                }
+                self.info.enums.insert(
+                    name.clone(),
+                    EnumSchema {
+                        name: name.clone(),
+                        variants: en.variants.iter().map(|v| v.name.clone()).collect(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_objects(&mut self, program: &Program) -> Result<()> {
+        // Register every name first so schemas can reference each other.
+        for stmt in &program.items {
+            if let StmtKind::Object(o) = &stmt.kind {
+                let name = &o.name.name;
+                if Type::from_primitive_name(name).is_some()
+                    || matches!(name.as_str(), "vec" | "option" | "result")
+                {
+                    return Err(terr(format!("`{name}` is a reserved type name"), o.name.span));
+                }
+                if self.info.objects.contains_key(name) || self.info.enums.contains_key(name) {
+                    return Err(terr(format!("type `{name}` is already declared"), o.name.span));
+                }
+                self.info.objects.insert(
+                    name.clone(),
+                    ObjectSchema { name: name.clone(), fields: Vec::new() },
+                );
+            }
+        }
+        // Then resolve field types.
+        for stmt in &program.items {
+            if let StmtKind::Object(o) = &stmt.kind {
+                let mut fields: Vec<(String, Type)> = Vec::new();
+                for f in &o.fields {
+                    if fields.iter().any(|(n, _)| *n == f.name.name) {
+                        return Err(terr(
+                            format!("duplicate field `{}` in `{}`", f.name.name, o.name.name),
+                            f.name.span,
+                        ));
+                    }
+                    let ty = self.resolve_value(&f.ty)?;
+                    fields.push((f.name.name.clone(), ty));
+                }
+                if let Some(schema) = self.info.objects.get_mut(&o.name.name) {
+                    schema.fields = fields;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_functions(&mut self, program: &Program) -> Result<()> {
+        for stmt in &program.items {
+            let StmtKind::Fn(f) = &stmt.kind else { continue };
+            let name = &f.name.name;
+            if BUILTIN_FNS.contains(&name.as_str()) || self.host.get(name).is_some() {
+                return Err(terr(
+                    format!("`{name}` conflicts with a built-in or host function"),
+                    f.name.span,
+                ));
+            }
+            if self.info.functions.contains_key(name) {
+                return Err(terr(format!("function `{name}` is already declared"), f.name.span));
+            }
+
+            let mut params: Vec<ParamSig> = Vec::new();
+            for p in &f.params {
+                if params.iter().any(|q| q.name == p.name.name) {
+                    return Err(terr(
+                        format!("duplicate parameter `{}`", p.name.name),
+                        p.name.span,
+                    ));
+                }
+                let ty = self.resolve_value(&p.ty)?;
+                params.push(ParamSig {
+                    name: p.name.name.clone(),
+                    ty,
+                    has_default: p.default.is_some(),
+                });
+            }
+            let ret = match &f.ret {
+                Some(t) => {
+                    let ty = resolve_type(t, &self.info)?;
+                    if ty != Type::Void && contains_void(&ty) {
+                        return Err(terr("`void` cannot be nested inside another type", t.span));
+                    }
+                    ty
+                }
+                None => Type::Void,
+            };
+            self.info.functions.insert(
+                name.clone(),
+                FnSig { name: name.clone(), params, ret },
+            );
+        }
+        Ok(())
+    }
+
+    /// A type that may describe a stored value (anything but `void`).
+    fn resolve_value(&self, te: &TypeExpr) -> Result<Type> {
+        let ty = resolve_type(te, &self.info)?;
+        if contains_void(&ty) {
+            Err(terr("`void` cannot be used as a value type", te.span))
+        } else {
+            Ok(ty)
+        }
+    }
+
+    // ---- pass 3: bodies -----------------------------------------------------
+
+    fn check_fn(&mut self, f: &FnDecl) -> Result<()> {
+        let Some(sig) = self.info.functions.get(&f.name.name).cloned() else {
+            return Err(terr("internal error: missing signature", f.name.span));
+        };
+
+        // Defaults are checked in the global scope only.
+        for (p, ps) in f.params.iter().zip(&sig.params) {
+            if let Some(d) = &p.default {
+                self.check_expr_to(d, &ps.ty, "default argument")?;
+            }
+        }
+
+        let mut scope = HashMap::new();
+        for ps in &sig.params {
+            scope.insert(ps.name.clone(), VarInfo { ty: ps.ty.clone(), mutable: true });
+        }
+        self.scopes.push(scope);
+        let saved = self.ret.replace(sig.ret.clone());
+        let result = self.check_block(&f.body);
+        self.ret = saved;
+        self.scopes.pop();
+        result?;
+
+        if sig.ret != Type::Void && !block_returns(&f.body) {
+            return Err(terr(
+                format!(
+                    "function `{}` must return `{}` on every path",
+                    f.name.name, sig.ret
+                ),
+                f.name.span,
+            ));
+        }
+        Ok(())
+    }
+
+    // ---- scopes -------------------------------------------------------------
+
+    fn lookup(&self, name: &str) -> Option<&VarInfo> {
+        self.scopes.iter().rev().find_map(|s| s.get(name))
+    }
+
+    fn declare(&mut self, ident: &Ident, ty: Type, mutable: bool) -> Result<()> {
+        if let Some(scope) = self.scopes.last_mut() {
+            if scope.contains_key(&ident.name) {
+                return Err(terr(
+                    format!("`{}` is already declared in this scope", ident.name),
+                    ident.span,
+                ));
+            }
+            scope.insert(ident.name.clone(), VarInfo { ty, mutable });
+        }
+        Ok(())
+    }
+
+    fn check_block(&mut self, b: &Block) -> Result<()> {
+        self.scopes.push(HashMap::new());
+        let r = self.check_stmts(&b.stmts);
+        self.scopes.pop();
+        r
+    }
+
+    /// Check a block in a scope that already contains one extra binding.
+    fn check_block_binding(&mut self, b: &Block, name: &Ident, ty: Type, mutable: bool) -> Result<()> {
+        self.check_block_bindings(b, vec![(name.clone(), ty)], mutable)
+    }
+
+    /// Check a block in a scope that already contains several bindings.
+    fn check_block_bindings(
+        &mut self,
+        b: &Block,
+        bindings: Vec<(Ident, Type)>,
+        mutable: bool,
+    ) -> Result<()> {
+        self.scopes.push(HashMap::new());
+        let mut result = Ok(());
+        for (id, ty) in bindings {
+            if let Err(e) = self.declare(&id, ty, mutable) {
+                result = Err(e);
+                break;
+            }
+        }
+        if result.is_ok() {
+            result = self.check_stmts(&b.stmts);
+        }
+        self.scopes.pop();
+        result
+    }
+
+    fn check_stmts(&mut self, stmts: &[Stmt]) -> Result<()> {
+        for s in stmts {
+            self.check_stmt(s)?;
+        }
+        Ok(())
+    }
+
+    // ---- statements ---------------------------------------------------------
+
+    fn check_stmt(&mut self, stmt: &Stmt) -> Result<()> {
+        match &stmt.kind {
+            StmtKind::Var(v) => {
+                let ty = match &v.ty {
+                    Some(annotation) => {
+                        let ty = self.resolve_value(annotation)?;
+                        self.check_expr_to(&v.init, &ty, "initializer")?;
+                        ty
+                    }
+                    // `let x = 50;` takes the type of the initializer.
+                    None => {
+                        let ty = self.check_expr(&v.init, None)?;
+                        if ty == Type::Void {
+                            return Err(terr(
+                                "cannot infer a type from a `void` expression",
+                                v.init.span,
+                            ));
+                        }
+                        ty
+                    }
+                };
+                self.declare(&v.name, ty, v.mutable)
+            }
+            StmtKind::Object(o) => Err(terr(
+                "object types may only be declared at the top level",
+                o.name.span,
+            )),
+            StmtKind::Enum(en) => Err(terr(
+                "enums may only be declared at the top level",
+                en.name.span,
+            )),
+            StmtKind::Import(path) => Err(terr(
+                "`import` is resolved before checking; it must appear at the top level of a script",
+                path.first().map(|p| p.span).unwrap_or(stmt.span),
+            )),
+            StmtKind::Match { scrutinee, arms } => {
+                self.check_match(stmt.span, scrutinee, arms, false, None).map(|_| ())
+            }
+            StmtKind::Fn(f) => Err(terr(
+                "functions may only be declared at the top level",
+                f.name.span,
+            )),
+            StmtKind::Expr(e) => {
+                self.check_expr(e, None)?;
+                Ok(())
+            }
+            StmtKind::Return(e) => self.check_return(stmt.span, e.as_ref()),
+            StmtKind::If(i) => self.check_if(i),
+            StmtKind::While { cond, body } => {
+                self.check_cond(cond)?;
+                self.check_block(body)
+            }
+            StmtKind::For { var, range, body } => {
+                for bound in [&range.start, &range.end] {
+                    let t = self.check_expr(bound, None)?;
+                    if t != Type::Int {
+                        return Err(terr(
+                            format!("range bounds must be `int`, found `{t}`"),
+                            bound.span,
+                        ));
+                    }
+                }
+                self.check_block_binding(body, var, Type::Int, false)
+            }
+            StmtKind::ForEach { vars, iter, body } => {
+                let it = self.check_expr(iter, None)?;
+                let bindings: Vec<(Ident, Type)> = match (&it, vars.len()) {
+                    (Type::Vec(t), 1) => vec![(vars[0].clone(), (**t).clone())],
+                    (Type::Vec(t), 2) => {
+                        self.info.foreach_indexed.insert((stmt.span.start, stmt.span.end));
+                        vec![
+                            (vars[0].clone(), Type::Int),
+                            (vars[1].clone(), (**t).clone()),
+                        ]
+                    }
+                    (Type::Json, 1) => vec![(vars[0].clone(), Type::Json)],
+                    (Type::Json, 2) => vec![
+                        (vars[0].clone(), Type::Str),
+                        (vars[1].clone(), Type::Json),
+                    ],
+                    _ => {
+                        return Err(terr(
+                            format!("cannot iterate over `{it}` with {} loop variable(s)", vars.len()),
+                            iter.span,
+                        ));
+                    }
+                };
+                self.check_block_bindings(body, bindings, false)
+            }
+            StmtKind::Block(b) => self.check_block(b),
+        }
+    }
+
+    fn check_return(&mut self, span: Span, value: Option<&Expr>) -> Result<()> {
+        match (self.ret.clone(), value) {
+            // Script-level `return` hands a value back to the host.
+            (None, Some(e)) => self.check_expr(e, None).map(|_| ()),
+            (None, None) => Ok(()),
+            (Some(Type::Void), Some(_)) => {
+                Err(terr("cannot return a value from a `void` function", span))
+            }
+            (Some(Type::Void), None) => Ok(()),
+            (Some(ret), Some(e)) => self.check_expr_to(e, &ret, "return value"),
+            (Some(ret), None) => Err(terr(format!("expected a return value of type `{ret}`"), span)),
+        }
+    }
+
+    fn check_cond(&mut self, e: &Expr) -> Result<()> {
+        let t = self.check_expr(e, None)?;
+        if t != Type::Bool {
+            return Err(terr(format!("condition must be `bool`, found `{t}`"), e.span));
+        }
+        Ok(())
+    }
+
+    fn check_if(&mut self, i: &IfStmt) -> Result<()> {
+        match &i.cond {
+            IfCond::Expr(e) => {
+                self.check_cond(e)?;
+                self.check_block(&i.then_block)?;
+            }
+            IfCond::Let { pattern, value } => {
+                let vt = self.check_expr(value, None)?;
+                match bind_pattern(pattern, &vt, value.span)? {
+                    Some((id, ty)) => self.check_block_binding(&i.then_block, &id, ty, false)?,
+                    None => self.check_block(&i.then_block)?,
+                }
+            }
+        }
+        match i.else_branch.as_deref() {
+            Some(ElseBranch::Block(b)) => self.check_block(b),
+            Some(ElseBranch::If(inner)) => self.check_if(inner),
+            None => Ok(()),
+        }
+    }
+
+    // ---- expressions --------------------------------------------------------
+
+    /// Check `e` and require it to be storable in a slot of type `target`.
+    fn check_expr_to(&mut self, e: &Expr, target: &Type, what: &str) -> Result<()> {
+        // For an `option<T>` slot, literals are shaped like `T`.
+        let hint: &Type = match target {
+            Type::Option(inner) => &**inner,
+            other => other,
+        };
+        let got = self.check_expr(e, Some(hint))?;
+        self.coerce(e, &got, target, what)
+    }
+
+    fn coerce(&mut self, e: &Expr, got: &Type, target: &Type, what: &str) -> Result<()> {
+        if let Type::Option(inner) = target {
+            // The `null` literal is `none` wherever an `option<T>` is expected.
+            if matches!(&e.kind, ExprKind::Ident(n) if n == "null") && self.lookup("null").is_none() {
+                self.info.null_as_none.insert(expr_key(e));
+                return Ok(());
+            }
+            // A plain `T` is accepted for an `option<T>` and becomes `some(..)`.
+            if !target.accepts(got) && !matches!(got, Type::Option(_)) && inner.accepts(got) {
+                self.coerce(e, got, inner, what)?;
+                self.info.wrap_some.insert(expr_key(e));
+                return Ok(());
+            }
+        }
+        if !target.accepts(got) {
+            return Err(terr(
+                format!("{what}: expected `{target}`, found `{got}`"),
+                e.span,
+            ));
+        }
+        if *target == Type::Float && *got == Type::Int {
+            self.info.float_coercions.insert(expr_key(e));
+        }
+        Ok(())
+    }
+
+    /// `expected` is a hint that lets object and array literals pick a schema.
+    fn check_expr(&mut self, e: &Expr, expected: Option<&Type>) -> Result<Type> {
+        match &e.kind {
+            ExprKind::Int(_) => Ok(Type::Int),
+            ExprKind::Float(_) => Ok(Type::Float),
+            ExprKind::Str(_) => Ok(Type::Str),
+            ExprKind::Bool(_) => Ok(Type::Bool),
+            ExprKind::Ident(name) => self.check_ident(e, name),
+            ExprKind::Array(items) => self.check_array(e, items, expected),
+            ExprKind::Object(fields) => self.check_object(e, fields, expected),
+            ExprKind::Unary { op, expr: inner } => {
+                let t = self.check_expr(inner, None)?;
+                match op {
+                    UnaryOp::Not if t == Type::Bool => Ok(Type::Bool),
+                    UnaryOp::Neg if t.is_numeric() => Ok(t),
+                    _ => Err(terr(
+                        format!(
+                            "operator `{}` cannot be applied to `{t}`",
+                            if *op == UnaryOp::Not { "!" } else { "-" }
+                        ),
+                        e.span,
+                    )),
+                }
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let l = self.check_expr(lhs, None)?;
+                let r = self.check_expr(rhs, None)?;
+                binary_type(*op, &l, &r).ok_or_else(|| {
+                    terr(
+                        format!(
+                            "operator `{}` cannot be applied to `{l}` and `{r}`",
+                            op_symbol(*op)
+                        ),
+                        e.span,
+                    )
+                })
+            }
+            ExprKind::Assign { op, target, value } => self.check_assign(e, *op, target, value),
+            ExprKind::Ternary { cond, then, otherwise } => {
+                self.check_cond(cond)?;
+                let a = self.check_expr(then, expected)?;
+                let b = self.check_expr(otherwise, expected)?;
+                let result = if a.accepts(&b) {
+                    a.clone()
+                } else if b.accepts(&a) {
+                    b.clone()
+                } else {
+                    return Err(terr(
+                        format!("ternary branches have incompatible types `{a}` and `{b}`"),
+                        e.span,
+                    ));
+                };
+                if result == Type::Float {
+                    if a == Type::Int {
+                        self.info.float_coercions.insert(expr_key(then));
+                    }
+                    if b == Type::Int {
+                        self.info.float_coercions.insert(expr_key(otherwise));
+                    }
+                }
+                Ok(result)
+            }
+            ExprKind::Path { enum_name, variant } => match self.info.enums.get(&enum_name.name) {
+                Some(en) if en.variants.iter().any(|v| *v == variant.name) => {
+                    Ok(Type::Enum(enum_name.name.clone()))
+                }
+                Some(en) => Err(terr(
+                    format!("enum `{}` has no variant `{}`", en.name, variant.name),
+                    variant.span,
+                )),
+                None => Err(terr(format!("unknown enum `{}`", enum_name.name), enum_name.span)),
+            },
+            ExprKind::Match { scrutinee, arms } => {
+                self.check_match(e.span, scrutinee, arms, true, expected)
+            }
+            ExprKind::Template(pieces) => {
+                for piece in pieces {
+                    if let TemplatePiece::Expr(inner) = piece {
+                        let t = self.check_expr(inner, None)?;
+                        if t == Type::Void {
+                            return Err(terr("cannot interpolate a `void` value", inner.span));
+                        }
+                    }
+                }
+                Ok(Type::Str)
+            }
+            ExprKind::Decode { from_text, ty, arg } => {
+                let target = self.resolve_value(ty)?;
+                if contains_result(&target) {
+                    return Err(terr("`result` values cannot be decoded from json", ty.span));
+                }
+                if *from_text {
+                    self.check_expr_to(arg, &Type::Str, "argument")?;
+                } else {
+                    self.check_expr_to(arg, &Type::Json, "argument")?;
+                }
+                self.info.decode_types.insert(expr_key(e), target.clone());
+                Ok(Type::Result(Box::new(target), Box::new(Type::Str)))
+            }
+            ExprKind::Call { callee, args } => match &callee.kind {
+                ExprKind::Ident(name) => self.check_named_call(e, name, args),
+                ExprKind::Field { target, name } => {
+                    self.check_method_call(e, target, &name.name, args)
+                }
+                _ => Err(terr("only named functions and methods can be called", callee.span)),
+            },
+            ExprKind::Index { target, index } => {
+                let tt = self.check_expr(target, None)?;
+                let it = self.check_expr(index, None)?;
+                match tt {
+                    Type::Vec(t) => {
+                        if it != Type::Int {
+                            return Err(terr(
+                                format!("index must be `int`, found `{it}`"),
+                                index.span,
+                            ));
+                        }
+                        Ok(*t)
+                    }
+                    Type::Json => {
+                        if it != Type::Int && it != Type::Str {
+                            return Err(terr(
+                                format!("a json index must be `int` or `str`, found `{it}`"),
+                                index.span,
+                            ));
+                        }
+                        Ok(Type::Json)
+                    }
+                    other => Err(terr(format!("type `{other}` cannot be indexed"), e.span)),
+                }
+            }
+            ExprKind::Field { target, name } => {
+                let tt = self.check_expr(target, None)?;
+                match &tt {
+                    Type::Object(obj) => {
+                        let found = self
+                            .info
+                            .objects
+                            .get(obj)
+                            .and_then(|s| s.fields.iter().find(|(n, _)| *n == name.name))
+                            .map(|(_, t)| t.clone());
+                        found.ok_or_else(|| {
+                            terr(format!("type `{obj}` has no field `{}`", name.name), name.span)
+                        })
+                    }
+                    Type::Json => Ok(Type::Json),
+                    other => Err(terr(
+                        format!("type `{other}` has no field `{}`", name.name),
+                        name.span,
+                    )),
+                }
+            }
+        }
+    }
+
+    fn check_ident(&self, e: &Expr, name: &str) -> Result<Type> {
+        if let Some(v) = self.lookup(name) {
+            return Ok(v.ty.clone());
+        }
+        // `null` is the json null value.
+        if name == "null" {
+            return Ok(Type::Json);
+        }
+        // Type names are values of type `type` (e.g. `typeof(x) == int`).
+        if matches!(name, "int" | "float" | "bool" | "str") {
+            return Ok(Type::Descriptor);
+        }
+        if self.info.functions.contains_key(name)
+            || self.host.get(name).is_some()
+            || BUILTIN_FNS.contains(&name)
+        {
+            return Err(terr(
+                format!("`{name}` is a function; call it as `{name}(...)`"),
+                e.span,
+            ));
+        }
+        Err(terr(format!("undefined variable `{name}`"), e.span))
+    }
+
+    fn check_array(&mut self, e: &Expr, items: &[Expr], expected: Option<&Type>) -> Result<Type> {
+        if let Some(Type::Vec(inner)) = expected {
+            for it in items {
+                self.check_expr_to(it, inner, "vector element")?;
+            }
+            return Ok(Type::Vec(inner.clone()));
+        }
+        // JSON arrays may mix element types.
+        if matches!(expected, Some(Type::Json)) {
+            for it in items {
+                self.check_expr_to(it, &Type::Json, "json array element")?;
+            }
+            return Ok(Type::Vec(Box::new(Type::Json)));
+        }
+        let Some(first_expr) = items.first() else {
+            return Err(terr(
+                "an empty vector needs a known element type (annotate the variable or parameter)",
+                e.span,
+            ));
+        };
+        let first = self.check_expr(first_expr, None)?;
+        if first == Type::Void {
+            return Err(terr("a vector cannot contain `void`", first_expr.span));
+        }
+        for it in &items[1..] {
+            self.check_expr_to(it, &first, "vector element")?;
+        }
+        Ok(Type::Vec(Box::new(first)))
+    }
+
+    fn check_object(
+        &mut self,
+        e: &Expr,
+        fields: &[ObjectField],
+        expected: Option<&Type>,
+    ) -> Result<Type> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for f in fields {
+            if !seen.insert(f.name.name.as_str()) {
+                return Err(terr(format!("duplicate field `{}`", f.name.name), f.name.span));
+            }
+        }
+
+        if let Some(Type::Object(name)) = expected {
+            let Some(schema) = self.info.objects.get(name).cloned() else {
+                return Err(terr(format!("unknown type `{name}`"), e.span));
+            };
+            for f in fields {
+                let Some((_, fty)) = schema.fields.iter().find(|(n, _)| *n == f.name.name) else {
+                    return Err(terr(
+                        format!("`{name}` has no field `{}`", f.name.name),
+                        f.name.span,
+                    ));
+                };
+                self.check_expr_to(&f.value, fty, "field value")?;
+            }
+            for (n, _) in &schema.fields {
+                if !fields.iter().any(|f| f.name.name == *n) {
+                    return Err(terr(format!("missing field `{n}` for `{name}`"), e.span));
+                }
+            }
+            self.info.object_types.insert(expr_key(e), name.clone());
+            return Ok(Type::Object(name.clone()));
+        }
+
+        // Dynamic json object: every field value is itself json.
+        let json = Type::Json;
+        for f in fields {
+            let t = self.check_expr(&f.value, Some(&json))?;
+            if t == Type::Void {
+                return Err(terr("a field cannot hold `void`", f.value.span));
+            }
+        }
+        Ok(Type::Json)
+    }
+
+    fn check_assign(&mut self, e: &Expr, op: AssignOp, target: &Expr, value: &Expr) -> Result<Type> {
+        let tt = self.check_expr(target, None)?;
+        self.require_mutable_place(target, "assign to")?;
+        match compound_op(op) {
+            None => self.check_expr_to(value, &tt, "assignment")?,
+            Some(bop) => {
+                let vt = self.check_expr(value, None)?;
+                let result = binary_type(bop, &tt, &vt).ok_or_else(|| {
+                    terr(
+                        format!(
+                            "operator `{}=` cannot be applied to `{tt}` and `{vt}`",
+                            op_symbol(bop)
+                        ),
+                        e.span,
+                    )
+                })?;
+                if !tt.accepts(&result) {
+                    return Err(terr(
+                        format!("cannot store `{result}` into `{tt}`"),
+                        e.span,
+                    ));
+                }
+            }
+        }
+        Ok(tt)
+    }
+
+    /// The root variable of a place expression must be a `let`, not a `const`.
+    fn require_mutable_place(&self, target: &Expr, verb: &str) -> Result<()> {
+        let Some(root) = place_root(target) else {
+            return Err(terr("invalid assignment target", target.span));
+        };
+        match self.lookup(root) {
+            Some(v) if v.mutable => Ok(()),
+            Some(_) => Err(terr(
+                format!("cannot {verb} `{root}`: it is immutable (declared with `const` or a loop variable)"),
+                target.span,
+            )),
+            None => Err(terr(format!("undefined variable `{root}`"), target.span)),
+        }
+    }
+
+    // ---- calls --------------------------------------------------------------
+
+    fn check_named_call(&mut self, e: &Expr, name: &str, args: &[Expr]) -> Result<Type> {
+        if self.lookup(name).is_some() {
+            return Err(terr(format!("`{name}` is a variable, not a function"), e.span));
+        }
+
+        let overridden = SOFT_BUILTINS.contains(&name)
+            && (self.info.functions.contains_key(name) || self.host.get(name).is_some());
+
+        match name {
+            "abs" | "min" | "max" | "floor" | "ceil" | "round" | "sqrt" | "pow"
+                if !overridden =>
+            {
+                let want = if matches!(name, "min" | "max" | "pow") { 2 } else { 1 };
+                expect_arity(e, name, args.len(), want)?;
+                let mut all_int = true;
+                let mut first = Type::Int;
+                for (i, a) in args.iter().enumerate() {
+                    let t = self.check_expr(a, None)?;
+                    if !t.is_numeric() {
+                        return Err(terr(
+                            format!("`{name}` expects numbers, found `{t}`"),
+                            a.span,
+                        ));
+                    }
+                    all_int &= t == Type::Int;
+                    if i == 0 {
+                        first = t;
+                    }
+                }
+                return Ok(match name {
+                    "abs" => first,
+                    "min" | "max" => {
+                        if all_int {
+                            Type::Int
+                        } else {
+                            Type::Float
+                        }
+                    }
+                    "floor" | "ceil" | "round" => Type::Int,
+                    _ => Type::Float,
+                });
+            }
+            "str" => {
+                expect_arity(e, name, args.len(), 1)?;
+                let t = self.check_expr(&args[0], None)?;
+                if t == Type::Void {
+                    return Err(terr("`str` cannot take a `void` value", args[0].span));
+                }
+                return Ok(Type::Str);
+            }
+            "print" => return self.check_print(e, args),
+            "typeof" => {
+                expect_arity(e, "typeof", args.len(), 1)?;
+                let t = self.check_expr(&args[0], None)?;
+                if t == Type::Void {
+                    return Err(terr("`typeof` cannot take a `void` value", args[0].span));
+                }
+                return Ok(Type::Descriptor);
+            }
+            "int" | "float" => {
+                expect_arity(e, name, args.len(), 1)?;
+                let t = self.check_expr(&args[0], None)?;
+                if !t.is_numeric() {
+                    return Err(terr(
+                        format!("`{name}` expects a number, found `{t}`"),
+                        args[0].span,
+                    ));
+                }
+                return Ok(if name == "int" { Type::Int } else { Type::Float });
+            }
+            "json_parse" => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.check_expr_to(&args[0], &Type::Str, "argument")?;
+                return Ok(Type::Result(Box::new(Type::Json), Box::new(Type::Str)));
+            }
+            "serialize" | "serialize_pretty" => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.check_expr_to(&args[0], &Type::Json, "argument")?;
+                return Ok(Type::Str);
+            }
+            _ => {}
+        }
+
+        if let Some(sig) = self.info.functions.get(name).cloned() {
+            let required = sig.required_params();
+            if args.len() < required || args.len() > sig.params.len() {
+                let want = if required == sig.params.len() {
+                    format!("{required}")
+                } else {
+                    format!("{required} to {}", sig.params.len())
+                };
+                return Err(terr(
+                    format!("`{name}` expects {want} argument(s), got {}", args.len()),
+                    e.span,
+                ));
+            }
+            for (arg, p) in args.iter().zip(&sig.params) {
+                self.check_expr_to(arg, &p.ty, "argument")?;
+            }
+            return Ok(sig.ret);
+        }
+
+        let host: &'a HostRegistry = self.host;
+        if let Some(hf) = host.get(name) {
+            expect_arity(e, name, args.len(), hf.params.len())?;
+            for (arg, ty) in args.iter().zip(&hf.params) {
+                self.check_expr_to(arg, ty, "argument")?;
+            }
+            return Ok(hf.ret.clone());
+        }
+
+        Err(terr(format!("unknown function `{name}`"), e.span))
+    }
+
+    /// `print(value)`. String literals with `{}` placeholders were turned into
+    /// a single template expression by the parser, so by now `print` takes
+    /// exactly one value.
+    fn check_print(&mut self, e: &Expr, args: &[Expr]) -> Result<Type> {
+        expect_arity(e, "print", args.len(), 1)?;
+        let t = self.check_expr(&args[0], None)?;
+        if t == Type::Void {
+            return Err(terr("cannot print a `void` value", args[0].span));
+        }
+        Ok(Type::Void)
+    }
+
+    // ---- match -----------------------------------------------------------------
+
+    fn check_match(
+        &mut self,
+        span: Span,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        as_value: bool,
+        expected: Option<&Type>,
+    ) -> Result<Type> {
+        let st = self.check_expr(scrutinee, None)?;
+        if st == Type::Void {
+            return Err(terr("cannot match on a `void` value", scrutinee.span));
+        }
+
+        let mut arm_results: Vec<(Type, &Expr)> = Vec::new();
+        for arm in arms {
+            let mut binds: Vec<(String, Type)> = Vec::new();
+            self.check_pat(&arm.pattern, &st, &mut binds)?;
+
+            self.scopes.push(HashMap::new());
+            let mut outcome: Result<()> = Ok(());
+            for (name, ty) in &binds {
+                let id = Ident { name: name.clone(), span: arm.pattern.span };
+                if let Err(err) = self.declare(&id, ty.clone(), false) {
+                    outcome = Err(err);
+                    break;
+                }
+            }
+            if outcome.is_ok() {
+                outcome = match &arm.body {
+                    ArmBody::Block(b) => self.check_stmts(&b.stmts),
+                    ArmBody::Expr(body) => match self.check_expr(body, expected) {
+                        Ok(t) => {
+                            arm_results.push((t, body));
+                            Ok(())
+                        }
+                        Err(err) => Err(err),
+                    },
+                };
+            }
+            self.scopes.pop();
+            outcome?;
+        }
+
+        let mut pats: Vec<&Pat> = Vec::new();
+        for arm in arms {
+            flatten_alternatives(&arm.pattern, &mut pats);
+        }
+        let missing = self.missing_cases(&st, &pats);
+        if !missing.is_empty() {
+            return Err(terr(
+                format!("non-exhaustive match: missing {}", missing.join(", ")),
+                span,
+            ));
+        }
+
+        if !as_value {
+            return Ok(Type::Void);
+        }
+        let Some((first, _)) = arm_results.first() else {
+            return Ok(Type::Void);
+        };
+        let mut result = first.clone();
+        for (t, body) in &arm_results {
+            if *t == Type::Void {
+                return Err(terr("every arm of a `match` used as a value must produce a value", body.span));
+            }
+            if result.accepts(t) {
+                continue;
+            }
+            if t.accepts(&result) {
+                result = t.clone();
+            } else {
+                return Err(terr(
+                    format!("match arms have incompatible types `{result}` and `{t}`"),
+                    body.span,
+                ));
+            }
+        }
+        if result == Type::Float {
+            for (t, body) in &arm_results {
+                if *t == Type::Int {
+                    self.info.float_coercions.insert(expr_key(body));
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Check a pattern against the type it is matched with; variables it
+    /// binds are appended to `binds`.
+    fn check_pat(&mut self, pat: &Pat, ty: &Type, binds: &mut Vec<(String, Type)>) -> Result<()> {
+        let mismatch = |what: &str| {
+            terr(format!("pattern {what} cannot match a value of type `{ty}`"), pat.span)
+        };
+        match &pat.kind {
+            PatKind::Wildcard => Ok(()),
+            PatKind::Ident(name) => {
+                if let Type::Enum(en) = ty {
+                    let is_variant = self
+                        .info
+                        .enums
+                        .get(en)
+                        .map(|schema| schema.variants.iter().any(|v| v == name))
+                        .unwrap_or(false);
+                    if is_variant {
+                        self.info.variant_patterns.insert((pat.span.start, pat.span.end));
+                        return Ok(());
+                    }
+                }
+                binds.push((name.clone(), ty.clone()));
+                Ok(())
+            }
+            PatKind::Variant { enum_name, variant } => match ty {
+                Type::Enum(en) if en == enum_name => {
+                    let known = self
+                        .info
+                        .enums
+                        .get(en)
+                        .map(|schema| schema.variants.iter().any(|v| v == variant))
+                        .unwrap_or(false);
+                    if known {
+                        Ok(())
+                    } else {
+                        Err(terr(format!("enum `{en}` has no variant `{variant}`"), pat.span))
+                    }
+                }
+                _ => Err(mismatch(&format!("`{enum_name}::{variant}`"))),
+            },
+            PatKind::Int(_) => {
+                if matches!(ty, Type::Int | Type::Json) { Ok(()) } else { Err(mismatch("with an int")) }
+            }
+            PatKind::Str(_) => {
+                if matches!(ty, Type::Str | Type::Json) { Ok(()) } else { Err(mismatch("with a string")) }
+            }
+            PatKind::Bool(_) => {
+                if matches!(ty, Type::Bool | Type::Json) { Ok(()) } else { Err(mismatch("with a bool")) }
+            }
+            PatKind::None => match ty {
+                Type::Option(_) => Ok(()),
+                _ => Err(mismatch("`none`")),
+            },
+            PatKind::Some(inner) => match ty {
+                Type::Option(t) => {
+                    let t = (**t).clone();
+                    self.check_pat(inner, &t, binds)
+                }
+                _ => Err(mismatch("`some(..)`")),
+            },
+            PatKind::Ok(inner) => match ty {
+                Type::Result(t, _) => {
+                    let t = (**t).clone();
+                    self.check_pat(inner, &t, binds)
+                }
+                _ => Err(mismatch("`ok(..)`")),
+            },
+            PatKind::Err(inner) => match ty {
+                Type::Result(_, e) => {
+                    let e = (**e).clone();
+                    self.check_pat(inner, &e, binds)
+                }
+                _ => Err(mismatch("`err(..)`")),
+            },
+            PatKind::Or(alts) => {
+                for alt in alts {
+                    let mut inner_binds = Vec::new();
+                    self.check_pat(alt, ty, &mut inner_binds)?;
+                    if !inner_binds.is_empty() {
+                        return Err(terr(
+                            "alternatives in an or-pattern cannot bind variables",
+                            alt.span,
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Is this pattern a wildcard or a variable (it matches everything)?
+    fn is_catch_all(&self, pat: &Pat) -> bool {
+        match &pat.kind {
+            PatKind::Wildcard => true,
+            PatKind::Ident(_) => !self.info.variant_patterns.contains(&(pat.span.start, pat.span.end)),
+            _ => false,
+        }
+    }
+
+    /// The values that `pats` (flattened alternatives) do not cover; empty
+    /// when the match is exhaustive.
+    fn missing_cases(&self, ty: &Type, pats: &[&'a Pat]) -> Vec<String> {
+        if pats.iter().any(|p| self.is_catch_all(p)) {
+            return Vec::new();
+        }
+        match ty {
+            Type::Enum(en) => {
+                let Some(schema) = self.info.enums.get(en) else { return Vec::new() };
+                let covered: HashSet<&str> = pats
+                    .iter()
+                    .filter_map(|p| match &p.kind {
+                        PatKind::Variant { variant, .. } => Some(variant.as_str()),
+                        PatKind::Ident(name)
+                            if self.info.variant_patterns.contains(&(p.span.start, p.span.end)) =>
+                        {
+                            Some(name.as_str())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                schema
+                    .variants
+                    .iter()
+                    .filter(|v| !covered.contains(v.as_str()))
+                    .map(|v| format!("`{en}::{v}`"))
+                    .collect()
+            }
+            Type::Bool => {
+                let mut missing = Vec::new();
+                for want in [true, false] {
+                    if !pats.iter().any(|p| matches!(p.kind, PatKind::Bool(b) if b == want)) {
+                        missing.push(want.to_string());
+                    }
+                }
+                missing
+            }
+            Type::Option(inner) => {
+                let mut missing = Vec::new();
+                if !pats.iter().any(|p| matches!(p.kind, PatKind::None)) {
+                    missing.push("`none`".to_string());
+                }
+                let mut inner_pats: Vec<&'a Pat> = Vec::new();
+                for p in pats {
+                    if let PatKind::Some(i) = &p.kind {
+                        flatten_alternatives(i, &mut inner_pats);
+                    }
+                }
+                if !self.missing_cases(inner, &inner_pats).is_empty() {
+                    missing.push("`some(_)`".to_string());
+                }
+                missing
+            }
+            Type::Result(ok, err) => {
+                let mut missing = Vec::new();
+                let mut ok_pats: Vec<&'a Pat> = Vec::new();
+                let mut err_pats: Vec<&'a Pat> = Vec::new();
+                for p in pats {
+                    match &p.kind {
+                        PatKind::Ok(i) => flatten_alternatives(i, &mut ok_pats),
+                        PatKind::Err(i) => flatten_alternatives(i, &mut err_pats),
+                        _ => {}
+                    }
+                }
+                if !self.missing_cases(ok, &ok_pats).is_empty() {
+                    missing.push("`ok(_)`".to_string());
+                }
+                if !self.missing_cases(err, &err_pats).is_empty() {
+                    missing.push("`err(_)`".to_string());
+                }
+                missing
+            }
+            _ => vec!["a catch-all `_` arm".to_string()],
+        }
+    }
+
+    fn check_method_call(
+        &mut self,
+        e: &Expr,
+        target: &Expr,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Type> {
+        let tt = self.check_expr(target, None)?;
+        match &tt {
+            Type::Vec(elem) => {
+                let elem = (**elem).clone();
+                self.check_vec_method(e, target, name, &elem, args)
+            }
+            Type::Str => self.check_str_method(e, name, args),
+            Type::Json => self.check_json_method(e, target, name, args),
+            _ => Err(terr(format!("type `{tt}` has no method `{name}`"), e.span)),
+        }
+    }
+
+    /// Methods on `vec<T>`.
+    fn check_vec_method(
+        &mut self,
+        e: &Expr,
+        target: &Expr,
+        name: &str,
+        elem: &Type,
+        args: &[Expr],
+    ) -> Result<Type> {
+        let vec_ty = Type::Vec(Box::new(elem.clone()));
+        let opt = |t: &Type| Type::Option(Box::new(t.clone()));
+        match name {
+            "len" => {
+                expect_arity(e, name, args.len(), 0)?;
+                Ok(Type::Int)
+            }
+            "is_empty" => {
+                expect_arity(e, name, args.len(), 0)?;
+                Ok(Type::Bool)
+            }
+            "first" | "last" => {
+                expect_arity(e, name, args.len(), 0)?;
+                Ok(opt(elem))
+            }
+            "contains" | "index_of" => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.check_expr_to(&args[0], elem, "argument")?;
+                Ok(if name == "contains" { Type::Bool } else { opt(&Type::Int) })
+            }
+            "get" => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.check_expr_to(&args[0], &Type::Int, "index")?;
+                Ok(opt(elem))
+            }
+            "slice" => {
+                expect_arity(e, name, args.len(), 2)?;
+                self.check_expr_to(&args[0], &Type::Int, "start")?;
+                self.check_expr_to(&args[1], &Type::Int, "end")?;
+                Ok(vec_ty)
+            }
+            "join" => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.check_expr_to(&args[0], &Type::Str, "separator")?;
+                Ok(Type::Str)
+            }
+            // ---- methods that change the vec
+            "push" => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.require_mutable_place(target, "modify")?;
+                self.check_expr_to(&args[0], elem, "push argument")?;
+                Ok(Type::Void)
+            }
+            "pop" => {
+                expect_arity(e, name, args.len(), 0)?;
+                self.require_mutable_place(target, "modify")?;
+                Ok(opt(elem))
+            }
+            "insert" => {
+                expect_arity(e, name, args.len(), 2)?;
+                self.require_mutable_place(target, "modify")?;
+                self.check_expr_to(&args[0], &Type::Int, "index")?;
+                self.check_expr_to(&args[1], elem, "inserted value")?;
+                Ok(Type::Void)
+            }
+            "remove" => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.require_mutable_place(target, "modify")?;
+                self.check_expr_to(&args[0], &Type::Int, "index")?;
+                Ok(elem.clone())
+            }
+            "reverse" | "clear" => {
+                expect_arity(e, name, args.len(), 0)?;
+                self.require_mutable_place(target, "modify")?;
+                Ok(Type::Void)
+            }
+            "sort" => {
+                expect_arity(e, name, args.len(), 0)?;
+                self.require_mutable_place(target, "modify")?;
+                if !matches!(elem, Type::Int | Type::Float | Type::Str) {
+                    return Err(terr(
+                        format!("`sort` needs a vec of int, float or str, not `{vec_ty}`"),
+                        e.span,
+                    ));
+                }
+                Ok(Type::Void)
+            }
+            "extend" => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.require_mutable_place(target, "modify")?;
+                self.check_expr_to(&args[0], &vec_ty, "argument")?;
+                Ok(Type::Void)
+            }
+            _ => Err(terr(format!("type `{vec_ty}` has no method `{name}`"), e.span)),
+        }
+    }
+
+    /// Methods on `str` (they never change the string).
+    fn check_str_method(&mut self, e: &Expr, name: &str, args: &[Expr]) -> Result<Type> {
+        let (arg_types, result): (Vec<Type>, Type) = match name {
+            "len" => (vec![], Type::Int),
+            "is_empty" => (vec![], Type::Bool),
+            "to_upper" | "to_lower" | "trim" | "trim_start" | "trim_end" => (vec![], Type::Str),
+            "chars" => (vec![], Type::Vec(Box::new(Type::Str))),
+            "to_int" => (vec![], Type::Option(Box::new(Type::Int))),
+            "to_float" => (vec![], Type::Option(Box::new(Type::Float))),
+            "contains" | "starts_with" | "ends_with" => (vec![Type::Str], Type::Bool),
+            "find" => (vec![Type::Str], Type::Option(Box::new(Type::Int))),
+            "split" => (vec![Type::Str], Type::Vec(Box::new(Type::Str))),
+            "replace" => (vec![Type::Str, Type::Str], Type::Str),
+            "slice" => (vec![Type::Int, Type::Int], Type::Str),
+            "repeat" => (vec![Type::Int], Type::Str),
+            _ => return Err(terr(format!("type `str` has no method `{name}`"), e.span)),
+        };
+        expect_arity(e, name, args.len(), arg_types.len())?;
+        for (arg, ty) in args.iter().zip(&arg_types) {
+            self.check_expr_to(arg, ty, "argument")?;
+        }
+        Ok(result)
+    }
+
+    /// Methods available on dynamic `json` values.
+    fn check_json_method(
+        &mut self,
+        e: &Expr,
+        target: &Expr,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Type> {
+        match name {
+            "len" | "is_null" | "keys" | "values" | "as_int" | "as_float" | "as_str"
+            | "as_bool" | "as_vec" => {
+                expect_arity(e, name, args.len(), 0)?;
+                Ok(match name {
+                    "len" => Type::Int,
+                    "is_null" => Type::Bool,
+                    "keys" => Type::Vec(Box::new(Type::Str)),
+                    "values" => Type::Vec(Box::new(Type::Json)),
+                    "as_int" => Type::Option(Box::new(Type::Int)),
+                    "as_float" => Type::Option(Box::new(Type::Float)),
+                    "as_str" => Type::Option(Box::new(Type::Str)),
+                    "as_bool" => Type::Option(Box::new(Type::Bool)),
+                    _ => Type::Option(Box::new(Type::Vec(Box::new(Type::Json)))),
+                })
+            }
+            "has" | "remove" => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.check_expr_to(&args[0], &Type::Str, "key")?;
+                if name == "remove" {
+                    self.require_mutable_place(target, "modify")?;
+                    Ok(Type::Option(Box::new(Type::Json)))
+                } else {
+                    Ok(Type::Bool)
+                }
+            }
+            "get" => {
+                expect_arity(e, name, args.len(), 1)?;
+                let t = self.check_expr(&args[0], None)?;
+                if t != Type::Str && t != Type::Int {
+                    return Err(terr(
+                        format!("`get` expects a `str` key or `int` index, found `{t}`"),
+                        args[0].span,
+                    ));
+                }
+                Ok(Type::Option(Box::new(Type::Json)))
+            }
+            "push" => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.require_mutable_place(target, "modify")?;
+                self.check_expr_to(&args[0], &Type::Json, "push argument")?;
+                Ok(Type::Void)
+            }
+            _ => Err(terr(format!("type `json` has no method `{name}`"), e.span)),
+        }
+    }
+}
+
+// ---- free helpers -----------------------------------------------------------
+
+fn expect_arity(e: &Expr, what: &str, got: usize, want: usize) -> Result<()> {
+    if got != want {
+        return Err(terr(
+            format!("`{what}` expects {want} argument(s), got {got}"),
+            e.span,
+        ));
+    }
+    Ok(())
+}
+
+fn contains_void(t: &Type) -> bool {
+    match t {
+        Type::Void => true,
+        Type::Vec(i) | Type::Option(i) => contains_void(i),
+        Type::Result(a, b) => contains_void(a) || contains_void(b),
+        _ => false,
+    }
+}
+
+/// `A | B(x) | C` -> its alternatives, as separate patterns.
+fn flatten_alternatives<'a>(pat: &'a Pat, out: &mut Vec<&'a Pat>) {
+    match &pat.kind {
+        PatKind::Or(alts) => {
+            for alt in alts {
+                flatten_alternatives(alt, out);
+            }
+        }
+        _ => out.push(pat),
+    }
+}
+
+fn contains_result(t: &Type) -> bool {
+    match t {
+        Type::Result(..) => true,
+        Type::Vec(i) | Type::Option(i) => contains_result(i),
+        _ => false,
+    }
+}
+
+fn place_root(e: &Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::Ident(n) => Some(n.as_str()),
+        ExprKind::Field { target, .. } | ExprKind::Index { target, .. } => place_root(target),
+        _ => None,
+    }
+}
+
+fn compound_op(op: AssignOp) -> Option<BinaryOp> {
+    match op {
+        AssignOp::Assign => None,
+        AssignOp::Add => Some(BinaryOp::Add),
+        AssignOp::Sub => Some(BinaryOp::Sub),
+        AssignOp::Mul => Some(BinaryOp::Mul),
+        AssignOp::Div => Some(BinaryOp::Div),
+    }
+}
+
+fn op_symbol(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Rem => "%",
+        BinaryOp::Eq => "==",
+        BinaryOp::Ne => "!=",
+        BinaryOp::Lt => "<",
+        BinaryOp::Gt => ">",
+        BinaryOp::Le => "<=",
+        BinaryOp::Ge => ">=",
+        BinaryOp::And => "&&",
+        BinaryOp::Or => "||",
+    }
+}
+
+/// Result type of a binary operator, or `None` if the operands are invalid.
+fn binary_type(op: BinaryOp, l: &Type, r: &Type) -> Option<Type> {
+    let both_numeric = l.is_numeric() && r.is_numeric();
+    match op {
+        BinaryOp::And | BinaryOp::Or => (*l == Type::Bool && *r == Type::Bool).then_some(Type::Bool),
+        BinaryOp::Add if *l == Type::Str && *r == Type::Str => Some(Type::Str),
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+            if both_numeric {
+                Some(if *l == Type::Int && *r == Type::Int { Type::Int } else { Type::Float })
+            } else {
+                None
+            }
+        }
+        BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Ge => {
+            (both_numeric || (*l == Type::Str && *r == Type::Str)).then_some(Type::Bool)
+        }
+        BinaryOp::Eq | BinaryOp::Ne => {
+            let comparable = *l != Type::Void
+                && *r != Type::Void
+                && (both_numeric || l == r || *l == Type::Json || *r == Type::Json);
+            comparable.then_some(Type::Bool)
+        }
+    }
+}
+
+/// What `if let <pattern> = <value>` binds, given the value's type.
+fn bind_pattern(p: &Pattern, vt: &Type, span: Span) -> Result<Option<(Ident, Type)>> {
+    let mismatch = |what: &str| terr(format!("pattern `{what}` cannot match a value of type `{vt}`"), span);
+    match p {
+        Pattern::Binding(id) => {
+            if *vt == Type::Void {
+                Err(terr("cannot bind a `void` value", span))
+            } else {
+                Ok(Some((id.clone(), vt.clone())))
+            }
+        }
+        Pattern::None => match vt {
+            Type::Option(_) => Ok(None),
+            _ => Err(mismatch("none")),
+        },
+        Pattern::Some(id) => match vt {
+            Type::Option(t) => Ok(Some((id.clone(), (**t).clone()))),
+            _ => Err(mismatch("some(..)")),
+        },
+        Pattern::Ok(id) => match vt {
+            Type::Result(t, _) => Ok(Some((id.clone(), (**t).clone()))),
+            _ => Err(mismatch("ok(..)")),
+        },
+        Pattern::Err(id) => match vt {
+            Type::Result(_, e) => Ok(Some((id.clone(), (**e).clone()))),
+            _ => Err(mismatch("err(..)")),
+        },
+    }
+}
+
+// ---- return-path analysis (conservative) ---------------------------------------
+
+fn block_returns(b: &Block) -> bool {
+    b.stmts.iter().any(stmt_returns)
+}
+
+fn stmt_returns(s: &Stmt) -> bool {
+    match &s.kind {
+        StmtKind::Return(_) => true,
+        StmtKind::Block(b) => block_returns(b),
+        StmtKind::If(i) => if_returns(i),
+        _ => false,
+    }
+}
+
+fn if_returns(i: &IfStmt) -> bool {
+    block_returns(&i.then_block)
+        && match i.else_branch.as_deref() {
+            Some(ElseBranch::Block(b)) => block_returns(b),
+            Some(ElseBranch::If(inner)) => if_returns(inner),
+            None => false,
+        }
+}

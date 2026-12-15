@@ -1,0 +1,32 @@
+[package]
+name = "ntek"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "ntek: a small, statically typed, Rust-inspired embedded scripting language"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["scripting", "interpreter", "embedded", "language"]
+categories = ["parser-implementations", "development-tools"]
+
+[lib]
+name = "ntek"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ntek"
+path = "src/main.rs"
+
+# Language server: speaks LSP over stdio.
+[[bin]]
+name = "ntek-lsp"
+path = "src/bin/ntek-lsp.rs"
+
+# Zero dependencies on purpose: the interpreter core stays tiny and auditable.
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

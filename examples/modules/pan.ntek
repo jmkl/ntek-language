@@ -1,0 +1,8 @@
+// Run with:  cargo run -- run examples/modules/pan.ntek
+// `import another;` loads another.ntek from the same directory.
+
+import another;
+
+let who = Person::Ann;
+print(greet(who));
+print("{}", answer());

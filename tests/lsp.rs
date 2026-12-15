@@ -1,0 +1,319 @@
+use ntek::json;
+use ntek::lsp::{offset_to_position, position_to_offset, Server};
+use ntek::Value;
+
+fn msg(text: &str) -> Value {
+    json::parse(text).expect("test message must be valid JSON")
+}
+
+/// Navigate `a.b.0.c` through objects and arrays.
+fn at<'v>(v: &'v Value, path: &str) -> &'v Value {
+    let mut cur = v;
+    for seg in path.split('.') {
+        cur = match cur {
+            Value::Object(o) => o.fields.get(seg).unwrap_or_else(|| panic!("no `{seg}` in {path}")),
+            Value::Vec(items) => &items[seg.parse::<usize>().expect("array index")],
+            other => panic!("cannot descend into {other:?} at `{seg}`"),
+        };
+    }
+    cur
+}
+
+fn text_of(v: &Value) -> &str {
+    match v {
+        Value::Str(s) => s,
+        other => panic!("expected a string, got {other:?}"),
+    }
+}
+
+fn int_of(v: &Value) -> i64 {
+    match v {
+        Value::Int(n) => *n,
+        other => panic!("expected an int, got {other:?}"),
+    }
+}
+
+fn open(server: &mut Server, uri: &str, text: &str) -> Vec<Value> {
+    let params = Value::json_object([(
+        "textDocument",
+        Value::json_object([
+            ("uri", Value::Str(uri.into())),
+            ("languageId", Value::Str("ntek".into())),
+            ("version", Value::Int(1)),
+            ("text", Value::Str(text.into())),
+        ]),
+    )]);
+    server.handle(&Value::json_object([
+        ("jsonrpc", Value::Str("2.0".into())),
+        ("method", Value::Str("textDocument/didOpen".into())),
+        ("params", params),
+    ]))
+}
+
+fn request(server: &mut Server, id: i64, method: &str, params: Value) -> Value {
+    let out = server.handle(&Value::json_object([
+        ("jsonrpc", Value::Str("2.0".into())),
+        ("id", Value::Int(id)),
+        ("method", Value::Str(method.into())),
+        ("params", params),
+    ]));
+    assert_eq!(out.len(), 1, "{method} must produce exactly one reply");
+    out.into_iter().next().unwrap()
+}
+
+fn doc_pos(uri: &str, line: i64, character: i64) -> Value {
+    Value::json_object([
+        ("textDocument", Value::json_object([("uri", Value::Str(uri.into()))])),
+        (
+            "position",
+            Value::json_object([("line", Value::Int(line)), ("character", Value::Int(character))]),
+        ),
+    ])
+}
+
+const URI: &str = "file:///test.ntek";
+
+#[test]
+fn initialize_advertises_capabilities() {
+    let mut server = Server::new();
+    let reply = request(&mut server, 1, "initialize", msg(r#"{"capabilities":{}}"#));
+    assert_eq!(at(&reply, "id"), &Value::Int(1));
+    assert_eq!(at(&reply, "result.capabilities.hoverProvider"), &Value::Bool(true));
+    assert_eq!(at(&reply, "result.capabilities.textDocumentSync"), &Value::Int(1));
+    assert_eq!(text_of(at(&reply, "result.serverInfo.name")), "ntek-lsp");
+}
+
+#[test]
+fn a_type_error_is_reported_with_an_exact_range() {
+    let mut server = Server::new();
+    let out = open(&mut server, URI, "let a: int = \"x\";\n");
+    assert_eq!(out.len(), 1);
+    assert_eq!(text_of(at(&out[0], "method")), "textDocument/publishDiagnostics");
+    let d = at(&out[0], "params.diagnostics.0");
+    assert_eq!(int_of(at(d, "severity")), 1);
+    assert_eq!(text_of(at(d, "source")), "ntek");
+    assert!(text_of(at(d, "message")).contains("expected `int`, found `str`"));
+    assert_eq!(int_of(at(d, "range.start.line")), 0);
+    assert_eq!(int_of(at(d, "range.start.character")), 13);
+    assert_eq!(int_of(at(d, "range.end.character")), 16);
+}
+
+#[test]
+fn parse_and_lex_errors_are_reported_too() {
+    let mut server = Server::new();
+    let out = open(&mut server, URI, "let = 1;");
+    let d = at(&out[0], "params.diagnostics.0");
+    assert_eq!(text_of(at(d, "code")), "parse error");
+    assert_eq!(int_of(at(d, "range.start.character")), 4);
+
+    let out = open(&mut server, URI, "let s: str = \"abc");
+    let d = at(&out[0], "params.diagnostics.0");
+    assert_eq!(text_of(at(d, "code")), "lex error");
+}
+
+#[test]
+fn a_valid_file_has_no_diagnostics_and_edits_refresh_them() {
+    let mut server = Server::new();
+    let out = open(&mut server, URI, "let a: int = \"x\";");
+    assert!(matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.len() == 1));
+
+    let change = msg(
+        r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+            "textDocument":{"uri":"file:///test.ntek","version":2},
+            "contentChanges":[{"text":"let a: int = 1;"}]}}"#,
+    );
+    let out = server.handle(&change);
+    assert_eq!(out.len(), 1);
+    assert!(matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.is_empty()));
+}
+
+#[test]
+fn closing_a_document_clears_its_diagnostics() {
+    let mut server = Server::new();
+    open(&mut server, URI, "let a: int = \"x\";");
+    let out = server.handle(&msg(
+        r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///test.ntek"}}}"#,
+    ));
+    assert!(matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.is_empty()));
+}
+
+#[test]
+fn host_functions_declared_at_startup_type_check() {
+    let src = "let sent: bool = send(\"/x\", {});";
+
+    let mut plain = Server::new();
+    let out = open(&mut plain, URI, src);
+    let d = at(&out[0], "params.diagnostics.0");
+    assert!(text_of(at(d, "message")).contains("unknown function `send`"));
+
+    let mut configured = Server::new();
+    request(
+        &mut configured,
+        1,
+        "initialize",
+        msg(r#"{"initializationOptions":{"hostFunctions":[{"name":"send","params":["str","json"],"ret":"bool"}]}}"#),
+    );
+    let out = open(&mut configured, URI, src);
+    assert!(matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.is_empty()));
+
+    // and the declared signature is checked
+    let out = open(&mut configured, URI, "let sent: bool = send(1, {});");
+    assert!(matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.len() == 1));
+}
+
+const SAMPLE: &str = "json P = { a: int };\nfn add(a: int, b: int = 1): int { return a + b; }\nlet x: int = add(1);\nconst K: int = 2;\n";
+
+#[test]
+fn document_symbols_outline_top_level_declarations() {
+    let mut server = Server::new();
+    open(&mut server, URI, SAMPLE);
+    let reply = request(
+        &mut server,
+        2,
+        "textDocument/documentSymbol",
+        msg(r#"{"textDocument":{"uri":"file:///test.ntek"}}"#),
+    );
+    let names: Vec<(&str, i64)> = (0..4)
+        .map(|n| {
+            let sym = at(&reply, &format!("result.{n}"));
+            (text_of(at(sym, "name")), int_of(at(sym, "kind")))
+        })
+        .collect();
+    assert_eq!(names, [("P", 23), ("add", 12), ("x", 13), ("K", 14)]);
+
+    let add = at(&reply, "result.1");
+    assert_eq!(text_of(at(add, "detail")), "fn add(a: int, b: int = 1): int");
+    assert_eq!(int_of(at(add, "range.start.line")), 1);
+    assert_eq!(int_of(at(add, "selectionRange.start.character")), 3);
+}
+
+#[test]
+fn go_to_definition_finds_top_level_names() {
+    let mut server = Server::new();
+    open(&mut server, URI, SAMPLE);
+    // `add` in `let x: int = add(1);` (line 2, column 13..16)
+    let reply = request(&mut server, 3, "textDocument/definition", doc_pos(URI, 2, 14));
+    assert_eq!(text_of(at(&reply, "result.uri")), URI);
+    assert_eq!(int_of(at(&reply, "result.range.start.line")), 1);
+    assert_eq!(int_of(at(&reply, "result.range.start.character")), 3);
+    assert_eq!(int_of(at(&reply, "result.range.end.character")), 6);
+
+    // nothing to jump to for a keyword
+    let reply = request(&mut server, 4, "textDocument/definition", doc_pos(URI, 2, 1));
+    assert_eq!(at(&reply, "result"), &Value::Null);
+}
+
+#[test]
+fn hover_shows_signatures_and_builtin_docs() {
+    let mut server = Server::new();
+    open(&mut server, URI, &format!("{SAMPLE}print(\"hi\");\n"));
+
+    let reply = request(&mut server, 5, "textDocument/hover", doc_pos(URI, 2, 14));
+    let md = text_of(at(&reply, "result.contents.value"));
+    assert!(md.contains("fn add(a: int, b: int = 1): int"), "{md}");
+
+    let reply = request(&mut server, 6, "textDocument/hover", doc_pos(URI, 4, 2));
+    let md = text_of(at(&reply, "result.contents.value"));
+    assert!(md.contains("print(template"), "{md}");
+
+    let reply = request(&mut server, 7, "textDocument/hover", doc_pos(URI, 0, 0));
+    assert_eq!(at(&reply, "result"), &Value::Null);
+}
+
+#[test]
+fn completion_offers_names_keywords_and_methods() {
+    let mut server = Server::new();
+    open(&mut server, URI, "let counter: int = 1;\nfn go() { }\nlet d: json = {};\nd.");
+    let labels = |reply: &Value| -> Vec<String> {
+        match at(reply, "result") {
+            Value::Vec(items) => items.iter().map(|i| text_of(at(i, "label")).to_string()).collect(),
+            other => panic!("{other:?}"),
+        }
+    };
+
+    // after the dot: methods only
+    let reply = request(&mut server, 8, "textDocument/completion", doc_pos(URI, 3, 2));
+    let after_dot = labels(&reply);
+    assert!(after_dot.contains(&"as_int".to_string()));
+    assert!(after_dot.contains(&"keys".to_string()));
+    assert!(!after_dot.contains(&"let".to_string()));
+
+    // elsewhere: keywords, built-ins and the names declared in the file
+    let reply = request(&mut server, 9, "textDocument/completion", doc_pos(URI, 1, 0));
+    let names = labels(&reply);
+    for want in ["let", "fn", "print", "serialize", "int", "counter", "go", "d", "deserialize"] {
+        assert!(names.contains(&want.to_string()), "missing `{want}`");
+    }
+}
+
+#[test]
+fn positions_use_utf16_columns() {
+    let text = "a😀b";
+    assert_eq!(offset_to_position(text, 5), (0, 3));
+    assert_eq!(position_to_offset(text, 0, 3), 5);
+
+    let text = "x\ny";
+    assert_eq!(offset_to_position(text, 2), (1, 0));
+    assert_eq!(position_to_offset(text, 1, 1), 3);
+    // out of range clamps instead of panicking
+    assert_eq!(position_to_offset(text, 9, 9), text.len());
+    assert_eq!(position_to_offset(text, 0, 99), 1);
+}
+
+#[test]
+fn shutdown_and_exit_codes() {
+    let mut clean = Server::new();
+    request(&mut clean, 1, "shutdown", Value::Null);
+    assert_eq!(clean.exit_code(), None);
+    clean.handle(&msg(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+    assert_eq!(clean.exit_code(), Some(0));
+
+    let mut abrupt = Server::new();
+    abrupt.handle(&msg(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+    assert_eq!(abrupt.exit_code(), Some(1));
+}
+
+#[test]
+fn unknown_requests_get_an_error_and_unknown_notifications_are_ignored() {
+    let mut server = Server::new();
+    let reply = request(&mut server, 9, "workspace/whatever", Value::Null);
+    assert_eq!(int_of(at(&reply, "error.code")), -32601);
+
+    let out = server.handle(&msg(r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{}}"#));
+    assert!(out.is_empty());
+}
+
+#[test]
+fn the_server_survives_garbage() {
+    let mut server = Server::new();
+    // requests about documents that were never opened
+    for method in ["textDocument/hover", "textDocument/completion", "textDocument/definition"] {
+        let reply = request(&mut server, 1, method, doc_pos("file:///nope", 5, 5));
+        assert!(matches!(at(&reply, "result"), Value::Null | Value::Vec(_)));
+    }
+    // a position far outside the document
+    open(&mut server, URI, "let a: int = 1;");
+    let reply = request(&mut server, 2, "textDocument/hover", doc_pos(URI, 99, 99));
+    assert_eq!(at(&reply, "result"), &Value::Null);
+    // malformed params
+    let reply = request(&mut server, 3, "textDocument/hover", Value::Null);
+    assert_eq!(at(&reply, "result"), &Value::Null);
+}
+
+#[test]
+fn imports_are_resolved_relative_to_the_open_file() {
+    let dir = std::env::temp_dir().join(format!("ntek-lsp-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("helper.ntek"), "fn twice(x: int): int { return x * 2; }\n").unwrap();
+    let uri = format!("file://{}", dir.join("main.ntek").to_string_lossy().replace('\\', "/"));
+
+    let mut server = Server::new();
+    let out = open(&mut server, &uri, "import helper;\nlet x: int = twice(2);\n");
+    assert!(matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.is_empty()), "{:?}", out[0]);
+
+    let out = open(&mut server, &uri, "import ghost;\n");
+    let d = at(&out[0], "params.diagnostics.0");
+    assert!(text_of(at(d, "message")).contains("cannot import `ghost`"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,275 @@
+//! Abstract syntax tree. Mirrors the EBNF in spec §16.
+
+use crate::span::Span;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub items: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ident {
+    pub name: String,
+    pub span: Span,
+}
+
+// ---- statements & declarations -------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StmtKind {
+    /// `let x: T = e;` / `const X: T = e;`
+    Var(VarDecl),
+    /// `json Name = { field: T, ... };`
+    Object(ObjectDecl),
+    /// `fn name(params): T { ... }`
+    Fn(FnDecl),
+    Expr(Expr),
+    Return(Option<Expr>),
+    If(IfStmt),
+    While { cond: Expr, body: Block },
+    For { var: Ident, range: RangeExpr, body: Block },
+    /// `for x in items { }`, `for i, x in vec { }`, `for key, value in json { }`
+    ForEach { vars: Vec<Ident>, iter: Expr, body: Block },
+    /// `enum Name { A, B }`
+    Enum(EnumDecl),
+    /// `match value { pattern => { .. } pattern => expr, }` used as a statement
+    Match { scrutinee: Expr, arms: Vec<MatchArm> },
+    /// `import a::b;` (top level only)
+    Import(Vec<Ident>),
+    Block(Block),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VarDecl {
+    /// `true` for `let`, `false` for `const`.
+    pub mutable: bool,
+    pub name: Ident,
+    /// `None` when the type is inferred from the initializer.
+    pub ty: Option<TypeExpr>,
+    pub init: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    pub name: Ident,
+    pub variants: Vec<Ident>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pat,
+    pub body: ArmBody,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArmBody {
+    Block(Block),
+    Expr(Expr),
+}
+
+/// A pattern in a `match` arm.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pat {
+    pub kind: PatKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatKind {
+    /// `_`
+    Wildcard,
+    /// A name: a bare enum variant if the matched value is an enum with that
+    /// variant, otherwise a variable that binds the value.
+    Ident(String),
+    /// `Color::Red`
+    Variant { enum_name: String, variant: String },
+    Int(i64),
+    Str(String),
+    Bool(bool),
+    None,
+    Some(Box<Pat>),
+    Ok(Box<Pat>),
+    Err(Box<Pat>),
+    /// `A | B | C` (alternatives cannot bind variables)
+    Or(Vec<Pat>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectDecl {
+    pub name: Ident,
+    pub fields: Vec<FieldDecl>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDecl {
+    pub name: Ident,
+    pub ty: TypeExpr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnDecl {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    /// `None` means the function returns `void`.
+    pub ret: Option<TypeExpr>,
+    pub body: Block,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub name: Ident,
+    pub ty: TypeExpr,
+    /// Evaluated at call time, not declaration time (spec §10.3 rule 5).
+    pub default: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfStmt {
+    pub cond: IfCond,
+    pub then_block: Block,
+    pub else_branch: Option<Box<ElseBranch>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum IfCond {
+    Expr(Expr),
+    /// `if let pattern = value { ... }`
+    Let { pattern: Pattern, value: Expr },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ElseBranch {
+    Block(Block),
+    If(IfStmt),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    /// Plain identifier. Grammatically allowed; the checker must reject it
+    /// when matched against a non-option/result value (spec §9.4, §20).
+    Binding(Ident),
+    Some(Ident),
+    None,
+    Ok(Ident),
+    Err(Ident),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeExpr {
+    pub start: Expr,
+    pub end: Expr,
+    /// `..=` is inclusive, `..` is exclusive.
+    pub inclusive: bool,
+}
+
+// ---- types ---------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeExpr {
+    pub kind: TypeExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeExprKind {
+    /// Primitives (`int`, `str`, `json`, ...) and user object names. The
+    /// checker resolves which one it is.
+    Named(String),
+    Vec(Box<TypeExpr>),
+    Option(Box<TypeExpr>),
+    Result(Box<TypeExpr>, Box<TypeExpr>),
+}
+
+// ---- expressions ---------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExprKind {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+    Ident(String),
+    Array(Vec<Expr>),
+    Object(Vec<ObjectField>),
+    Unary { op: UnaryOp, expr: Box<Expr> },
+    Binary { op: BinaryOp, lhs: Box<Expr>, rhs: Box<Expr> },
+    Assign { op: AssignOp, target: Box<Expr>, value: Box<Expr> },
+    Ternary { cond: Box<Expr>, then: Box<Expr>, otherwise: Box<Expr> },
+    /// Also covers method calls such as `numbers.push(1)`, which parse as
+    /// `Call { callee: Field { .. }, .. }`.
+    Call { callee: Box<Expr>, args: Vec<Expr> },
+    Index { target: Box<Expr>, index: Box<Expr> },
+    Field { target: Box<Expr>, name: Ident },
+    /// Text with embedded expressions. Not written directly: `format("..{x}..")`
+    /// and `print("..{x}..")` are desugared into it by the parser.
+    Template(Vec<TemplatePiece>),
+    /// `Color::Red`
+    Path { enum_name: Ident, variant: Ident },
+    /// `match` used as an expression (all arms are expressions)
+    Match { scrutinee: Box<Expr>, arms: Vec<MatchArm> },
+    /// `decode<T>(json)` (`from_text == false`) or `deserialize<T>(text)`.
+    Decode { from_text: bool, ty: TypeExpr, arg: Box<Expr> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TemplatePiece {
+    Text(String),
+    Expr(Expr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectField {
+    pub name: Ident,
+    pub value: Expr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Not,
+    Neg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    Add,
+    Sub,
+    Mul,
+    Div,
+}

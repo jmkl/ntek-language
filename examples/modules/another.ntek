@@ -1,0 +1,16 @@
+// A module: it may only contain imports, fn, json, enum, let and const.
+
+enum Person { Ann, Bob }
+
+const ANSWER = 42;
+
+fn greet(p: Person): str {
+    return match p {
+        Person::Ann => "hello Ann",
+        Person::Bob => "hello Bob",
+    };
+}
+
+fn answer(): int {
+    return ANSWER;
+}

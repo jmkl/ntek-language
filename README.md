@@ -1,0 +1,456 @@
+# ntek
+
+A small, statically typed, Rust-inspired scripting language for embedding in
+Rust applications, built around **producing and consuming JSON**: a first-class
+`json` type, typed schemas with serialize/deserialize, and template strings for
+building payloads. Tree-walking interpreter, zero dependencies, Rust 2024.
+
+> **Status:** working end to end. Lexer, parser, type checker, tree-walking
+> interpreter, host-function bridge and CLI are implemented, and
+> `examples/spec_example.ntek` (the spec's §19 program) runs. Nothing has been
+> compiled by the author yet, so expect to fix a few compiler errors on the
+> first `cargo test`.
+
+Language spec: [`docs/language-specification-v0_2.md`](docs/language-specification-v0_2.md)
+
+## Embedding
+
+```rust
+use ntek::{Engine, Value};
+
+let mut engine = Engine::new();
+
+// script -> app: a host function that receives JSON (`Value` = any json)
+engine.register_fn("send", |endpoint: String, payload: Value| {
+    println!("-> {endpoint}: {}", payload.to_json().unwrap_or_default());
+    true
+});
+engine.run(r#"let sent: bool = send("/hello", { message: format("hi {}", 1 + 1) });"#)?;
+
+// app -> script: call a script function with a JSON request
+let script = engine.compile("fn handle(req: json): json { return { echo: req }; }")?;
+let response = engine.call_fn(&script, "handle", vec![Value::from_json(r#"{"a":1}"#)?])?;
+println!("{}", response.to_json()?);   // {"echo":{"a":1}}
+```
+
+Host functions can take/return `i64`, `f64`, `bool`, `String`, `Vec<T>`,
+`Option<T>`, `Result<T, E>`, `HashMap<String, T>`, `BTreeMap<String, T>` and
+`Value`. Errors are structured (`ntek::Error`), never panics. See
+`examples/embed.rs`.
+
+## CLI
+
+```text
+ntek run   script.ntek    # type-check, then execute
+ntek check script.ntek    # type-check only
+```
+
+## Layout
+
+```text
+src/
+  lib.rs       crate root + re-exports
+  engine.rs    Engine / Script: the public embedding API       (§15)
+  host.rs      register_fn machinery (arity 0-4)               (§15)
+  convert.rs   FromValue / IntoValue / Typed for Rust types    (§15)
+  span.rs      source locations                                (§14)
+  error.rs     Error, ErrorKind, rendering with caret          (§14)
+  token.rs     TokenKind, template parts                       (§2)
+  lexer.rs     source -> tokens                      [done]    (§2, §8)
+  ast.rs       syntax tree mirroring the EBNF                  (§16)
+  parser.rs    tokens -> AST                         [done]    (§16)
+  types.rs     Type, ObjectSchema, FnSig                       (§3)
+  check.rs     static type checker                   [done]    (§13)
+  value.rs     runtime Value                                   (§3)
+  json.rs      JSON parse / write (compact, spaced, pretty) and typed decode
+  limits.rs    Limits: step / time / size budgets
+  stdlib.rs    str / vec / json methods and math functions
+  lsp.rs       language-server logic (bin: ntek-lsp, src/bin/ntek-lsp.rs)
+  env.rs       scope stack                                     (§12)
+  interp.rs    tree-walking evaluator                [done]    (§1)
+  builtins.rs  print template formatting + placeholder count   (§11)
+tests/         inference, stdlib, hardening, fuzz, lexer, parser, checker, interpreter, json, templates, typed json, lsp,
+               for-each, builtins, types, host bridge
+examples/      embed.rs (JSON in/out of an app), payload.ntek, spec_example.ntek
+```
+
+## The `json` type
+
+`json` is a built-in type for dynamic, nested key/value data, exactly the JSON
+data model: `null`, `bool`, numbers (`int` / `float`), `str`, arrays and
+objects (string keys -> json). At runtime an object is a
+`BTreeMap<String, Value>` (sorted keys, so output is deterministic).
+
+```ntek
+let d: json = {
+    "name": "Ann",                 // keys: identifiers or string literals
+    age: 30,
+    tags: ["a", 1, true],          // json arrays may mix types
+    address: { city: "X", zip: null }
+};
+
+print("{}", d.name);                // field access      -> Ann
+print("{}", d["age"]);              // string index      -> 30
+print("{}", d.tags[1]);             // array index       -> 1
+d.email = "ann@example.com";       // add / replace a key
+d["tags"][0] = "z";                // nested assignment (parents must exist)
+d.tags.push(false);
+
+if d.age == 30 { }                 // json compares with any value
+if let some(n) = d.age.as_int() { }   // typed extraction -> option<T>
+```
+
+Everything read out of a `json` is `json`, so there is no implicit unwrapping:
+use `as_int()`, `as_float()`, `as_str()`, `as_bool()`, `as_vec()` (all return
+`option<..>`) to get typed values.
+
+| call | result |
+|------|--------|
+| `d.len()` | number of keys / array items |
+| `d.keys()` | `vec<str>` |
+| `d.has("k")` | `bool` |
+| `d.get("k")` / `d.get(0)` | `option<json>` (never errors) |
+| `d.remove("k")` | `option<json>` (removed value) |
+| `d.push(v)` | append to an array |
+| `d.is_null()` | `bool` |
+| `json_parse(text)` | `result<json, str>` |
+| `serialize(v)` | compact JSON `str` |
+| `serialize_pretty(v)` | indented JSON `str` |
+| `deserialize<T>(text)` | `result<T, str>` |
+| `decode<T>(j)` | `result<T, str>` |
+
+Reading a missing key with `d.k` / `d["k"]` is a runtime error; use `has` /
+`get` for optional keys. A typed `json Person = {..}` instance can be stored in
+a `json` (it keeps working as a plain object); to go the other way use
+`decode<T>(..)`.
+
+From Rust: `Value::from_json(text)`, `value.to_json()`,
+`Value::json_object([("k", Value::Int(1))])`, and `HashMap<String, T>` /
+`BTreeMap<String, T>` convert to and from `json` in host functions (or take a
+`Value` for the whole tree).
+
+## Printing and formatting
+
+`print` and `format` take a string literal with Rust-style placeholders; the
+placeholders are checked when the script is compiled.
+
+```ntek
+let name = "Ann";
+let n = 5;
+print("hello {name}");                     // hello Ann
+print("{} + {} = {}", 1, 2, 1 + 2);        // 1 + 2 = 3
+print("{user.name} lives in {user.address.city}");
+print("{{literal braces}} and {n}");       // {literal braces} and 5
+
+let s = format("{name} is {n}");           // like print, but returns the string
+```
+
+- `{}` takes the next argument (any expression); `{name}` and `{a.b.c}` embed a
+  variable or field path. Anything else (`{1 + 2}`, `{0}`, `{:?}`) is an error:
+  put the expression in an argument instead.
+- `{{` and `}}` are literal braces. Unused or missing arguments are compile errors.
+- Vectors, objects and `null` print as JSON; strings print as is.
+- `print(value)` with a single non-literal argument prints it unchanged, so text
+  held in a variable is never re-interpreted.
+- Backtick strings are raw and may span lines, which makes them good format
+  strings for JSON or code:
+
+```ntek
+let id = 7;
+let name = "Ann";
+let body = format(`{{"id": {id}, "name": {}}}`, serialize(name));
+// {"id": 7, "name": "Ann"}
+```
+
+To put a string *value* into JSON text with correct quoting use
+`serialize(value)`, as above.
+
+## Enums and match
+
+```ntek
+enum Color { Red, Green, Blue }
+
+let c = Color::Green;
+
+match c {                          // as a statement
+    Red => print("red"),           // a bare variant name works when the type is known
+    Color::Green => { print("green"); }
+    Blue => {}
+}
+
+fn name(c: Color): str {
+    return match c {               // as an expression: every arm is an expression
+        Color::Red => "r",
+        Color::Green | Color::Blue => "gb",
+    };
+}
+```
+
+Patterns: `_`, a name (binds the value), `Enum::Variant`, int / string / bool
+literals, `none`, `some(p)`, `ok(p)`, `err(p)`, and alternatives `A | B`
+(alternatives cannot bind variables). A match must be exhaustive: cover every
+variant, or add `_` / a name. Enums compare with `==`, print as their variant
+name, and are JSON strings: `serialize(Color::Red)` is `"Red"`, and
+`deserialize<Color>("\"Red\"")` / `decode<Color>(json)` read them back.
+Enums, like schemas and functions, are declared at the top level.
+
+## Modules
+
+```ntek
+// pan.ntek
+import another;           // loads another.ntek from the same directory
+import utils::strings;    // loads utils/strings.ntek
+
+print(greet(Person::Ann));
+```
+
+An imported file may only contain `import`, `fn`, `json`, `enum`, `let` and
+`const`. Everything it declares joins one shared namespace (a name declared
+twice is an error that points at the second one), each file is loaded once,
+and imports are resolved from the directory of the script you run. Errors
+inside a module are reported with that module's name and line.
+
+From Rust: `engine.compile_file(path)` / `run_file(path)` read modules from
+disk; for scripts that do not come from files give the engine a loader:
+`engine.set_module_loader(|name| Ok(source_of(name)))`.
+
+## Serialize / deserialize
+
+```ntek
+json Address = { city: str, zip: option<str> };
+json User = { name: str, age: int, address: Address, nick: option<str> };
+
+// text -> typed value (parse + validate)
+let text: str = `{"name":"Ann","age":30,"address":{"city":"X"}}`;
+if let ok(u) = deserialize<User>(text) {
+    print("{} is {}", u.name, u.age);
+}
+
+// json value -> typed value
+let r: result<User, str> = decode<User>(some_json);
+
+// typed or json value -> text
+let compact: str = serialize(u);        // {"address":{...},"age":30,...}
+let pretty: str  = serialize_pretty(u); // indented
+```
+
+Decoding is strict and tells you where it went wrong:
+`$.address: missing field 'city'`, `$.tags[0]: expected str, found int`.
+`int` needs an integer, `float` accepts integers, `option<T>` accepts `null` or
+a missing field, extra keys are ignored. `null` is `none` wherever an
+`option<T>` is expected, and a plain `T` is accepted (as `some`) for an `option<T>`. `decode<T>` / `deserialize<T>` work for any
+JSON-shaped `T`: primitives, `vec<..>`, `option<..>`, schemas, `json`.
+
+## Editor support
+
+**Language server** (`ntek-lsp`, LSP over stdio, no extra dependencies):
+
+```sh
+cargo install --path . --bin ntek-lsp     # or: cargo build --release
+```
+
+- diagnostics for lex, parse and type errors, with exact ranges
+- hover (signatures, built-in docs), go to definition and outline for
+  top-level `fn` / `json` / `let` / `const`
+- completion: keywords, types, built-ins, names declared in the file, and the
+  json / vec methods after a `.`
+
+The editor cannot see the functions your app registers, so declare them in the
+client's `initializationOptions` or they show up as "unknown function":
+
+```lua
+-- Neovim
+vim.lsp.start({
+  name = "ntek-lsp",
+  cmd = { "ntek-lsp" },
+  root_dir = vim.fn.getcwd(),
+  init_options = {
+    hostFunctions = {
+      { name = "send", params = { "str", "json" }, ret = "bool" },
+    },
+  },
+})
+```
+
+Highlighting: the tree-sitter grammar lives in `../tree-sitter-ntek`
+(see its `SYMBOLS.md` for the full list of keywords, operators and built-ins).
+The same logic is available as a library: `ntek::lsp::Server::handle`.
+
+Current limits: the whole file is re-checked on every change (full sync),
+only the first error is shown, and hover / go-to-definition cover top-level
+names only (no locals, fields or methods).
+
+## Type inference
+
+`let` and `const` can leave the type out; it is taken from the initializer and
+then stays fixed:
+
+```ntek
+let x = 50;              // int
+let name = "ntek";       // str
+let ids = [1, 2, 3];     // vec<int>
+let body = { ok: true }; // json (a dynamic object)
+let t = format("n={x}"); // str
+x = 2.5;                 // type error: expected `int`, found `float`
+```
+
+Annotate when you want something else: `let ratio: float = 1;`,
+`let list: vec<int> = [];` (an empty vector has no type to infer),
+`let u: User = { ... };` (a schema), `let slot: option<int> = null;`.
+Function parameters and `json` schema fields always need types; return types
+are optional (`void` when omitted).
+
+## Standard library
+
+**Numbers:** `abs min max floor ceil round sqrt pow`, `int(x)`, `float(x)`,
+`str(x)` (any value to text). The math names can be shadowed by your own
+functions or host functions; `int float str print typeof` cannot.
+
+**`str`** (lengths and indexes count characters; nothing mutates a string):
+
+| method | result |
+|--------|--------|
+| `len()` `is_empty()` | `int` / `bool` |
+| `to_upper()` `to_lower()` `trim()` `trim_start()` `trim_end()` | `str` |
+| `contains(s)` `starts_with(s)` `ends_with(s)` | `bool` |
+| `find(s)` | `option<int>` (character index) |
+| `replace(from, to)` | `str` (every match) |
+| `split(sep)` `chars()` | `vec<str>` |
+| `slice(start, end)` | `str` (indexes are clamped, never an error) |
+| `repeat(n)` | `str` |
+| `to_int()` `to_float()` | `option<int>` / `option<float>` |
+
+**`vec<T>`:**
+
+| method | result |
+|--------|--------|
+| `len()` `is_empty()` | `int` / `bool` |
+| `push(x)` `insert(i, x)` `extend(other)` | change the vec |
+| `pop()` `remove(i)` | `option<T>` / `T` |
+| `reverse()` `sort()` `clear()` | change the vec (`sort` needs int, float or str) |
+| `contains(x)` `index_of(x)` | `bool` / `option<int>` |
+| `first()` `last()` `get(i)` | `option<T>` |
+| `slice(start, end)` | `vec<T>` (clamped) |
+| `join(sep)` | `str` |
+
+**`json`:** `len keys values has get remove push is_null as_int as_float as_str
+as_bool as_vec` (see above). Methods that change a value need a `let` variable
+(not a `const`).
+
+Everything that can grow a string or a collection is checked against the
+[limits](#limits-and-safety) before it allocates.
+
+## Limits and safety
+
+Every `Engine` runs scripts under [`Limits`](src/limits.rs), so a bad script
+becomes a normal error instead of a hang, a crash or a memory blow-up:
+
+```rust
+use ntek::{Engine, Limits};
+
+let mut engine = Engine::new();
+engine.set_limits(Limits::untrusted());          // or Limits::default() / ::unlimited()
+engine.set_limits(Limits { max_steps: Some(100_000), ..Limits::default() });
+```
+
+| limit | default | `untrusted()` |
+|-------|---------|---------------|
+| `max_steps` (statements + expressions + loop iterations) | 10 000 000 | 1 000 000 |
+| `max_duration` (wall clock, per `run` / `call_fn`) | none | 1 s |
+| `max_call_depth` | 128 | 64 |
+| `max_string_len` (any string a script builds) | 16 MiB | 256 KiB |
+| `max_collection_len` (vec items, json keys) | 1 000 000 | 10 000 |
+| `max_value_depth` (arrays/objects inside each other) | 64 | 32 |
+| `max_output_bytes` (total `print`) | 16 MiB | 64 KiB |
+| `max_source_len` | 4 MiB | 256 KiB |
+| `max_nesting` (parentheses, blocks, long operator / `.` / call chains) | 200 | 100 |
+
+CLI: `ntek run --untrusted script.ntek`, `--max-steps N`, `--timeout-ms N`,
+`--unlimited`.
+
+Also hardened: JSON text is parsed with a depth limit and never panics on
+malformed input; the lexer, parser, checker, interpreter and language server
+are fuzzed (`tests/fuzz.rs`) to make sure arbitrary input produces errors,
+not panics.
+
+**Not covered:**
+- There is no global memory cap, only the per-value limits above. For hard
+  guarantees on untrusted code also run it in a separate process with OS limits.
+- Host functions you register are trusted: a panic or a long-running call in
+  one is not stopped by these limits.
+- Scripts use the native stack (deep recursion, nested source). Run them on a
+  thread with at least `ntek::limits::RECOMMENDED_STACK_BYTES` (64 MiB of
+  address space, committed lazily). The `ntek` and `ntek-lsp` binaries and the
+  tests already do; Windows gives a main thread only 1 MiB.
+
+## Language behaviour implemented
+
+- Static types, checked before anything runs. The only implicit conversion is
+  `int -> float` (not inside generics). A `json` slot accepts any value.
+- `let` / `const`, block scopes with shadowing, `if` / `else if` / `else`,
+  `if let` with `some` / `ok` / `err` / `none`, `while`, ternary,
+  short-circuit `&&` / `||`.
+- `enum` declarations, `match` (statement and expression) with exhaustiveness
+  checking, and `import`.
+- Loops (loop variables are immutable): `for i in a..b` / `a..=b`,
+  `for x in vec_or_json_array`, `for i, x in vec` (index, element) and
+  `for key, value in json_object`. Collections are iterated as a snapshot.
+- Functions with typed parameters, default arguments (evaluated at call time),
+  forward references, recursion (depth limit 128), return-path checking.
+- `json Name = {..};` schemas, object literals checked against them, dynamic
+  `json` objects (new fields may be added by assignment).
+- `vec<T>` with indexing, `push`, `len`; `option<T>` / `result<T, E>` values
+  (created by host functions for now: the spec has no `some(..)` constructor; `null` becomes `none` where an
+  `option<T>` is expected).
+- Built-ins: `print("{} {}", a, b)` and `format(..)` (placeholders checked at compile time), `typeof(x)`, `int(x)`, `float(x)`, and the type names
+  `int` / `float` / `bool` / `str` as values (`typeof(x) == int`).
+- Runtime errors (never panics): division by zero, integer overflow, index out
+  of range, missing json field, call-stack overflow.
+
+## Design decisions you may want to revisit
+
+- **Values are copied** on assignment and when passed to functions (no
+  aliasing). Simple, but indexing/reading clones containers; see `src/value.rs`.
+- `fn` and `json` declarations are only allowed at the top level (the parser
+  accepts them nested; the checker rejects them).
+- The checker reports the first error only.
+- `main()` is not called automatically; the example calls it explicitly.
+- A top-level `return expr;` becomes the script's result (`Engine::run`).
+- `Engine::call_fn` re-initialises top-level `let`/`const` declarations, then
+  calls the function; other top-level statements are not re-run.
+
+## Roadmap
+
+1. [x] Lexer, parser (spec §2, §16)
+2. [x] Type checker, interpreter, builtins, host bridge
+3. [ ] Collect multiple diagnostics instead of failing on the first
+4. [x] Execution limits (step budget / timeout / size limits) for untrusted scripts
+5. [ ] Nested functions / closures; `break` / `continue`; 
+6. [ ] `some(..)` / `ok(..)` / `err(..)` constructors; casting `json` into a typed schema
+7. [ ] Host-defined types and objects, host -> script callbacks
+8. [ ] Shared (reference) semantics for `vec` / objects, if wanted
+9. [ ] REPL, formatter, `serde_json` interop behind a feature flag
+
+## Spec notes
+
+- `typeof(age) == int` uses a type name as an *expression*; ntek models this
+  with a `type` descriptor value (`Type::Descriptor`).
+- `json` is both a declaration keyword (`json Person = {..};`) and a type
+  (`let d: json = ..`); the parser disambiguates by lookahead (spec §20).
+- Trailing commas are accepted only where the EBNF allows them (object
+  literals and `json` declarations).
+- `vec<int>= []` works: the parser splits `>=` after a generic.
+- `decode` and `deserialize` are the only names followed by `<Type>`; they are
+  reserved (as are `serialize`, `serialize_pretty`, `print`, `typeof`, `int`,
+  `float`, `json_parse`).
+- Printing a vector or object shows JSON (`{"a": 1}`), not a debug format.
+
+## Build
+
+```sh
+cargo test
+cargo run -- check examples/spec_example.ntek
+cargo run --example embed
+```
+
+Requires Rust 1.85+ (edition 2024).

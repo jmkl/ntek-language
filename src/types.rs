@@ -1,0 +1,110 @@
+//! The static type system (spec §3, §13).
+
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Type {
+    Int,
+    Float,
+    Bool,
+    Str,
+    /// Only valid as a function return type.
+    Void,
+    /// Dynamic JSON value.
+    Json,
+    Vec(Box<Type>),
+    Option(Box<Type>),
+    Result(Box<Type>, Box<Type>),
+    /// A named object schema declared with `json Name = { ... };`.
+    Object(String),
+    /// A user-declared `enum Name { A, B }`.
+    Enum(String),
+    /// The value of `typeof(x)` and of the type names `int`, `float`, `bool`, `str`
+    /// when used as expressions (spec §11.2).
+    Descriptor,
+}
+
+impl Type {
+    pub fn from_primitive_name(name: &str) -> Option<Type> {
+        Some(match name {
+            "int" => Type::Int,
+            "float" => Type::Float,
+            "bool" => Type::Bool,
+            "str" => Type::Str,
+            "void" => Type::Void,
+            "json" => Type::Json,
+            _ => return None,
+        })
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        matches!(self, Type::Int | Type::Float)
+    }
+
+    /// Can a value of type `other` be stored where `self` is expected?
+    ///
+    /// The only implicit numeric conversion in v0.2 is `int -> float` (spec
+    /// §3.4). It is deliberately *not* applied inside generics: `vec<int>` is
+    /// not a `vec<float>`. A dynamic `json` slot accepts any non-void value.
+    /// `void` is never accepted anywhere.
+    pub fn accepts(&self, other: &Type) -> bool {
+        if *other == Type::Void {
+            return false;
+        }
+        self == other
+            || *self == Type::Json
+            || matches!((self, other), (Type::Float, Type::Int))
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Type::Int => f.write_str("int"),
+            Type::Float => f.write_str("float"),
+            Type::Bool => f.write_str("bool"),
+            Type::Str => f.write_str("str"),
+            Type::Void => f.write_str("void"),
+            Type::Json => f.write_str("json"),
+            Type::Vec(t) => write!(f, "vec<{t}>"),
+            Type::Option(t) => write!(f, "option<{t}>"),
+            Type::Result(t, e) => write!(f, "result<{t}, {e}>"),
+            Type::Object(name) | Type::Enum(name) => f.write_str(name),
+            Type::Descriptor => f.write_str("type"),
+        }
+    }
+}
+
+/// A resolved `enum Name { A, B }` declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumSchema {
+    pub name: String,
+    pub variants: Vec<String>,
+}
+
+/// A resolved `json Name = { ... };` declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObjectSchema {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParamSig {
+    pub name: String,
+    pub ty: Type,
+    pub has_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnSig {
+    pub name: String,
+    pub params: Vec<ParamSig>,
+    pub ret: Type,
+}
+
+impl FnSig {
+    pub fn required_params(&self) -> usize {
+        self.params.iter().filter(|p| !p.has_default).count()
+    }
+}

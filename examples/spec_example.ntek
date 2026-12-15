@@ -1,0 +1,58 @@
+// Canonical example from spec §19. Use it as the first end-to-end target.
+
+const APP_NAME: str = "PhotoCraft";
+
+json Person = {
+    name: str,
+    age: int
+};
+
+fn greet(person: Person, prefix: str = "Hello") {
+    print("{}, {}", prefix, person.name);
+}
+
+fn get_age(): int {
+    return 18;
+}
+
+fn is_adult(age: int): bool {
+    return age >= 18;
+}
+
+fn main() {
+    let person: Person = {
+        name: "John",
+        age: get_age()
+    };
+
+    let people: vec<Person> = [
+        person,
+        { name: "Jane", age: 25 }
+    ];
+
+    greet(person);
+    greet(person, "Welcome");
+
+    let count: int = 0;
+    let ratio: float = count + 2.5;
+
+    for i in 0..=10 {
+        print("Index: {}", i);
+    }
+
+    while count < 5 {
+        count += 1;
+    }
+
+    if is_adult(person.age) {
+        print("Adult");
+    } else {
+        print("Minor");
+    }
+
+    let status: str = person.age >= 18
+        ? "adult"
+        : "minor";
+}
+
+main();

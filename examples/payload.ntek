@@ -1,0 +1,24 @@
+// Receive JSON text, validate it into typed values, build a JSON reply.
+// Run with:  cargo run -- run examples/payload.ntek
+
+json Address = { city: str, zip: option<str> };
+json User = { name: str, age: int, address: Address, nick: option<str> };
+
+let text: str = `{"name":"Ann","age":30,"address":{"city":"Paris"}}`;
+let parsed: result<User, str> = deserialize<User>(text);
+
+if let ok(user) = parsed {
+    print("{user.name} lives in {user.address.city}");
+
+    let reply: json = {
+        greeting: format("Hello {user.name}"),
+        adult: user.age >= 18,
+        tags: ["a", 1, null]
+    };
+    print("{}", serialize(reply));
+    print("{}", serialize_pretty(reply));
+}
+
+if let err(message) = parsed {
+    print("bad input: {}", message);
+}
