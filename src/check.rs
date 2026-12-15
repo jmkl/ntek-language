@@ -38,6 +38,7 @@ pub const SOFT_BUILTINS: &[&str] = &[
 
 const BUILTIN_FNS: &[&str] = &[
     "format",
+    "fmt",
     "str",
     "print",
     "typeof",
@@ -73,6 +74,12 @@ pub struct TypeInfo {
     /// `for i, x in vec` statements (index/element) as opposed to
     /// `for key, value in json` (keyed by the statement's source range).
     pub foreach_indexed: HashSet<ExprKey>,
+    /// Named-argument binding for script-function calls: for each
+    /// call (keyed by span), parameter index -> source argument index
+    /// (`None` = filled from the parameter's default at runtime).
+    pub call_orders: HashMap<ExprKey, Vec<Option<usize>>>,
+    /// Names of opaque host-defined types registered by the host.
+    pub host_types: HashSet<String>,
 }
 
 pub fn check(program: &Program, host: &HostRegistry) -> Result<TypeInfo> {
@@ -97,6 +104,7 @@ pub fn check_all(program: &Program, host: &HostRegistry) -> (TypeInfo, Vec<Error
         loop_depth: 0,
         errors: Vec::new(),
     };
+    c.info.host_types = host.type_names().cloned().collect();
     c.collect_enums(program);
     c.collect_objects(program);
     c.collect_functions(program);
@@ -145,6 +153,8 @@ pub fn resolve_type(te: &TypeExpr, info: &TypeInfo) -> Result<Type> {
                 Ok(Type::Enum(name.clone()))
             } else if info.objects.contains_key(name) {
                 Ok(Type::Object(name.clone()))
+            } else if info.host_types.contains(name) {
+                Ok(Type::Host(name.clone()))
             } else {
                 Err(Error::type_error(format!("unknown type `{name}`"), te.span))
             }
@@ -940,6 +950,10 @@ impl<'a> Checker<'a> {
                     )),
                 }
             }
+            // Transparent outside call binding (labels are peeled by
+            // call handling; reaching one here means a stray label,
+            // which call-site guards reject with a clear message).
+            ExprKind::NamedArg { expr, .. } => self.check_expr(expr, expected),
             ExprKind::Construct { kind, arg } => match kind {
                 CtorKind::Some => match expected {
                     Some(Type::Option(t)) => {
@@ -1063,6 +1077,15 @@ impl<'a> Checker<'a> {
                     let ct = self.check_expr(callee, None)?;
                     match ct {
                         Type::Function(params, ret) => {
+                            if let Some(label) = first_label(args) {
+                                return Err(terr(
+                                    format!(
+                                        "named arguments are not supported for function values (parameter `{}`)",
+                                        label.name
+                                    ),
+                                    label.span,
+                                ));
+                            }
                             expect_arity(e, "function value", args.len(), params.len())?;
                             for (arg, ty) in args.iter().zip(&params) {
                                 self.check_expr_to(arg, ty, "argument")?;
@@ -1070,6 +1093,15 @@ impl<'a> Checker<'a> {
                             Ok(*ret)
                         }
                         Type::Json => {
+                            if let Some(label) = first_label(args) {
+                                return Err(terr(
+                                    format!(
+                                        "named arguments are not supported here (parameter `{}`)",
+                                        label.name
+                                    ),
+                                    label.span,
+                                ));
+                            }
                             for a in args {
                                 self.check_expr(a, None)?;
                             }
@@ -1290,6 +1322,15 @@ impl<'a> Checker<'a> {
         if let Some(var_ty) = self.lookup(name).map(|v| v.ty.clone()) {
             return match var_ty {
                 Type::Function(params, ret) => {
+                    if let Some(label) = first_label(args) {
+                        return Err(terr(
+                            format!(
+                                "named arguments are not supported for function values (parameter `{}`)",
+                                label.name
+                            ),
+                            label.span,
+                        ));
+                    }
                     expect_arity(e, name, args.len(), params.len())?;
                     for (arg, ty) in args.iter().zip(&params) {
                         self.check_expr_to(arg, ty, "argument")?;
@@ -1305,6 +1346,23 @@ impl<'a> Checker<'a> {
 
         let overridden = SOFT_BUILTINS.contains(&name)
             && (self.info.functions.contains_key(name) || self.host.get(name).is_some());
+
+        // Labels are supported only for script-defined functions
+        // (handled further below); everywhere else they are an error
+        // with the label's own span.
+        if let Some(label) = first_label(args) {
+            let script_fn_ok = self.info.functions.contains_key(name)
+                && !(SOFT_BUILTINS.contains(&name) && !overridden);
+            if !script_fn_ok {
+                return Err(terr(
+                    format!(
+                        "named arguments are not supported for `{name}` (parameter `{}`)",
+                        label.name
+                    ),
+                    label.span,
+                ));
+            }
+        }
 
         match name {
             "abs" | "min" | "max" | "floor" | "ceil" | "round" | "sqrt" | "pow" | "sin" | "cos"
@@ -1442,26 +1500,97 @@ impl<'a> Checker<'a> {
         }
 
         if let Some(sig) = self.info.functions.get(name).cloned() {
-            let required = sig.required_params();
-            if args.len() < required || args.len() > sig.params.len() {
-                let want = if required == sig.params.len() {
-                    format!("{required}")
-                } else {
-                    format!("{required} to {}", sig.params.len())
+            if first_label(args).is_none() {
+                let required = sig.required_params();
+                if args.len() < required || args.len() > sig.params.len() {
+                    let want = if required == sig.params.len() {
+                        format!("{required}")
+                    } else {
+                        format!("{required} to {}", sig.params.len())
+                    };
+                    return Err(terr(
+                        format!("`{name}` expects {want} argument(s), got {}", args.len()),
+                        e.span,
+                    ));
+                }
+                for (arg, p) in args.iter().zip(&sig.params) {
+                    self.check_expr_to(arg, &p.ty, "argument")?;
+                }
+                return Ok(sig.ret);
+            }
+
+            // Named arguments: positional args fill the next unbound
+            // parameters in order; labels bind by parameter name.
+            // Unbound parameters must have defaults.
+            let mut order: Vec<Option<usize>> = vec![None; sig.params.len()];
+            let mut bound = vec![false; sig.params.len()];
+            let mut next_pos = 0usize;
+            for (ai, arg) in args.iter().enumerate() {
+                let (label, value) = peel_named(arg);
+                let pi = match label {
+                    Some(l) => match sig.params.iter().position(|p| p.name == l.name) {
+                        Some(pi) => pi,
+                        None => {
+                            return Err(terr(
+                                format!("`{name}` has no parameter `{}`", l.name),
+                                l.span,
+                            ))
+                        }
+                    },
+                    None => {
+                        while next_pos < sig.params.len() && bound[next_pos] {
+                            next_pos += 1;
+                        }
+                        if next_pos >= sig.params.len() {
+                            return Err(terr(
+                                format!(
+                                    "`{name}` expects at most {} argument(s), got {}",
+                                    sig.params.len(),
+                                    args.len()
+                                ),
+                                e.span,
+                            ));
+                        }
+                        next_pos
+                    }
                 };
-                return Err(terr(
-                    format!("`{name}` expects {want} argument(s), got {}", args.len()),
-                    e.span,
-                ));
+                if bound[pi] {
+                    let sp = label.map(|l| l.span).unwrap_or(arg.span);
+                    return Err(terr(
+                        format!(
+                            "argument `{}` given twice in call to `{name}`",
+                            sig.params[pi].name
+                        ),
+                        sp,
+                    ));
+                }
+                bound[pi] = true;
+                order[pi] = Some(ai);
+                self.check_expr_to(value, &sig.params[pi].ty, "argument")?;
             }
-            for (arg, p) in args.iter().zip(&sig.params) {
-                self.check_expr_to(arg, &p.ty, "argument")?;
+            for (pi, p) in sig.params.iter().enumerate() {
+                if !bound[pi] && !p.has_default {
+                    return Err(terr(
+                        format!("missing argument `{}` for `{name}`", p.name),
+                        e.span,
+                    ));
+                }
             }
+            self.info.call_orders.insert(expr_key(e), order);
             return Ok(sig.ret);
         }
 
         let host: &'a HostRegistry = self.host;
         if let Some(hf) = host.get(name) {
+            if let Some(label) = first_label(args) {
+                return Err(terr(
+                    format!(
+                        "host function `{name}` does not accept named arguments (parameter `{}`)",
+                        label.name
+                    ),
+                    label.span,
+                ));
+            }
             expect_arity(e, name, args.len(), hf.params.len())?;
             for (arg, ty) in args.iter().zip(&hf.params) {
                 self.check_expr_to(arg, ty, "argument")?;
@@ -1793,6 +1922,15 @@ impl<'a> Checker<'a> {
         name: &str,
         args: &[Expr],
     ) -> Result<Type> {
+        if let Some(label) = first_label(args) {
+            return Err(terr(
+                format!(
+                    "methods do not accept named arguments (parameter `{}`)",
+                    label.name
+                ),
+                label.span,
+            ));
+        }
         let tt = self.check_expr(target, None)?;
         match &tt {
             Type::Vec(elem) => {
@@ -2002,6 +2140,22 @@ fn expect_arity(e: &Expr, what: &str, got: usize, want: usize) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// First `label:` of a call's arguments, if any.
+fn first_label(args: &[Expr]) -> Option<&Ident> {
+    args.iter().find_map(|a| match &a.kind {
+        ExprKind::NamedArg { label, .. } => Some(label),
+        _ => None,
+    })
+}
+
+/// Split a call argument into its optional label and value expression.
+fn peel_named(arg: &Expr) -> (Option<&Ident>, &Expr) {
+    match &arg.kind {
+        ExprKind::NamedArg { label, expr } => (Some(label), expr),
+        _ => (None, arg),
+    }
 }
 
 fn contains_void(t: &Type) -> bool {

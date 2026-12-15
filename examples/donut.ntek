@@ -1,0 +1,134 @@
+#!/usr/bin/env ntek --unlimited
+// The rotating 3D donut, terminal edition — a port of the classic
+// fixed-point C donut: an 80x22 character grid, z-buffered, shaded
+// ".",-~:;=!*#$@". Needs a `terminal`-feature build:
+//   cargo build --release --features terminal --bin ntek
+//   ./target/release/ntek run examples/donut.ntek
+// Q/Esc/Ctrl-C quits.
+//
+// CPU notes: the torus points and normals are precomputed once,
+// the cell/depth buffers are reused across frames (only touched
+// cells reset), and the frame tick is 50ms — this keeps the
+// interpreter comfortably below one busy core.
+
+const W: int = 80;
+const H: int = 22;
+const NT: int = 64;
+const NP: int = 72;
+const SHADES: str = ".,-~:;=!*#$@";
+
+fn run(): result<str, str> {
+    term_enter()?;
+
+    // Precompute the torus points and their normals once: six flat
+    // tables indexed by ti * NP + pi (theta around the tube, phi
+    // around the ring).
+    let pxs: vec<float> = [];
+    let pys: vec<float> = [];
+    let pzs: vec<float> = [];
+    let nxs: vec<float> = [];
+    let nys: vec<float> = [];
+    let nzs: vec<float> = [];
+    for ti in 0..NT {
+        let ta: float = float(ti) * 6.28318 / float(NT);
+        let ct: float = cos(ta);
+        let st: float = sin(ta);
+        for pi in 0..NP {
+            let pa: float = float(pi) * 6.28318 / float(NP);
+            let cp: float = cos(pa);
+            let sp: float = sin(pa);
+            let ring: float = 2.0 + ct;
+            pxs.push(ring * cp);
+            pys.push(ring * sp);
+            pzs.push(st);
+            nxs.push(ct * cp);
+            nys.push(ct * sp);
+            nzs.push(st);
+        }
+    }
+
+    // Reused frame buffers, reset via the touched list each frame.
+    let cells: vec<str> = [];
+    let depth: vec<float> = [];
+    for i in 0..(W * H) {
+        cells.push(" ");
+        depth.push(-100.0);
+    }
+
+    let a_ang: float = 0.0;
+    let b_ang: float = 0.0;
+    let done: bool = false;
+
+    while !done {
+        let sa: float = sin(a_ang);
+        let ca: float = cos(a_ang);
+        let sb: float = sin(b_ang);
+        let cb: float = cos(b_ang);
+
+        let touched: vec<int> = [];
+        for idx in 0..(NT * NP) {
+            let x: float = pxs[idx];
+            let y: float = pys[idx];
+            let z: float = pzs[idx];
+
+            // Rotate around the x-axis by A, then the z-axis by B.
+            let y1: float = y * ca - z * sa;
+            let z1: float = y * sa + z * ca;
+            let x2: float = x * cb - y1 * sb;
+            let y2: float = x * sb + y1 * cb;
+
+            let d: float = 1.0 / (z1 + 5.0);
+            let sx: int = int(40.0 + 36.0 * d * x2);
+            let sy: int = int(11.0 + 17.0 * d * y2);
+            if sx >= 0 && sx < W && sy >= 0 && sy < H {
+                let o: int = sy * W + sx;
+                if z1 > depth[o] {
+                    if depth[o] == -100.0 {
+                        touched.push(o);
+                    }
+                    depth[o] = z1;
+                    // Normal z-component after the same rotations
+                    // picks the shade ramp index.
+                    let ny1: float = nys[idx] * ca - nzs[idx] * sa;
+                    let nz1: float = nys[idx] * sa + nzs[idx] * ca;
+                    let si: int = int((nz1 + 1.0) * 5.5);
+                    let si2: int = si < 0 ? 0 : si > 10 ? 10 : si;
+                    cells[o] = SHADES.slice(si2, si2 + 1);
+                }
+            }
+        }
+
+        let frame: str = "";
+        for y in 0..H {
+            let row: str = "";
+            for x in 0..W {
+                row += cells[y * W + x];
+            }
+            if y > 0 {
+                frame += "\r\n";
+            }
+            frame += row;
+        }
+        term_at(0, 0, frame);
+
+        for o in touched {
+            cells[o] = " ";
+            depth[o] = -100.0;
+        }
+
+        a_ang += 0.09;
+        b_ang += 0.045;
+
+        let k: option<str> = key_in(50);
+        if let some(key) = k {
+            if key == "q" || key == "esc" || key == "ctrl-c" {
+                done = true;
+            }
+        }
+    }
+
+    term_leave()?;
+    return ok("bye");
+}
+
+print(run());

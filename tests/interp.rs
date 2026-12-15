@@ -844,6 +844,67 @@ fn host_abort_handle_cancels_long_running_eval() {
 }
 
 #[test]
+fn named_arguments_bind_by_name() {
+    // Fully labeled, any order.
+    let (v, _) = run(
+        "fn f(a: int, b: int, c: int = 100): int { return a * 1000 + b * 10 + c; } return f(c: 3, b: 2, a: 1);",
+    )
+    .unwrap();
+    assert_eq!(v, Value::Int(1023));
+
+    // Positional fills the next unbound slot; defaulted middle skipped.
+    let (v, _) = run(
+        "fn f(a: int, b: int = 10, c: int = 100): int { return a + b + c; } return f(1, c: 3);",
+    )
+    .unwrap();
+    assert_eq!(v, Value::Int(14));
+
+    // Named first, positional afterwards fills the first unbound slot.
+    let (v, _) = run(
+        "fn f(a: int, b: int = 10, c: int = 100): int { return a * 100 + b * 10 + c; } return f(c: 3, 1);",
+    )
+    .unwrap();
+    assert_eq!(v, Value::Int(203));
+
+    // Unknown label / duplicate / missing-required are clear errors.
+    let e = run("fn f(a: int): int { return a; } return f(z: 1);").unwrap_err();
+    assert!(e.message.contains("has no parameter `z`"), "{e}");
+    let e = run("fn f(a: int, b: int): int { return a; } return f(1, a: 2);").unwrap_err();
+    assert!(e.message.contains("given twice"), "{e}");
+    let e = run("fn f(a: int, b: int): int { return a; } return f(a: 1);").unwrap_err();
+    assert!(e.message.contains("missing argument `b`"), "{e}");
+
+    // Values are type-checked against the *bound* parameter.
+    let e = run("fn f(a: int, b: str): int { return a; } return f(b: 1, a: 2);").unwrap_err();
+    assert!(e.message.contains("`str`"), "{e}");
+
+    // Host functions, builtins, methods, and function values reject
+    // labels in this version (only script-defined functions bind them).
+    let setup = |e: &mut Engine| {
+        e.register_fn("hosty", |x: i64| x);
+    };
+    let e = run_with("return hosty(x: 1);", setup).unwrap_err();
+    assert!(e.message.contains("named arguments are not supported"), "{e}");
+    let e = run("return abs(x: 1);").unwrap_err();
+    assert!(e.message.contains("not supported"), "{e}");
+    let e = run("return \"hi\".to_upper(x: 1);").unwrap_err();
+    assert!(e.message.contains("methods do not accept named arguments"), "{e}");
+    let e = run("let f: fn(int) -> int = |x| x; return f(x: 1);").unwrap_err();
+    assert!(e.message.contains("function values"), "{e}");
+}
+
+#[test]
+fn fmt_is_an_alias_for_format() {
+    let (v, _) = run("return fmt(\"x={}\", 42);").unwrap();
+    assert_eq!(v, Value::Str("x=42".into()));
+    let (v, _) = run("return fmt(`v=${1 + 2}`);").unwrap();
+    assert_eq!(v, Value::Str("v=3".into()));
+    // `fmt` is a built-in name: user code may not redefine it.
+    let e = run("fn fmt(x: int): int { return x; }").unwrap_err();
+    assert!(e.message.contains("conflicts"), "{e}");
+}
+
+#[test]
 fn trig_builtins() {
     let (v, _) = run("return sin(0.0) == 0.0 && cos(0.0) == 1.0;").unwrap();
     assert_eq!(v, Value::Bool(true));

@@ -60,6 +60,10 @@ const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
         "`format(\"text {x} {}\", value): str` builds a string like `print` but returns it.",
     ),
     (
+        "fmt",
+        "`fmt(...)` short alias of `format(...)`.",
+    ),
+    (
         "typeof",
         "`typeof(value)` the type of a value; compare it with `int`, `float`, `bool`, `str`.",
     ),
@@ -982,7 +986,9 @@ impl Server {
         };
 
         let mut blocks: Vec<String> = Vec::new();
-        if let Some(d) = declarations(text).iter().find(|d| d.name == word) {
+        if let Some(detail) = local_hover(text, offset) {
+            blocks.push(code_block(&detail));
+        } else if let Some(d) = declarations(text).iter().find(|d| d.name == word) {
             blocks.push(code_block(&d.detail));
         } else if let Some(h) = self.host.iter().find(|h| h.name == word) {
             blocks.push(code_block(&h.signature()));
@@ -1017,6 +1023,14 @@ impl Server {
                 ("range", range(text, start, end)),
             ]);
         }
+        // 1b) Enum variants (`Color::Red`) and schema fields (`p.name`)
+        //     declared in this file.
+        if let Some((start, end)) = member_definition(text, offset) {
+            return Value::json_object([
+                ("uri", s(&uri)),
+                ("range", range(text, start, end)),
+            ]);
+        }
         // 2) Same-file top-level declarations (also the fallback when the
         //    document does not parse).
         if let Some(d) = declarations(text).iter().find(|d| d.name == word) {
@@ -1029,8 +1043,9 @@ impl Server {
         //    file — the same way `compile_at` loads them.
         if let Some(path) = uri_to_path(&uri) {
             let mut visited = Vec::new();
+            let member = member_target_at(text, offset);
             if let Some((file_uri, file_text, start, end)) =
-                self.definition_in_imports(&path, text, &word, &mut visited)
+                self.definition_in_imports(&path, text, &word, &mut visited, &member)
             {
                 return Value::json_object([
                     ("uri", s(&file_uri)),
@@ -1047,6 +1062,7 @@ impl Server {
         from_text: &str,
         word: &str,
         visited: &mut Vec<PathBuf>,
+        member: &Option<MemberTarget>,
     ) -> Option<(String, String, usize, usize)> {
         for module in imports_of(from_text) {
             for path in module_candidates(from_file, &module) {
@@ -1066,7 +1082,20 @@ impl Server {
                 if let Some(d) = declarations(&text).iter().find(|d| d.name == word) {
                     return Some((uri, text, d.name_start, d.name_end));
                 }
-                if let Some(found) = self.definition_in_imports(&path, &text, word, visited) {
+                if let Some((start, end)) = match member {
+                    Some(MemberTarget::Variant(en, var)) => {
+                        find_enum_variant(&tokens_of(&text), en, var)
+                    }
+                    Some(MemberTarget::Field(ty, field)) => {
+                        find_schema_field(&tokens_of(&text), ty, field)
+                    }
+                    None => None,
+                } {
+                    return Some((uri, text, start, end));
+                }
+                if let Some(found) =
+                    self.definition_in_imports(&path, &text, word, visited, member)
+                {
                     return Some(found);
                 }
             }
@@ -1151,45 +1180,211 @@ impl Server {
 /// (name start/end) via the AST: parameters, locals, pattern bindings,
 /// lambda parameters, and top-level names (seeded from `declarations`).
 fn local_definition(text: &str, offset: usize) -> Option<(usize, usize)> {
+    run_search(text, offset).found
+}
+
+/// Hover detail for a local/parameter binding at `offset` (its
+/// declaration text, e.g. `count: int` or `let total: int`).
+fn local_hover(text: &str, offset: usize) -> Option<String> {
+    run_search(text, offset).hover
+}
+
+/// What a `Type::Variant` / `value.field` cursor is pointing at.
+enum MemberTarget {
+    /// (enum type name, variant name)
+    Variant(String, String),
+    /// (schema type name, field name)
+    Field(String, String),
+}
+
+/// The member name under `offset` in context: the variant of
+/// `Color::Red`, or the field of `p.name` where `p`'s declared type
+/// is a schema name (from a `let` annotation or a parameter).
+fn member_target_at(text: &str, offset: usize) -> Option<MemberTarget> {
+    let tokens = tokens_of(text);
+    let idx = tokens
+        .iter()
+        .position(|t| t.span.start <= offset && offset < t.span.end)?;
+    let TokenKind::Ident(member) = &tokens[idx].kind else {
+        return None;
+    };
+    if idx >= 2 && matches!(tokens[idx - 1].kind, TokenKind::ColonColon) {
+        if let TokenKind::Ident(ty) = &tokens[idx - 2].kind {
+            return Some(MemberTarget::Variant(ty.clone(), member.clone()));
+        }
+    }
+    if idx >= 2 && matches!(tokens[idx - 1].kind, TokenKind::Dot) {
+        if let TokenKind::Ident(target) = &tokens[idx - 2].kind {
+            if let Some(ty) = declared_type_of(&tokens, target) {
+                return Some(MemberTarget::Field(ty, member.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// The plain type name a variable/parameter was annotated with,
+/// found lexically (`let x: Person`, `fn f(p: Person)`, `|p: Person|`).
+fn declared_type_of(tokens: &[Token], var: &str) -> Option<String> {
+    for w in 0..tokens.len() {
+        if matches!(tokens[w].kind, TokenKind::Let | TokenKind::Const)
+            && matches!(tokens.get(w + 1).map(|t| &t.kind), Some(TokenKind::Ident(n)) if n == var)
+            && matches!(tokens.get(w + 2).map(|t| &t.kind), Some(TokenKind::Colon))
+        {
+            if let Some(TokenKind::Ident(ty)) = tokens.get(w + 3).map(|t| &t.kind) {
+                return Some(ty.clone());
+            }
+        }
+    }
+    for w in 1..tokens.len() {
+        if matches!(&tokens[w].kind, TokenKind::Ident(n) if n == var)
+            && matches!(
+                tokens[w - 1].kind,
+                TokenKind::LParen | TokenKind::Comma | TokenKind::Pipe
+            )
+            && matches!(tokens.get(w + 1).map(|t| &t.kind), Some(TokenKind::Colon))
+        {
+            if let Some(TokenKind::Ident(ty)) = tokens.get(w + 2).map(|t| &t.kind) {
+                return Some(ty.clone());
+            }
+        }
+    }
+    None
+}
+
+fn find_enum_variant(tokens: &[Token], enum_name: &str, variant: &str) -> Option<(usize, usize)> {
+    for i in 0..tokens.len() {
+        if matches!(tokens[i].kind, TokenKind::Enum)
+            && matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Ident(n)) if n == enum_name)
+        {
+            let open = (i + 2..tokens.len()).find(|&j| matches!(tokens[j].kind, TokenKind::LBrace))?;
+            let close = matching_brace(tokens, open)?;
+            let mut depth = 0i32;
+            for t in &tokens[open..=close] {
+                match &t.kind {
+                    TokenKind::LBrace => depth += 1,
+                    TokenKind::RBrace => depth -= 1,
+                    TokenKind::Ident(n) if depth == 1 && n == variant => {
+                        return Some((t.span.start, t.span.end));
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn find_schema_field(tokens: &[Token], type_name: &str, field: &str) -> Option<(usize, usize)> {
+    for i in 0..tokens.len() {
+        if matches!(tokens[i].kind, TokenKind::Json)
+            && matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Ident(n)) if n == type_name)
+            && matches!(tokens.get(i + 2).map(|t| &t.kind), Some(TokenKind::Eq))
+        {
+            let open = (i + 3..tokens.len()).find(|&j| matches!(tokens[j].kind, TokenKind::LBrace))?;
+            let close = matching_brace(tokens, open)?;
+            let mut depth = 0i32;
+            for j in open..=close {
+                match &tokens[j].kind {
+                    TokenKind::LBrace => depth += 1,
+                    TokenKind::RBrace => depth -= 1,
+                    TokenKind::Ident(n) if depth == 1 && n == field
+                        && matches!(tokens.get(j + 1).map(|t| &t.kind), Some(TokenKind::Colon)) => {
+                        return Some((tokens[j].span.start, tokens[j].span.end));
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Same-file definition for an enum variant or schema field under
+/// `offset` (see [`member_target_at`]).
+fn member_definition(text: &str, offset: usize) -> Option<(usize, usize)> {
+    let target = member_target_at(text, offset)?;
+    let tokens = tokens_of(text);
+    match &target {
+        MemberTarget::Variant(en, var) => find_enum_variant(&tokens, en, var),
+        MemberTarget::Field(ty, field) => find_schema_field(&tokens, ty, field),
+    }
+}
+
+fn run_search(text: &str, offset: usize) -> DefSearch<'_> {
     // `tokens_of` yields an empty vec on lex errors; the parser requires
     // an `Eof`-terminated stream, so bail out to the textual fallbacks.
     let tokens = tokens_of(text);
     if !matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Eof)) {
-        return None;
+        return DefSearch {
+            text,
+            target: offset,
+            scopes: vec![HashMap::new()],
+            found: None,
+            hover: None,
+        };
     }
-    let program = Parser::new(tokens).parse_program().ok()?;
-    let root: HashMap<String, (usize, usize)> = declarations(text)
+    let Ok(program) = Parser::new(tokens).parse_program() else {
+        return DefSearch {
+            text,
+            target: offset,
+            scopes: vec![HashMap::new()],
+            found: None,
+            hover: None,
+        };
+    };
+    let root: HashMap<String, (usize, usize, String)> = declarations(text)
         .iter()
-        .map(|d| (d.name.clone(), (d.name_start, d.name_end)))
+        .map(|d| {
+            (
+                d.name.clone(),
+                (d.name_start, d.name_end, d.detail.clone()),
+            )
+        })
         .collect();
     let mut search = DefSearch {
+        text,
         target: offset,
         scopes: vec![root],
         found: None,
+        hover: None,
     };
     search.visit_stmts(&program.items);
-    search.found
+    search
 }
 
-struct DefSearch {
+struct DefSearch<'a> {
+    text: &'a str,
     target: usize,
-    scopes: Vec<HashMap<String, (usize, usize)>>,
+    /// Scopes mapping names to (name span, hover detail).
+    scopes: Vec<HashMap<String, (usize, usize, String)>>,
     found: Option<(usize, usize)>,
+    hover: Option<String>,
 }
 
-impl DefSearch {
+impl DefSearch<'_> {
     fn contains(&self, start: usize, end: usize) -> bool {
         start <= self.target && self.target < end
     }
 
-    fn lookup(&self, name: &str) -> Option<(usize, usize)> {
-        self.scopes.iter().rev().find_map(|s| s.get(name).copied())
+    fn lookup(&self, name: &str) -> Option<(usize, usize, String)> {
+        self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
     }
 
-    fn bind(&mut self, name: &str, span: (usize, usize)) {
+    fn bind(&mut self, name: &str, span: (usize, usize), detail: String) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), span);
+            scope.insert(name.to_string(), (span.0, span.1, detail));
         }
+    }
+
+    fn param_detail(&self, name_start: usize, ty_end: usize) -> String {
+        self.text
+            .get(name_start..ty_end)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
     }
 
     fn visit_stmts(&mut self, stmts: &[Stmt]) {
@@ -1211,22 +1406,45 @@ impl DefSearch {
         match &stmt.kind {
             StmtKind::Var(v) => {
                 self.visit_expr(&v.init);
+                let detail_end = v
+                    .ty
+                    .as_ref()
+                    .map(|t| t.span.end)
+                    .unwrap_or(v.name.span.end);
+                let detail = self
+                    .text
+                    .get(stmt.span.start..detail_end)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
                 if self.found.is_none()
                     && self.contains(v.name.span.start, v.name.span.end)
                 {
                     self.found = Some((v.name.span.start, v.name.span.end));
+                    self.hover = Some(detail);
                     return;
                 }
-                self.bind(&v.name.name, (v.name.span.start, v.name.span.end));
+                self.bind(&v.name.name, (v.name.span.start, v.name.span.end), detail);
             }
             StmtKind::Fn(f) => {
                 if self.contains(f.name.span.start, f.name.span.end) {
                     self.found = Some((f.name.span.start, f.name.span.end));
+                    self.hover = self.lookup(&f.name.name).map(|(_, _, d)| d);
                     return;
                 }
                 self.scopes.push(HashMap::new());
                 for p in &f.params {
-                    self.bind(&p.name.name, (p.name.span.start, p.name.span.end));
+                    let detail = self.param_detail(p.name.span.start, p.ty.span.end);
+                    if self.contains(p.name.span.start, p.name.span.end) {
+                        self.found = Some((p.name.span.start, p.name.span.end));
+                        self.hover = Some(detail);
+                        return;
+                    }
+                    self.bind(
+                        &p.name.name,
+                        (p.name.span.start, p.name.span.end),
+                        detail,
+                    );
                 }
                 self.visit_block(&f.body);
                 self.scopes.pop();
@@ -1242,7 +1460,12 @@ impl DefSearch {
                 self.visit_expr(&range.start);
                 self.visit_expr(&range.end);
                 self.scopes.push(HashMap::new());
-                self.bind(&var.name, (var.span.start, var.span.end));
+                if self.contains(var.span.start, var.span.end) {
+                    self.found = Some((var.span.start, var.span.end));
+                    self.hover = Some(var.name.clone());
+                    return;
+                }
+                self.bind(&var.name, (var.span.start, var.span.end), var.name.clone());
                 self.visit_block(body);
                 self.scopes.pop();
             }
@@ -1250,7 +1473,12 @@ impl DefSearch {
                 self.visit_expr(iter);
                 self.scopes.push(HashMap::new());
                 for var in vars {
-                    self.bind(&var.name, (var.span.start, var.span.end));
+                    if self.contains(var.span.start, var.span.end) {
+                        self.found = Some((var.span.start, var.span.end));
+                        self.hover = Some(var.name.clone());
+                        return;
+                    }
+                    self.bind(&var.name, (var.span.start, var.span.end), var.name.clone());
                 }
                 self.visit_block(body);
                 self.scopes.pop();
@@ -1312,8 +1540,13 @@ impl DefSearch {
         };
         if self.found.is_none() && self.contains(id.span.start, id.span.end) {
             self.found = Some((id.span.start, id.span.end));
+            self.hover = Some(id.name.clone());
         }
-        self.bind(&id.name, (id.span.start, id.span.end));
+        self.bind(
+            &id.name,
+            (id.span.start, id.span.end),
+            id.name.clone(),
+        );
     }
 
     fn collect_pattern(&mut self, pat: &Pat) {
@@ -1321,8 +1554,9 @@ impl DefSearch {
             PatKind::Ident(name) => {
                 if self.found.is_none() && self.contains(pat.span.start, pat.span.end) {
                     self.found = Some((pat.span.start, pat.span.end));
+                    self.hover = Some(name.clone());
                 }
-                self.bind(name, (pat.span.start, pat.span.end));
+                self.bind(name, (pat.span.start, pat.span.end), name.clone());
             }
             PatKind::Some(inner) | PatKind::Ok(inner) | PatKind::Err(inner) => {
                 self.collect_pattern(inner)
@@ -1343,19 +1577,30 @@ impl DefSearch {
         match &e.kind {
             ExprKind::Ident(name) => {
                 if self.contains(e.span.start, e.span.end) {
-                    self.found = self.lookup(name);
+                    if let Some((start, end, detail)) = self.lookup(name) {
+                        self.found = Some((start, end));
+                        self.hover = Some(detail);
+                    }
                 }
             }
             ExprKind::Lambda { params, body } => {
                 for p in params {
                     if self.contains(p.name.span.start, p.name.span.end) {
                         self.found = Some((p.name.span.start, p.name.span.end));
+                        let ty_end = p.ty.as_ref().map(|t| t.span.end).unwrap_or(p.name.span.end);
+                        self.hover = Some(self.param_detail(p.name.span.start, ty_end));
                         return;
                     }
                 }
                 self.scopes.push(HashMap::new());
                 for p in params {
-                    self.bind(&p.name.name, (p.name.span.start, p.name.span.end));
+                    let ty_end = p.ty.as_ref().map(|t| t.span.end).unwrap_or(p.name.span.end);
+                    let detail = self.param_detail(p.name.span.start, ty_end);
+                    self.bind(
+                        &p.name.name,
+                        (p.name.span.start, p.name.span.end),
+                        detail,
+                    );
                 }
                 match body {
                     LambdaBody::Expr(inner) => self.visit_expr(inner),
@@ -1363,6 +1608,8 @@ impl DefSearch {
                 }
                 self.scopes.pop();
             }
+            // Labels are not variable references; visit only the value.
+            ExprKind::NamedArg { expr, .. } => self.visit_expr(expr),
             ExprKind::Call { callee, args } => {
                 self.visit_expr(callee);
                 for a in args {

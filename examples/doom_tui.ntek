@@ -155,7 +155,7 @@ fn run(): result<str, str> {
         }
         dirty = was_flash;
 
-        let k: option<str> = key_in(45);
+        let k: option<str> = key_in(60);
         if let some(key) = k {
             dirty = true;
             let dx: float = cos(pa);

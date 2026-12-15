@@ -728,6 +728,17 @@ do_stuff();
 Functions are statically checked against their declared parameter and
 return types.
 
+Any argument may be labeled with its parameter name
+(`move_to(y: 200, x: 10)`). Positional arguments fill the next
+unbound parameters in declaration order; labeled arguments bind by
+name in any order, and each argument is type-checked against the
+parameter it binds to. Unknown labels, duplicate bindings, and
+missing required parameters are type errors; unbound parameters
+with defaults take their defaults (so a defaulted middle parameter
+can be skipped). Labels are supported for script-defined functions
+only — host functions, built-ins, methods, and function values
+reject them (host registrations carry no parameter names).
+
 `fn`, `json`, and `enum` declarations are only allowed at the top
 level. Functions may be called before their declaration appears
 (forward references) and may recurse; call depth is bounded by the
@@ -846,7 +857,8 @@ let s = format("{name} is {n}");   // like print, but returns the string
 - `print(value)` with a single non-literal argument prints it
   unchanged, so text held in a variable is never re-interpreted as a
   template: `let s = "100% {not a placeholder}"; print(s);` prints
-  `s` verbatim. `format` requires a string literal first argument.
+  `s` verbatim. `format` requires a string literal first argument
+  (`fmt` is an accepted alias spelling of `format` everywhere).
 - Backtick template strings (Section 8.2) may span lines and
   interpolate `${expr}` directly, which makes them good templates for
   JSON or code (braces need no escaping), e.g.
@@ -1111,6 +1123,15 @@ The host API (`Engine`) supports:
   (sticky until `reset()`; per-engine, so a shared engine's
   concurrent runs cancel together; a host function blocked in its
   own work is not interrupted mid-call).
+- Declaring opaque host-defined types (`register_host_type`) that
+  scripts use nominally in annotations (`let w: Window = ...`).
+  Values cross via `Value::host(name, rust_value)` /
+  `downcast_host`; the host type implements `Typed` (returning
+  `Type::Host(name)`), `IntoValue`, and `FromValue`. Host values
+  have no fields, methods, or operators (applying one is a type
+  error), compare by identity, print as `<Name>`, and cannot be
+  serialized to JSON. Registering a duplicate/invalid name panics
+  (a host programming error).
 - Receiving structured lex/parse/type/runtime errors (`ntek::Error`).
 
 Host functions MUST declare their parameter and return types (inferred

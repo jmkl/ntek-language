@@ -9,7 +9,6 @@ features implicitly.
 ## Language (spec §18 candidates)
 
 - [ ] Variadic function parameters (`...args`).
-- [ ] Named function arguments.
 - [ ] Interpolation inside plain `"..."`/`'...'` strings (backticks and
       `format` literals cover most cases; low priority).
 - [ ] C-style `for` loops (range/for-each cover most cases).
@@ -37,18 +36,6 @@ features implicitly.
       `examples/doom_tui.ntek`); windowed graphics is explicitly
       *not* core purpose; host-opt-in only, if ever.
 
-## LSP / editor
-
-- [ ] Go-to-definition for enum variants (`Color::Red` → the enum
-      declaration) and schema fields; locals/top-level/imports work.
-- [ ] Hover for local variables and parameters (signatures and
-      builtins have hover today).
-- [ ] Zed: rebuild/reinstall the dev extension so highlighting covers
-      lambdas, `?`, and `break`/`continue` (grammar committed in
-      tree-sitter-ntek `15c9a79`; installed copy lags).
-- [ ] Keep the installed `ntek-lsp` binary fresh after feature
-      batches (`cargo install --path . --bin ntek-lsp --force`).
-
 ## Embedding
 
 - [ ] Async host functions (awaiting host futures from scripts) —
@@ -64,6 +51,14 @@ features implicitly.
 
 ## Recently completed
 
+- [x] Host-defined opaque types (`register_host_type`, `Type::Host`,
+      `Value::host`/downcast) - §15
+- [x] LSP: enum-variant + schema-field go-to-definition (incl.
+      imports), hover for locals/parameters; Zed/helix extension
+      files regenerated (in sync at tree-sitter `a175a50`); installed
+      `ntek-lsp` refreshed (`--features terminal`)
+- [x] Named function arguments (script-defined functions) and the
+      `fmt` alias for `format` - §10.5, §11.1
 - [x] `exec_with` options (stdin/cwd/env), `path_*` helpers + `glob`,
       ISO date helpers (`now_iso`/`format_iso`/`parse_iso`), and host
       cancellation via `Engine::abort_handle()` - §11.5, §15

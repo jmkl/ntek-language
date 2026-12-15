@@ -5,7 +5,7 @@
 //! `FromValue + Typed` / `IntoValue + Typed`. The script type signature is
 //! derived from the Rust types, so the type checker can validate calls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::convert::{FromValue, IntoValue, Typed};
@@ -40,11 +40,35 @@ impl HostFunction {
 #[derive(Clone, Default)]
 pub struct HostRegistry {
     functions: HashMap<String, HostFunction>,
+    /// Names of opaque host-defined types (see `Engine::register_host_type`).
+    types: HashSet<String>,
 }
 
 impl HostRegistry {
     pub fn insert(&mut self, func: HostFunction) {
         self.functions.insert(func.name.clone(), func);
+    }
+
+    /// Declare an opaque host-defined type name. Panics on an invalid
+    /// or duplicate name (a host programming error, like a duplicate
+    /// function registration).
+    pub fn register_type(&mut self, name: &str) {
+        assert!(
+            is_valid_host_type_name(name),
+            "invalid host type name `{name}` (want an identifier that is not a built-in type)"
+        );
+        assert!(
+            self.types.insert(name.to_string()),
+            "host type `{name}` is already registered"
+        );
+    }
+
+    pub fn is_host_type(&self, name: &str) -> bool {
+        self.types.contains(name)
+    }
+
+    pub fn type_names(&self) -> impl Iterator<Item = &String> {
+        self.types.iter()
     }
 
     pub fn get(&self, name: &str) -> Option<&HostFunction> {
@@ -54,6 +78,22 @@ impl HostRegistry {
     pub fn iter(&self) -> impl Iterator<Item = &HostFunction> {
         self.functions.values()
     }
+}
+
+fn is_valid_host_type_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    !matches!(
+        name,
+        "int" | "float" | "bool" | "str" | "void" | "json" | "vec" | "option" | "result" | "fn"
+            | "type"
+    )
 }
 
 /// Implemented for Rust callables that can be exposed to scripts.

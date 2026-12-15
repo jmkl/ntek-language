@@ -131,9 +131,6 @@ impl<'a> Interpreter<'a> {
 
     /// Count one unit of work; fails when the step or time budget is spent.
     fn tick(&mut self, span: Span) -> Result<()> {
-        if self.abort.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(Error::runtime("cancelled by host", Some(span)));
-        }
         self.steps += 1;
         if let Some(max) = self.limits.max_steps {
             if self.steps > max {
@@ -143,7 +140,13 @@ impl<'a> Interpreter<'a> {
                 ));
             }
         }
-        if self.steps % 1024 == 0 {
+        // Abort is sampled every 1024 steps (and on the first tick, so
+        // even tiny scripts observe a sticky abort flag); the atomic
+        // load stays off the per-step hot path.
+        if self.steps % 1024 == 0 || self.steps == 1 {
+            if self.abort.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Error::runtime("cancelled by host", Some(span)));
+            }
             if let (Some(limit), Some(started)) = (self.limits.max_duration, self.started) {
                 if started.elapsed() > limit {
                     return Err(Error::runtime(
@@ -659,6 +662,9 @@ impl<'a> Interpreter<'a> {
                     self.call_fn_value(&callee_v, argv, e.span)
                 }
             },
+            // Labels are consumed by call handling before evaluation;
+            // reaching one here just evaluates the value.
+            ExprKind::NamedArg { expr, .. } => self.eval_expr(expr),
             ExprKind::Construct { kind, arg } => {
                 let v = self.eval_expr(arg)?;
                 Ok(match kind {
@@ -980,7 +986,18 @@ impl<'a> Interpreter<'a> {
         }
 
         if let Some(decl) = self.fns.get(name).copied() {
-            return self.call_user(decl, values, Some(e.span));
+            // Named-argument calls carry a checker-recorded binding
+            // (parameter index -> source argument index); reorder the
+            // source-order values into parameter order, leaving
+            // unbound slots for default filling in run_fn_inner.
+            let aligned = match self.script.info.call_orders.get(&expr_key(e)) {
+                Some(order) => order
+                    .iter()
+                    .map(|slot| slot.map(|ai| values[ai].clone()))
+                    .collect::<Vec<_>>(),
+                None => values.into_iter().map(Some).collect(),
+            };
+            return self.call_user_aligned(decl, aligned, Some(e.span));
         }
         let host: &'a HostRegistry = self.host;
         if let Some(f) = host.get(name) {
@@ -1281,6 +1298,10 @@ impl<'a> Interpreter<'a> {
     }
 
     fn call_user(&mut self, decl: &FnDecl, args: Vec<Value>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
+        self.call_user_aligned(decl, args.into_iter().map(Some).collect(), span)
+    }
+
+    fn call_user_aligned(&mut self, decl: &FnDecl, args: Vec<Option<Value>>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
         if self.depth >= self.limits.max_call_depth {
             return Err(Error::runtime(
                 format!(
@@ -1303,7 +1324,7 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn run_fn(&mut self, decl: &FnDecl, args: Vec<Value>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
+    fn run_fn(&mut self, decl: &FnDecl, args: Vec<Option<Value>>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
         let ret = self
             .script
             .info
@@ -1321,15 +1342,16 @@ impl<'a> Interpreter<'a> {
         result
     }
 
-    fn run_fn_inner(&mut self, decl: &FnDecl, args: Vec<Value>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
+    fn run_fn_inner(&mut self, decl: &FnDecl, args: Vec<Option<Value>>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
         // Defaults are evaluated now (call time), before any parameter is
-        // visible, so they only see globals.
+        // visible, so they only see globals. `None` slots are unbound
+        // parameters (named-argument calls may skip defaulted ones).
         let mut supplied = args.into_iter();
         let mut bound = Vec::with_capacity(decl.params.len());
         for p in &decl.params {
             let v = match supplied.next() {
-                Some(v) => v,
-                None => match &p.default {
+                Some(Some(v)) => v,
+                _ => match &p.default {
                     Some(d) => self.eval_expr(d)?,
                     None => {
                         return Err(Error::runtime(

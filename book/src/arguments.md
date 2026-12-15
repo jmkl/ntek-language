@@ -67,9 +67,11 @@ milliseconds for a key, giving e.g. `"w"`, `"up"`, `"enter"`,
 with Enter (`option<vec<str>>`); q/Esc cancels to `none`. Always
 call `term_leave()` before exiting, on every path. Runnable
 examples use this: `examples/menu.ntek` (single- and multi-select
-menus), `examples/snake.ntek` (real-time Snake), and
+menus), `examples/snake.ntek` (real-time Snake),
 `examples/doom_tui.ntek` (a raycast maze drawn with block
-characters). Games loop forever by design, so the example scripts
+characters), `examples/life.ntek` (Conway's Game of Life,
+evolving full-screen in block characters), and
+`examples/donut.ntek` (the classic rotating 3D donut). Games loop forever by design, so the example scripts
 carry `--unlimited` on their shebang line
 (`#!/usr/bin/env ntek --unlimited`) to raise the interpreter's
 step limit — ntek reads that line itself, so it works through the

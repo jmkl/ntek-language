@@ -12,7 +12,7 @@ use std::sync::Arc;
 use crate::ast::LambdaBody;
 use crate::types::Type;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum Value {
     Void,
     /// JSON `null` (the `null` literal; only meaningful in `json` values).
@@ -32,6 +32,68 @@ pub enum Value {
     Enum(String, String),
     /// A lambda closure: code plus the bindings it captured by value.
     Function(Arc<Closure>),
+    /// An opaque host-defined value (see `Engine::register_host_type`).
+    Host(HostValue),
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Value::Void, Value::Void) => true,
+            (Value::Null, Value::Null) => true,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::Vec(a), Value::Vec(b)) => a == b,
+            (Value::Object(a), Value::Object(b)) => a == b,
+            (Value::Option(a), Value::Option(b)) => a == b,
+            (Value::Result(a), Value::Result(b)) => a == b,
+            (Value::Type(a), Value::Type(b)) => a == b,
+            (Value::Enum(an, av), Value::Enum(bn, bv)) => an == bn && av == bv,
+            (Value::Function(a), Value::Function(b)) => a == b,
+            (Value::Host(a), Value::Host(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// An opaque host-defined value: a Rust value behind `dyn Any`,
+/// tagged with the type name it was registered under. Equality is
+/// identity (same underlying allocation), like a handle.
+#[derive(Clone)]
+pub struct HostValue {
+    type_name: String,
+    inner: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl HostValue {
+    /// The registered type name this value belongs to.
+    pub fn type_name(&self) -> &str {
+        &self.type_name
+    }
+
+    /// Borrow the wrapped Rust value, if it is a `T`.
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.inner.downcast_ref::<T>()
+    }
+
+    /// Share ownership of the wrapped Rust value, if it is a `T`.
+    pub fn downcast_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.inner.clone().downcast::<T>().ok()
+    }
+}
+
+impl fmt::Debug for HostValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{}>", self.type_name)
+    }
+}
+
+impl PartialEq for HostValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.type_name == other.type_name && Arc::ptr_eq(&self.inner, &other.inner)
+    }
 }
 
 /// A lambda's code and captured environment (by value, snapshot at
@@ -99,6 +161,40 @@ impl Value {
                 c.params.iter().map(|(_, t)| t.clone()).collect(),
                 Box::new(c.ret.clone()),
             ),
+            Value::Host(h) => Type::Host(h.type_name.clone()),
+        }
+    }
+
+    /// Wrap a Rust value as an opaque host-defined value of the named
+    /// type (register the name first with `Engine::register_host_type`).
+    pub fn host<T: Send + Sync + 'static>(type_name: &str, value: T) -> Value {
+        Value::Host(HostValue {
+            type_name: type_name.to_string(),
+            inner: Arc::new(value),
+        })
+    }
+
+    /// The registered type name of a host value, if this is one.
+    pub fn host_type(&self) -> Option<&str> {
+        match self {
+            Value::Host(h) => Some(h.type_name()),
+            _ => None,
+        }
+    }
+
+    /// Borrow the Rust value inside a host value, if it is a `T`.
+    pub fn downcast_host<T: 'static>(&self) -> Option<&T> {
+        match self {
+            Value::Host(h) => h.downcast_ref::<T>(),
+            _ => None,
+        }
+    }
+
+    /// Take shared ownership of the Rust value inside a host value.
+    pub fn into_host_arc<T: Send + Sync + 'static>(self) -> Option<Arc<T>> {
+        match self {
+            Value::Host(h) => h.downcast_arc::<T>(),
+            _ => None,
         }
     }
 }
@@ -151,6 +247,7 @@ impl fmt::Display for Value {
             Value::Type(t) => write!(f, "{t}"),
             Value::Enum(_, variant) => f.write_str(variant),
             Value::Function(_) => f.write_str("<fn>"),
+            Value::Host(h) => write!(f, "<{}>", h.type_name()),
         }
     }
 }

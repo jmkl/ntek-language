@@ -315,6 +315,13 @@ pub enum ExprKind {
         params: Vec<LambdaParam>,
         body: LambdaBody,
     },
+    /// A labeled call argument: `name: expr` in an argument list.
+    /// Only meaningful directly inside `Call`; the checker binds it
+    /// to the named parameter (script-defined functions only).
+    NamedArg {
+        label: Ident,
+        expr: Box<Expr>,
+    },
     /// `ok(expr)` / `err(expr)` / `some(expr)` constructors.
     Construct {
         kind: CtorKind,

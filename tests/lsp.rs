@@ -485,6 +485,98 @@ fn hover_shows_signatures_and_builtin_docs() {
 }
 
 #[test]
+fn go_to_definition_finds_enum_variants_and_schema_fields() {
+    let mut server = Server::new();
+    let src = "enum Color { Red, Green, Blue }\njson Person = { name: str, age: int };\nfn f(p: Person): str { return p.name; }\nlet c: Color = Color::Blue;\n";
+    open(&mut server, URI, src);
+
+    // Blue variant use (line 3) -> variant declaration (line 0)
+    let line3 = src.lines().nth(3).unwrap();
+    let reply = request(
+        &mut server,
+        50,
+        "textDocument/definition",
+        doc_pos(URI, 3, line3.rfind("Blue").unwrap() as i64 + 1),
+    );
+    assert_eq!(int_of(at(&reply, "result.range.start.line")), 0);
+    assert_eq!(
+        int_of(at(&reply, "result.range.start.character")),
+        (src.lines().nth(0).unwrap().find("Blue").unwrap()) as i64
+    );
+
+    // name field use (line 2) -> field declaration (line 1)
+    let line2 = src.lines().nth(2).unwrap();
+    let reply = request(
+        &mut server,
+        51,
+        "textDocument/definition",
+        doc_pos(URI, 2, line2.rfind("name").unwrap() as i64 + 1),
+    );
+    assert_eq!(int_of(at(&reply, "result.range.start.line")), 1);
+    assert_eq!(
+        int_of(at(&reply, "result.range.start.character")),
+        (src.lines().nth(1).unwrap().find("name").unwrap()) as i64
+    );
+}
+
+#[test]
+fn go_to_definition_finds_imported_enum_variants() {
+    let dir = std::env::temp_dir().join(format!("ntek-lsp-defvariant-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("shapes.ntek"),
+        "enum Color { Red, Green, Blue }\n",
+    )
+    .unwrap();
+    let uri = format!(
+        "file://{}",
+        dir.join("main.ntek").to_string_lossy().replace('\\', "/")
+    );
+    let main_src = "import shapes;\nlet c: Color = Color::Blue;\n";
+    let mut server = Server::new();
+    open(&mut server, &uri, main_src);
+    let col = main_src.lines().nth(1).unwrap().rfind("Blue").unwrap() as i64 + 1;
+    let reply = request(
+        &mut server,
+        52,
+        "textDocument/definition",
+        doc_pos(&uri, 1, col),
+    );
+    let target = text_of(at(&reply, "result.uri"));
+    assert!(target.ends_with("shapes.ntek"), "{target}");
+    assert_eq!(int_of(at(&reply, "result.range.start.line")), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hover_shows_local_and_parameter_details() {
+    let mut server = Server::new();
+    let src = "fn add(count: int): int { let total: int = count + 1; return total; }\n";
+    open(&mut server, URI, src);
+
+    // Hover on the parameter *use* -> its declaration text.
+    let reply = request(
+        &mut server,
+        60,
+        "textDocument/hover",
+        doc_pos(URI, 0, src.find("count + 1").unwrap() as i64 + 1),
+    );
+    let md = text_of(at(&reply, "result.contents.value"));
+    assert!(md.contains("count: int"), "{md}");
+
+    // Hover on the local *use* -> its `let` declaration text.
+    let reply = request(
+        &mut server,
+        61,
+        "textDocument/hover",
+        doc_pos(URI, 0, src.find("return total").unwrap() as i64 + 8),
+    );
+    let md = text_of(at(&reply, "result.contents.value"));
+    assert!(md.contains("let total: int"), "{md}");
+}
+
+#[test]
 fn formatting_reindents_the_document() {
     let mut server = Server::new();
     open(

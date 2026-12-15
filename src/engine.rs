@@ -132,6 +132,24 @@ impl Engine {
         self
     }
 
+    /// Declare an opaque host-defined type usable in script type
+    /// annotations (e.g. `let w: Window = open_window();`). The type
+    /// is nominal: only values of the same registered type are
+    /// accepted where it is expected. Values cross the boundary via
+    /// [`Value::host`] (return) and `Value::downcast_host` (receive);
+    /// pair with a `Typed` impl returning `Type::Host(name)` so
+    /// [`Engine::register_fn`] signatures derive correctly. Panics
+    /// on an invalid or duplicate name.
+    ///
+    /// ```ignore
+    /// engine.register_host_type("Window");
+    /// engine.register_fn("open_window", |w: i64, h: i64| -> Window { ... });
+    /// ```
+    pub fn register_host_type(&mut self, name: &str) -> &mut Self {
+        self.host.register_type(name);
+        self
+    }
+
     /// Expose a Rust function or closure to scripts. Its script signature is
     /// derived from its Rust parameter and return types.
     ///

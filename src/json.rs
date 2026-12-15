@@ -763,6 +763,15 @@ fn write_value(v: &Value, out: &mut String, depth: usize, layout: Layout) -> Res
         Value::Str(s) => write_string(s, out),
         // an enum value is written as the name of its variant
         Value::Enum(_, variant) => write_string(variant, out),
+        Value::Host(h) => {
+            return Err(Error::runtime(
+                format!(
+                    "host value of type `{}` cannot be serialized to JSON",
+                    h.type_name()
+                ),
+                None,
+            ));
+        }
         Value::Vec(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
@@ -955,7 +964,7 @@ fn decode_at(
                 _ => Err(mismatch(&format!("a string naming a variant of `{name}`"))),
             }
         }
-        Type::Result(..) | Type::Void | Type::Descriptor | Type::Function(..) => {
+        Type::Result(..) | Type::Void | Type::Descriptor | Type::Function(..) | Type::Host(..) => {
             Err(format!("{path}: cannot decode into `{ty}`"))
         }
     }

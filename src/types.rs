@@ -21,6 +21,10 @@ pub enum Type {
     Object(String),
     /// A user-declared `enum Name { A, B }`.
     Enum(String),
+    /// An opaque host-defined type, registered by name from Rust
+    /// (`Engine::register_host_type`). Nominal: only the same named
+    /// host type is accepted where it is expected.
+    Host(String),
     /// The value of `typeof(x)` and of the type names `int`, `float`, `bool`, `str`
     /// when used as expressions (spec §11.2).
     Descriptor,
@@ -73,7 +77,7 @@ impl fmt::Display for Type {
                 let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
                 write!(f, "fn({}) -> {ret}", params.join(", "))
             }
-            Type::Object(name) | Type::Enum(name) => f.write_str(name),
+            Type::Object(name) | Type::Enum(name) | Type::Host(name) => f.write_str(name),
             Type::Descriptor => f.write_str("type"),
         }
     }

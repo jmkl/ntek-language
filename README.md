@@ -1,8 +1,9 @@
-# ntek
-
 <p align="center">
   <img src="assets/logo.png" alt="Description" width="300">
 </p>
+
+# ntek
+
 A small, statically typed, Rust-inspired scripting language for embedding in
 Rust applications, built around **producing and consuming JSON**: a first-class
 `json` type, typed schemas with serialize/deserialize, and template strings for

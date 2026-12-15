@@ -821,7 +821,33 @@ impl Parser {
                 let mut args = Vec::new();
                 if !self.check(&TokenKind::RParen) {
                     loop {
-                        args.push(self.parse_expr()?);
+                        // Named argument: `label: expr` (an identifier
+                        // followed by a single colon; `::` paths and
+                        // ternaries cannot look like this at arg start).
+                        let label = if matches!(self.peek().kind, TokenKind::Ident(_))
+                            && matches!(self.kind_at(1), TokenKind::Colon)
+                        {
+                            let id = self.expect_ident()?;
+                            self.expect(&TokenKind::Colon)?;
+                            Some(id)
+                        } else {
+                            None
+                        };
+                        let value = self.parse_expr()?;
+                        let arg = match label {
+                            Some(label) => {
+                                let span = label.span.to(value.span);
+                                Expr {
+                                    kind: ExprKind::NamedArg {
+                                        label,
+                                        expr: Box::new(value),
+                                    },
+                                    span,
+                                }
+                            }
+                            None => value,
+                        };
+                        args.push(arg);
                         if !self.eat(&TokenKind::Comma) {
                             break;
                         }
@@ -1262,7 +1288,9 @@ fn binary_op(kind: &TokenKind) -> Option<(u8, BinaryOp)> {
 /// expression, so everything after parsing only deals with plain strings.
 fn make_call(callee: Expr, mut args: Vec<Expr>, span: Span) -> Result<Expr> {
     let name = match &callee.kind {
-        ExprKind::Ident(n) if n == "print" || n == "format" => Some(n.clone()),
+        ExprKind::Ident(n) if n == "print" || n == "format" || n == "fmt" => {
+            Some(n.clone())
+        }
         _ => None,
     };
     let Some(name) = name else {
@@ -1291,7 +1319,7 @@ fn make_call(callee: Expr, mut args: Vec<Expr>, span: Span) -> Result<Expr> {
             kind: ExprKind::Template(pieces),
             span,
         };
-        if name == "format" {
+        if name == "format" || name == "fmt" {
             return Ok(template);
         }
         return Ok(Expr {
@@ -1305,19 +1333,21 @@ fn make_call(callee: Expr, mut args: Vec<Expr>, span: Span) -> Result<Expr> {
 
     // `format(`...{x}...`)`: a backtick template already interpolates, so
     // `format` just returns it (extra arguments would be unused).
-    if name == "format" && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Template(_))) {
+    if (name == "format" || name == "fmt")
+        && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Template(_)))
+    {
         if args.len() > 1 {
             return Err(Error::parse(
-                "`format` with a backtick template takes no extra arguments (the template interpolates `${expr}` itself)",
+                "`format`/`fmt` with a backtick template takes no extra arguments (the template interpolates `${expr}` itself)",
                 span,
             ));
         }
         return Ok(args.remove(0));
     }
 
-    if name == "format" {
+    if name == "format" || name == "fmt" {
         return Err(Error::parse(
-            "`format` needs a string literal as its first argument, e.g. format(\"{x}\")",
+            "`format`/`fmt` needs a string literal as its first argument, e.g. format(\"{x}\")",
             span,
         ));
     }

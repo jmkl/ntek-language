@@ -52,4 +52,4 @@ pub use limits::Limits;
 #[cfg(feature = "derive")]
 pub use ntek_derive::{FromJsonValue, ToJsonValue};
 pub use types::Type;
-pub use value::{Closure, Value};
+pub use value::{Closure, HostValue, Value};
