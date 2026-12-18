@@ -15,13 +15,90 @@
 //!
 //! Comments and the contents of backtick template strings (including
 //! `${...}` bodies) are preserved verbatim: a template's leading
-//! whitespace is string content, not indentation.
+//! whitespace is string content, not indentation. `@js` bodies are the
+//! exception: the whole block is reindented one level in (see
+//! [`reindent_js_block`]), preserving the body's relative indentation.
+
+use std::borrow::Cow;
 
 use crate::error::{Error, Result};
 use crate::lexer::Lexer;
 use crate::token::TokenKind;
 
 const WIDTH: usize = 120;
+
+/// Reindents the body of a multiline `@js ... { ... }@` token: every
+/// interior line is shifted to one level past `indent` (the closing `}@`
+/// line back to `indent`), preserving the body's relative indentation by
+/// stripping the whitespace prefix common to all interior lines first.
+/// Idempotent. Single-line blocks are returned unchanged.
+fn reindent_js_block(text: &str, indent: usize) -> String {
+    if !text.contains('\n') {
+        return text.to_owned();
+    }
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let last = lines.len() - 1;
+    let closing_only = lines[last].trim() == "}@";
+
+    // Whitespace prefix common to every non-blank interior line (plus the
+    // closing line when it carries body content before `}@`).
+    let body_lines: &[&str] = if closing_only {
+        &lines[1..last]
+    } else {
+        &lines[1..]
+    };
+    let mut common: &str = "";
+    let mut seen = false;
+    for line in body_lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let ws_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let ws = &line[..ws_len];
+        common = if !seen {
+            seen = true;
+            ws
+        } else {
+            let n = common
+                .bytes()
+                .zip(ws.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            &common[..n]
+        };
+        if common.is_empty() {
+            break;
+        }
+    }
+
+    let body_pad = "    ".repeat(indent + 1);
+    let mut out = String::with_capacity(text.len() + body_pad.len() * lines.len());
+    out.push_str(lines[0]);
+    for line in &lines[1..last] {
+        out.push('\n');
+        if !line.trim().is_empty() {
+            out.push_str(&body_pad);
+            out.push_str(line.strip_prefix(common).unwrap_or(line).trim_end());
+        }
+    }
+    out.push('\n');
+    if closing_only {
+        out.push_str(&"    ".repeat(indent));
+        out.push_str("}@");
+    } else {
+        out.push_str(&body_pad);
+        out.push_str(
+            lines[last]
+                .strip_prefix(common)
+                .unwrap_or(lines[last])
+                .trim_end(),
+        );
+    }
+    out
+}
 
 // ---- token stream (code tokens + comments) --------------------------------
 
@@ -576,12 +653,15 @@ impl<'a> Renderer<'a> {
             Node::Leaf(i) => {
                 let leaf = &self.items[*i];
                 let text = leaf.text(self.source);
-                let text = if matches!(leaf.kind, LeafKind::LineComment) {
-                    text.strip_suffix('\r').unwrap_or(text)
-                } else {
-                    text
-                };
-                out.push_str(text);
+                let text: Cow<'_, str> =
+                    if matches!(leaf.kind, LeafKind::Tok(TokenKind::JsBlock { .. })) {
+                        Cow::Owned(reindent_js_block(text, indent))
+                    } else if matches!(leaf.kind, LeafKind::LineComment) {
+                        Cow::Borrowed(text.strip_suffix('\r').unwrap_or(text))
+                    } else {
+                        Cow::Borrowed(text)
+                    };
+                out.push_str(&text);
                 *col = out.rsplit('\n').next().unwrap_or("").chars().count();
                 bump_state(st, leaf);
                 false
@@ -730,6 +810,32 @@ mod tests {
     }
 
     #[test]
+    fn js_block_body_reindents() {
+        // Unindented body: shifted one level in, relative indent kept,
+        // closing `}@` dedented to the declaration's level.
+        let src = "@js toggleLayer(value: bool) {\nconsole.log(value);\nif (value) {\n  foo();\n}\n}@\nlet x = 1;\n";
+        assert_eq!(
+            fmt(src),
+            "@js toggleLayer(value: bool) {\n    console.log(value);\n    if (value) {\n      foo();\n    }\n}@\nlet x = 1;\n"
+        );
+
+        // Indented body: normalized to one level (common prefix stripped),
+        // blank lines stay blank, and formatting is idempotent.
+        let src = "@js f() {\n        a();\n\n          b();\n        }@\n";
+        let once = fmt(src);
+        assert_eq!(once, "@js f() {\n    a();\n\n      b();\n}@\n");
+        assert_eq!(fmt(&once), once);
+
+        // Content on the closing line stays on that line, reindented.
+        let src = "@js f() {\na();\nreturn 1; }@\n";
+        assert_eq!(fmt(src), "@js f() {\n    a();\n    return 1; }@\n");
+
+        // Single-line blocks are untouched.
+        let src = "@js f() { return 1; }@\nlet x = 1;\n";
+        assert_eq!(fmt(src), src);
+    }
+
+    #[test]
     fn template_contents_are_preserved() {
         // Outer lines re-indent; lines inside the template (indented
         // content, tabbed continuation, closing backtick line) are
@@ -783,11 +889,13 @@ mod tests {
     }
 
     #[test]
-    fn js_block_is_preserved_verbatim() {
+    fn js_block_body_is_reindented_not_respaced() {
+        // Body lines shift one level in; spacing inside a line is raw JS
+        // and stays untouched (`return  x+1;`).
         let src = "@js f(x: int) {\nreturn  x+1;\n}@\nlet y=2;";
         assert_eq!(
             fmt(src),
-            "@js f(x: int) {\nreturn  x+1;\n}@\nlet y = 2;\n"
+            "@js f(x: int) {\n    return  x+1;\n}@\nlet y = 2;\n"
         );
     }
 
