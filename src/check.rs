@@ -80,6 +80,11 @@ pub struct TypeInfo {
     pub call_orders: HashMap<ExprKey, Vec<Option<usize>>>,
     /// Names of opaque host-defined types registered by the host.
     pub host_types: HashSet<String>,
+    /// Declared types of `@global` declarations, by name. The engine
+    /// store checks a persisted value against this before seeding.
+    pub global_types: HashMap<String, Type>,
+    /// Names declared with `@js name(...) { ... }@`.
+    pub js_names: HashSet<String>,
 }
 
 pub fn check(program: &Program, host: &HostRegistry) -> Result<TypeInfo> {
@@ -108,9 +113,10 @@ pub fn check_all(program: &Program, host: &HostRegistry) -> (TypeInfo, Vec<Error
     c.collect_enums(program);
     c.collect_objects(program);
     c.collect_functions(program);
+    c.collect_js(program);
     for stmt in &program.items {
         match &stmt.kind {
-            StmtKind::Object(_) | StmtKind::Enum(_) => {}
+            StmtKind::Object(_) | StmtKind::Enum(_) | StmtKind::Js(_) => {}
             StmtKind::Fn(f) => {
                 if let Err(e) = c.check_fn(f) {
                     c.errors.push(e);
@@ -363,6 +369,69 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// `@js` declarations get a signature returning `js` and a
+    /// function-typed binding in the global scope, so calls check
+    /// like function-value calls (positional, no labels) and the bare
+    /// name can be passed to `serialize(..)`. Bodies are raw text and
+    /// are not checked.
+    fn collect_js(&mut self, program: &Program) {
+        for stmt in &program.items {
+            let StmtKind::Js(j) = &stmt.kind else {
+                continue;
+            };
+            let name = &j.name.name;
+            if BUILTIN_FNS.contains(&name.as_str()) || self.host.get(name).is_some() {
+                self.errors.push(terr(
+                    format!("`{name}` conflicts with a built-in or host function"),
+                    j.name.span,
+                ));
+                continue;
+            }
+            if self.info.functions.contains_key(name) {
+                self.errors.push(terr(
+                    format!("function `{name}` is already declared"),
+                    j.name.span,
+                ));
+                continue;
+            }
+            let mut params: Vec<ParamSig> = Vec::new();
+            for p in &j.params {
+                if params.iter().any(|q| q.name == p.name.name) {
+                    self.errors.push(terr(
+                        format!("duplicate parameter `{}`", p.name.name),
+                        p.name.span,
+                    ));
+                }
+                let ty = match self.resolve_value(&p.ty) {
+                    Ok(ty) => ty,
+                    Err(e) => {
+                        self.errors.push(e);
+                        Type::Json
+                    }
+                };
+                params.push(ParamSig {
+                    name: p.name.name.clone(),
+                    ty,
+                    has_default: false,
+                });
+            }
+            let param_tys: Vec<Type> = params.iter().map(|p| p.ty.clone()).collect();
+            self.info.js_names.insert(name.clone());
+            self.info.functions.insert(
+                name.clone(),
+                FnSig {
+                    name: name.clone(),
+                    params,
+                    ret: Type::Js,
+                },
+            );
+            self.scopes[0].entry(name.clone()).or_insert(VarInfo {
+                ty: Type::Function(param_tys, Box::new(Type::Js)),
+                mutable: false,
+            });
+        }
+    }
+
     /// A type that may describe a stored value (anything but `void`).
     fn resolve_value(&self, te: &TypeExpr) -> Result<Type> {
         let ty = resolve_type(te, &self.info)?;
@@ -495,6 +564,12 @@ impl<'a> Checker<'a> {
     fn check_stmt(&mut self, stmt: &Stmt) -> Result<()> {
         match &stmt.kind {
             StmtKind::Var(v) => {
+                if v.global && self.scopes.len() != 1 {
+                    return Err(terr(
+                        "`@global` declarations are only allowed at the top level",
+                        v.name.span,
+                    ));
+                }
                 let ty = match &v.ty {
                     Some(annotation) => {
                         let ty = self.resolve_value(annotation)?;
@@ -513,6 +588,11 @@ impl<'a> Checker<'a> {
                         ty
                     }
                 };
+                if v.global {
+                    self.info
+                        .global_types
+                        .insert(v.name.name.clone(), ty.clone());
+                }
                 self.declare(&v.name, ty, v.mutable)
             }
             StmtKind::Object(o) => Err(terr(
@@ -533,6 +613,10 @@ impl<'a> Checker<'a> {
             StmtKind::Fn(f) => Err(terr(
                 "functions may only be declared at the top level",
                 f.name.span,
+            )),
+            StmtKind::Js(j) => Err(terr(
+                "`@js` declarations are only allowed at the top level",
+                j.name.span,
             )),
             StmtKind::Expr(e) => {
                 self.check_expr(e, None)?;
@@ -1114,6 +1198,34 @@ impl<'a> Checker<'a> {
                     }
                 }
             },
+            ExprKind::Defer { name, args } => {
+                // `defer` captures a call *by name*; a variable of that
+                // name would not survive the round trip through data.
+                if self.lookup(&name.name).is_some() {
+                    return Err(terr(
+                        format!(
+                            "`defer` captures a call by name, but `{}` is a variable here",
+                            name.name
+                        ),
+                        name.span,
+                    ));
+                }
+                if let Some(label) = first_label(args) {
+                    return Err(terr(
+                        format!(
+                            "named arguments are not supported in `defer` (parameter `{}`)",
+                            label.name
+                        ),
+                        label.span,
+                    ));
+                }
+                // Same resolution as a normal call — script function,
+                // builtin, then the host registry — but the expression
+                // yields the captured-call data (`json`), not the callee's
+                // return type.
+                self.check_named_call(e, &name.name, args)?;
+                Ok(Type::Json)
+            }
             ExprKind::Index { target, index } => {
                 let tt = self.check_expr(target, None)?;
                 let it = self.check_expr(index, None)?;
@@ -1455,7 +1567,17 @@ impl<'a> Checker<'a> {
             }
             "serialize" | "serialize_pretty" => {
                 expect_arity(e, name, args.len(), 1)?;
-                self.check_expr_to(&args[0], &Type::Json, "argument")?;
+                let bare_js = matches!(&args[0].kind, ExprKind::Ident(n) if self.info.js_names.contains(n));
+                let ty = self.check_expr(&args[0], Some(&Type::Json))?;
+                // A `json` slot accepts every non-void type (enums
+                // included); `js` values (and bare `@js` names) join
+                // them, rendered as JavaScript source at runtime.
+                if ty == Type::Void && !bare_js {
+                    return Err(terr(
+                        format!("argument: expected `json`, found `{ty}`"),
+                        args[0].span,
+                    ));
+                }
                 return Ok(Type::Str);
             }
             "map" if !overridden => {

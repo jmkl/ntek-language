@@ -1109,6 +1109,10 @@ The host API (`Engine`) supports:
   (`register_fn`, arity 0–4), taking/returning `i64`, `f64`, `bool`,
   `String`, `Vec<T>`, `Option<T>`, `Result<T, E>`,
   `HashMap<String, T>`, `BTreeMap<String, T>`, and `json` values.
+  A registered function may carry a documentation string
+  (`set_host_doc`) that editor tooling shows on hover; it rides
+  along in `host_signatures` and dump-hosts output as the `doc`
+  field.
 - Compiling source (`compile`), running it (`run`), and calling a
   compiled script function from Rust (`call_fn`), including
   file-based variants (`compile_file`/`run_file`) that resolve
@@ -1478,6 +1482,19 @@ denotes the dynamic JSON type.
 it explicitly (as in Section 19). A top-level `return expr;` makes
 `expr` the script's result. When a host calls a compiled script
 function, top-level `let`/`const` declarations are re-initialized
-first; other top-level statements are not re-run.
+first; other top-level statements are not re-run. The exception is
+`@global NAME = expr;` (top level only, SCREAMING_SNAKE_CASE name,
+always mutable): its value is seeded from the engine's persistent
+global store — the initializer runs only when no value is stored —
+and mutations are written back when the run or call finishes, so
+`@global` values survive across executions on one engine.
+`@js name(p: T, ...) { ... }@` (top level only) declares a raw
+JavaScript snippet: the body is captured verbatim up to `}@` and is
+not tokenized or checked. Calling the declaration binds
+checker-validated positional arguments and yields a `js` value;
+`serialize` renders it as an `async function` definition (with
+runtime type guards for `bool`/`str`/`int`/`float`/`vec`
+parameters) plus an awaited invocation with JSON-literal arguments.
+`serialize` of the bare name renders the definition alone.
 
 This completes the normative specification.

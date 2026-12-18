@@ -21,9 +21,15 @@ pub enum TokenKind {
     Template(String),
     Ident(String),
 
-    // Keywords: let const fn return try if else for in while json true false typeof
+    // Keywords: let const fn return try if else for in while json true false typeof defer
     Let,
     Const,
+    /// `@global`: persistent mutable declaration marker.
+    AtGlobal,
+    /// A whole `@js name(params) { raw body }@` block, captured verbatim
+    /// by the lexer (signature text + raw body); the parser sub-parses
+    /// the signature, the body is never tokenized.
+    JsBlock { signature: String, body: String },
     Fn,
     Return,
     Try,
@@ -41,6 +47,9 @@ pub enum TokenKind {
     Match,
     Enum,
     Import,
+    /// `defer name(args)`: capture a call as data (see `Value::Deferred`)
+    /// instead of executing it.
+    Defer,
 
     // Delimiters / punctuation
     LParen,
@@ -111,6 +120,7 @@ impl TokenKind {
             "match" => TokenKind::Match,
             "enum" => TokenKind::Enum,
             "import" => TokenKind::Import,
+            "defer" => TokenKind::Defer,
             _ => return None,
         })
     }
@@ -118,6 +128,10 @@ impl TokenKind {
 
 impl fmt::Display for TokenKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let TokenKind::JsBlock { signature, .. } = self {
+            let head: String = signature.chars().take(48).collect();
+            return write!(f, "@js {head} {{...}}@");
+        }
         let s = match self {
             TokenKind::Int(n) => return write!(f, "{n}"),
             TokenKind::Float(x) => return write!(f, "{x}"),
@@ -126,6 +140,8 @@ impl fmt::Display for TokenKind {
             TokenKind::Ident(s) => return write!(f, "{s}"),
             TokenKind::Let => "let",
             TokenKind::Const => "const",
+            TokenKind::AtGlobal => "@global",
+            TokenKind::JsBlock { .. } => "@js {...}@", // handled above
             TokenKind::Fn => "fn",
             TokenKind::Return => "return",
             TokenKind::Try => "try",
@@ -143,6 +159,7 @@ impl fmt::Display for TokenKind {
             TokenKind::Match => "match",
             TokenKind::Enum => "enum",
             TokenKind::Import => "import",
+            TokenKind::Defer => "defer",
             TokenKind::LParen => "(",
             TokenKind::RParen => ")",
             TokenKind::LBrace => "{",

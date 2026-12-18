@@ -99,7 +99,7 @@ fn real_main() -> ExitCode {
             .host_signatures()
             .iter()
             .map(|hf| {
-                ntek::Value::json_object([
+                let mut pairs = vec![
                     ("name", ntek::Value::Str(hf.name.clone())),
                     (
                         "params",
@@ -108,7 +108,11 @@ fn real_main() -> ExitCode {
                         ),
                     ),
                     ("ret", ntek::Value::Str(hf.ret.to_string())),
-                ])
+                ];
+                if let Some(doc) = &hf.doc {
+                    pairs.push(("doc", ntek::Value::Str(doc.clone())));
+                }
+                ntek::Value::json_object(pairs)
             })
             .collect();
         return match ntek::Value::Vec(items).to_json_pretty() {

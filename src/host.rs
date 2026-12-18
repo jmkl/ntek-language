@@ -20,6 +20,10 @@ pub struct HostFunction {
     pub name: String,
     pub params: Vec<Type>,
     pub ret: Type,
+    /// Optional one-line documentation shown by editor tooling on
+    /// hover (set via `Engine::set_host_doc`); rides along in
+    /// `host_signatures` / dump-hosts output as the `doc` field.
+    pub doc: Option<String>,
     pub callback: HostCallback,
 }
 
@@ -73,6 +77,18 @@ impl HostRegistry {
 
     pub fn get(&self, name: &str) -> Option<&HostFunction> {
         self.functions.get(name)
+    }
+
+    /// Attach documentation text to a registered function.
+    /// Returns false when no function with that name exists.
+    pub fn set_doc(&mut self, name: &str, doc: &str) -> bool {
+        match self.functions.get_mut(name) {
+            Some(f) => {
+                f.doc = Some(doc.to_string());
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &HostFunction> {

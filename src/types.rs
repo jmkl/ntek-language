@@ -25,6 +25,9 @@ pub enum Type {
     /// (`Engine::register_host_type`). Nominal: only the same named
     /// host type is accepted where it is expected.
     Host(String),
+    /// JavaScript code produced by calling an `@js` declaration.
+    /// Opaque: the only useful operation is `serialize(..) -> str`.
+    Js,
     /// The value of `typeof(x)` and of the type names `int`, `float`, `bool`, `str`
     /// when used as expressions (spec §11.2).
     Descriptor,
@@ -39,6 +42,7 @@ impl Type {
             "str" => Type::Str,
             "void" => Type::Void,
             "json" => Type::Json,
+            "js" => Type::Js,
             _ => return None,
         })
     }
@@ -70,6 +74,7 @@ impl fmt::Display for Type {
             Type::Str => f.write_str("str"),
             Type::Void => f.write_str("void"),
             Type::Json => f.write_str("json"),
+            Type::Js => f.write_str("js"),
             Type::Vec(t) => write!(f, "vec<{t}>"),
             Type::Option(t) => write!(f, "option<{t}>"),
             Type::Result(t, e) => write!(f, "result<{t}, {e}>"),

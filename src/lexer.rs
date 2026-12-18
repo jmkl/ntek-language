@@ -62,6 +62,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 ';' => TokenKind::Semi,
+                '@' => self.at_token(start, line, col)?,
                 '?' => TokenKind::Question,
                 '%' => TokenKind::Percent,
                 '.' => {
@@ -339,6 +340,72 @@ impl<'a> Lexer<'a> {
                 Some('`') => return Ok(TokenKind::Template(value)),
                 Some('\r') if self.peek() == Some('\n') => {}
                 Some(c) => value.push(c),
+            }
+        }
+    }
+
+    /// The `@` has already been consumed. `@global` is a plain token;
+    /// `@js` swallows the whole block (`@js sig { raw }@`) as one token:
+    /// signature text up to the first `{`, then the raw body up to the
+    /// `}@` terminator. The body may contain anything except `}@`.
+    fn at_token(&mut self, start: usize, line: u32, col: u32) -> Result<TokenKind> {
+        while matches!(self.peek(), Some(c) if is_ident_continue(c)) {
+            self.bump();
+        }
+        let word = &self.src[start + 1..self.pos];
+        let span = Span::new(start, self.pos, line, col);
+        if word == "global" {
+            return Ok(TokenKind::AtGlobal);
+        }
+        if word.is_empty() {
+            return Err(Error::lex(
+                "unexpected character `@` (only `@global` and `@js` are supported)",
+                span,
+            ));
+        }
+        if word != "js" {
+            return Err(Error::lex(
+                format!("unknown token `@{word}` (only `@global` and `@js` are supported)"),
+                span,
+            ));
+        }
+        // Signature: raw text up to the first `{`.
+        let sig_start = self.pos;
+        loop {
+            match self.peek() {
+                Some('{') => break,
+                Some(_) => {
+                    self.bump();
+                }
+                None => {
+                    let span = Span::new(start, self.pos, line, col);
+                    return Err(Error::lex(
+                        "unterminated `@js` declaration (expected `{`)",
+                        span,
+                    ));
+                }
+            }
+        }
+        // Untrimmed: signature offsets must line up with the main
+        // source so the parser can remap sub-lexer spans.
+        let signature = self.src[sig_start..self.pos].to_string();
+        self.bump(); // `{`
+        let body_start = self.pos;
+        loop {
+            match self.peek() {
+                None => {
+                    let span = Span::new(start, self.pos, line, col);
+                    return Err(Error::lex("unterminated `@js` block (expected `}@`)", span));
+                }
+                Some('}') if self.peek_next() == Some('@') => {
+                    let body = self.src[body_start..self.pos].to_string();
+                    self.bump();
+                    self.bump();
+                    return Ok(TokenKind::JsBlock { signature, body });
+                }
+                Some(_) => {
+                    self.bump();
+                }
             }
         }
     }

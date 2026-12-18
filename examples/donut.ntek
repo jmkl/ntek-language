@@ -13,7 +13,7 @@
 
 const W: int = 80;
 const H: int = 22;
-const NT: int = 64;
+const NT: int = 44;
 const NP: int = 72;
 const SHADES: str = ".,-~:;=!*#$@";
 
@@ -77,9 +77,9 @@ fn run(): result<str, str> {
             let x2: float = x * cb - y1 * sb;
             let y2: float = x * sb + y1 * cb;
 
-            let d: float = 1.0 / (z1 + 5.0);
+            let d: float = 1.0 / (z1 + 6.0);
             let sx: int = int(40.0 + 36.0 * d * x2);
-            let sy: int = int(11.0 + 17.0 * d * y2);
+            let sy: int = int(11.0 + 20.0 * d * y2);
             if sx >= 0 && sx < W && sy >= 0 && sy < H {
                 let o: int = sy * W + sx;
                 if z1 > depth[o] {

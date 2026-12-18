@@ -13,4 +13,5 @@
 - [Errors: result, option, ?, try](errors.md)
 - [Modules and your own library](modules.md)
 - [Files](files.md)
+- [Deferred calls (`defer`)](defer.md)
 - [Arguments and commands](arguments.md)

@@ -20,6 +20,17 @@ fn print_me() {
     print(test);
 }
 
-let e = exec( ["git", "status"]);
-print("hello {}", e);
+@js something(value:bool){
+    console.log(value);
+    const hello = "Hello";
+    function console_me(helloe){
+        console.log(helloe);
+    }
+}@
+
+let test = serialize(something(true));
+print("{}",test);
+
+// let e = exec( ["git", "status"]);
+// print("hello {}", e);
 // print_me();

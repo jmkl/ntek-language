@@ -77,6 +77,20 @@ impl Env {
         true
     }
 
+    /// Declare in the global scope (`scopes[0]`) regardless of the current
+    /// frame. Used to seed `@global` bindings. Returns `false` if the
+    /// name is already declared globally.
+    pub fn declare_global(&mut self, name: &str, value: Value, mutable: bool) -> bool {
+        let Some(scope) = self.scopes.first_mut() else {
+            return false;
+        };
+        if scope.contains_key(name) {
+            return false;
+        }
+        scope.insert(name.to_string(), Binding { value, mutable });
+        true
+    }
+
     /// Index of the scope that holds `name`, honouring frame boundaries.
     fn find_scope(&self, name: &str) -> Option<usize> {
         let start = self.frame_start();

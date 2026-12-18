@@ -21,3 +21,66 @@ example `x += 5` means `x = x + 5`.
 
 Inside `{...}` in a string, ntek fills in the variable's value — see
 the Strings chapter for more on that.
+
+## Globals that live across runs
+
+A plain `let` starts over every time the script runs. When a value
+must survive — a toggle flipped by key presses, a counter kept
+between calls — declare it with `@global`:
+
+```ntek
+@global SHOW: bool = false;
+
+fn flip(): bool {
+    SHOW = !SHOW;
+    return SHOW;
+}
+
+print("{}", flip());
+print("{}", flip());
+```
+
+Prints `true`, then `false`. The value is stored on the engine, so
+it also survives when the host program calls `flip()` again later —
+the initializer runs only the very first time. `@global` names must
+be UPPERCASE, like Rust constants, and `@global` only works at the
+top level of a script. It is always changeable; there is no
+`@global const`.
+
+## JavaScript snippets with @js
+
+Sometimes the surrounding program is JavaScript — a Photoshop
+plugin, say — and ntek needs to hand it code. `@js` declares a
+JavaScript function right inside the ntek script. The body between
+`{` and `}@` is raw JavaScript: ntek does not look inside it, so
+backticks, quotes and `${...}` there are all yours. The parameters
+are typed, and calls are checked like other functions:
+
+```ntek
+@js toggleLayer(value: bool) {
+  if (value) {
+    console.log(value);
+  }
+}@
+
+print("{}", serialize(toggleLayer(true)));
+```
+
+Prints:
+
+```js
+async function toggleLayer(value) {
+if (typeof value !== "boolean") throw new Error("toggleLayer: value must be bool");
+  if (value) {
+    console.log(value);
+  }
+}
+await toggleLayer(true);
+```
+
+Calling `toggleLayer(true)` in ntek does not run JavaScript. It
+binds the arguments and makes a `js` value; `serialize` turns that
+value into the code above, ready to send to wherever JavaScript
+actually runs. The guard line comes from the declared types.
+`serialize(toggleLayer)` on the bare name prints just the function
+definition. The body may not contain the closing `}@`.

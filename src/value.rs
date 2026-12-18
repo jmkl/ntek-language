@@ -34,6 +34,90 @@ pub enum Value {
     Function(Arc<Closure>),
     /// An opaque host-defined value (see `Engine::register_host_type`).
     Host(HostValue),
+    /// JavaScript code from an `@js` declaration: the definition
+    /// (`args: None`) or a call with bound arguments. Rendered back
+    /// to source text by `serialize(..)` / display.
+    Js(JsValue),
+    /// A captured-but-uncalled invocation produced by `defer name(args)`:
+    /// the function name and its already-evaluated arguments. Inert data —
+    /// the embedding host decides when (or whether) to run the call; the
+    /// name resolves host-side against script-defined and host functions.
+    Deferred { name: String, args: Vec<Value> },
+}
+
+/// A JavaScript snippet produced by an `@js` declaration. Calling the
+/// declaration from ntek binds typed arguments (rendered as JSON
+/// literals); the body itself is never executed by ntek.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsValue {
+    pub name: String,
+    /// `(parameter name, declared type)` in signature order.
+    pub params: Vec<(String, Type)>,
+    /// Raw JS body, verbatim.
+    pub body: String,
+    /// Bound call arguments, or `None` for the bare definition.
+    pub args: Option<Vec<Value>>,
+}
+
+impl JsValue {
+    /// Render call arguments as a JS argument list (JSON literals).
+    pub fn render_args(args: &[Value]) -> std::result::Result<String, String> {
+        let mut rendered = Vec::with_capacity(args.len());
+        for arg in args {
+            if matches!(arg, Value::Js(_)) {
+                return Err("`js` values cannot be passed as `@js` arguments".to_string());
+            }
+            rendered.push(
+                crate::json::stringify(arg).map_err(|e| {
+                    format!("argument cannot be rendered as JavaScript: {}", e.message)
+                })?,
+            );
+        }
+        Ok(rendered.join(", "))
+    }
+
+    /// Runtime type guard line for one parameter, or `None` when the
+    /// declared type needs no cheap guard.
+    fn guard_line(&self, param: &str, ty: &Type) -> Option<String> {
+        let check = match ty {
+            Type::Bool => format!("typeof {param} !== \"boolean\""),
+            Type::Str => format!("typeof {param} !== \"string\""),
+            Type::Int => format!("!Number.isInteger({param})"),
+            Type::Float => format!("typeof {param} !== \"number\""),
+            Type::Vec(_) => format!("!Array.isArray({param})"),
+            _ => return None,
+        };
+        Some(format!(
+            "if ({check}) throw new Error(\"{}: {param} must be {ty}\");",
+            self.name
+        ))
+    }
+
+    /// Render as JavaScript source: an `async function` definition
+    /// (with signature-derived runtime guards), plus an awaited
+    /// invocation when arguments are bound. The `await` keeps the
+    /// enclosing `script.run` execution sequenced until the body
+    /// finishes, instead of racing ahead on a dropped promise.
+    pub fn render(&self) -> std::result::Result<String, String> {
+        let params: Vec<&str> = self.params.iter().map(|(n, _)| n.as_str()).collect();
+        let mut out = format!("async function {}({}) {{\n", self.name, params.join(", "));
+        for (pname, ty) in &self.params {
+            if let Some(line) = self.guard_line(pname, ty) {
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+        let body = self.body.trim_matches('\n');
+        if !body.is_empty() {
+            out.push_str(body);
+            out.push('\n');
+        }
+        out.push_str("}\n");
+        if let Some(args) = &self.args {
+            out.push_str(&format!("await {}({});\n", self.name, Self::render_args(args)?));
+        }
+        Ok(out)
+    }
 }
 
 impl PartialEq for Value {
@@ -53,6 +137,10 @@ impl PartialEq for Value {
             (Value::Enum(an, av), Value::Enum(bn, bv)) => an == bn && av == bv,
             (Value::Function(a), Value::Function(b)) => a == b,
             (Value::Host(a), Value::Host(b)) => a == b,
+            (Value::Js(a), Value::Js(b)) => a == b,
+            (Value::Deferred { name: an, args: aa }, Value::Deferred { name: bn, args: ba }) => {
+                an == bn && aa == ba
+            }
             _ => false,
         }
     }
@@ -162,6 +250,9 @@ impl Value {
                 Box::new(c.ret.clone()),
             ),
             Value::Host(h) => Type::Host(h.type_name.clone()),
+            Value::Js(_) => Type::Js,
+            // A deferred call is inert document data, like a json object.
+            Value::Deferred { .. } => Type::Json,
         }
     }
 
@@ -248,6 +339,20 @@ impl fmt::Display for Value {
             Value::Enum(_, variant) => f.write_str(variant),
             Value::Function(_) => f.write_str("<fn>"),
             Value::Host(h) => write!(f, "<{}>", h.type_name()),
+            Value::Js(v) => match v.render() {
+                Ok(text) => f.write_str(&text),
+                Err(_) => write!(f, "<js {}>", v.name),
+            },
+            Value::Deferred { name, args } => {
+                write!(f, "defer {name}(")?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{arg}")?;
+                }
+                f.write_str(")")
+            }
         }
     }
 }

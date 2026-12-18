@@ -547,6 +547,8 @@ impl<'a> Renderer<'a> {
             prev_separator = match node {
                 Node::Leaf(i) => match &self.items[*i].kind {
                     LeafKind::Tok(TokenKind::Semi) => true,
+                    // A whole `@js ... }@` block is one statement.
+                    LeafKind::Tok(TokenKind::JsBlock { .. }) => true,
                     LeafKind::Tok(TokenKind::Comma) => st.generics == 0,
                     _ => false,
                 },
@@ -778,6 +780,23 @@ mod tests {
         let src = "fn f() {\nlet x = [1,\n2];\nif true {\nprint(\"{}\", x);\n}\n}\n";
         let once = fmt(src);
         assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn js_block_is_preserved_verbatim() {
+        let src = "@js f(x: int) {\nreturn  x+1;\n}@\nlet y=2;";
+        assert_eq!(
+            fmt(src),
+            "@js f(x: int) {\nreturn  x+1;\n}@\nlet y = 2;\n"
+        );
+    }
+
+    #[test]
+    fn global_token_spacing() {
+        assert_eq!(
+            fmt("@global SHOW=false;\nlet x=1;"),
+            "@global SHOW = false;\nlet x = 1;\n"
+        );
     }
 
     #[test]

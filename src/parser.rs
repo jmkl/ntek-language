@@ -89,6 +89,10 @@ impl Parser {
         let start = self.peek().span;
         let kind = match self.peek().kind.clone() {
             TokenKind::Let | TokenKind::Const => StmtKind::Var(self.parse_var_decl()?),
+            TokenKind::AtGlobal => StmtKind::Var(self.parse_global_decl()?),
+            TokenKind::JsBlock { signature, body } => {
+                StmtKind::Js(self.parse_js_decl(signature, body)?)
+            }
             TokenKind::Fn => StmtKind::Fn(self.parse_fn_decl()?),
             // `json Name = {` is a declaration; any other `json` falls through
             // to the expression parser, which rejects it (spec §20).
@@ -147,10 +151,105 @@ impl Parser {
         self.expect(&TokenKind::Semi)?;
         Ok(VarDecl {
             mutable,
+            global: false,
             name,
             ty,
             init,
         })
+    }
+
+    /// `"@global" identifier [ ":" type ] "=" expression ";"`
+    ///
+    /// Always mutable and persistent (see `Engine::globals_handle`); the
+    /// name must be SCREAMING_SNAKE_CASE, Rust-const style.
+    fn parse_global_decl(&mut self) -> Result<VarDecl> {
+        self.advance(); // @global
+        let name = self.expect_ident()?;
+        if !is_screaming_snake(&name.name) {
+            return Err(Error::parse(
+                format!(
+                    "`@global` names must be UPPERCASE (SCREAMING_SNAKE_CASE), got `{}`",
+                    name.name
+                ),
+                name.span,
+            ));
+        }
+        let ty = if self.eat(&TokenKind::Colon) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::Eq)?;
+        let init = self.parse_expr()?;
+        self.expect(&TokenKind::Semi)?;
+        Ok(VarDecl {
+            mutable: true,
+            global: true,
+            name,
+            ty,
+            init,
+        })
+    }
+
+    /// `@js name(p: T, ...) { raw body }@` — the lexer captured the
+    /// whole block as one token; sub-parse the signature text here.
+    fn parse_js_decl(&mut self, signature: String, body: String) -> Result<JsDecl> {
+        let token_span = self.peek().span;
+        self.advance(); // the JsBlock token
+        let tokens = Lexer::new(&signature)
+            .tokenize()
+            .map_err(|e| Error::parse(format!("invalid `@js` signature: {}", e.message), token_span))?;
+        let mut sub = Parser::new(tokens);
+        let name = sub
+            .expect_ident()
+            .map_err(|e| Error::parse(e.message.clone(), token_span))?;
+        sub.expect(&TokenKind::LParen)
+            .map_err(|e| Error::parse(e.message.clone(), token_span))?;
+        let mut params = Vec::new();
+        if !sub.check(&TokenKind::RParen) {
+            loop {
+                let pname = sub
+                    .expect_ident()
+                    .map_err(|e| Error::parse(e.message.clone(), token_span))?;
+                sub.expect(&TokenKind::Colon)
+                    .map_err(|e| Error::parse(e.message.clone(), token_span))?;
+                let ty = sub
+                    .parse_type()
+                    .map_err(|e| Error::parse(e.message.clone(), token_span))?;
+                if sub.eat(&TokenKind::Eq) {
+                    return Err(Error::parse(
+                        "`@js` parameters cannot have defaults",
+                        token_span,
+                    ));
+                }
+                params.push(Param {
+                    name: pname,
+                    ty,
+                    default: None,
+                });
+                if !sub.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        sub.expect(&TokenKind::RParen)
+            .map_err(|e| Error::parse(e.message.clone(), token_span))?;
+        if !sub.at_end() {
+            return Err(Error::parse(
+                format!("unexpected trailing text in `@js` signature `{signature}`"),
+                token_span,
+            ));
+        }
+        // Sub-lexer spans are relative to the signature text; the
+        // signature starts right after `@js` in the main source.
+        let mut name = name;
+        name.span = remap_span(name.span, token_span);
+        let mut params = params;
+        for p in &mut params {
+            p.name.span = remap_span(p.name.span, token_span);
+            remap_type_spans(&mut p.ty, token_span);
+        }
+        Ok(JsDecl { name, params, body })
     }
 
     /// `"fn" identifier "(" [ parameters ] ")" [ ":" type ] block`
@@ -1021,6 +1120,7 @@ impl Parser {
                     span,
                 });
             }
+            TokenKind::Defer => return self.parse_defer(),
             // `typeof(x)` is a keyword in the lexer but is called like a
             // function; the checker/interpreter treat the name `typeof`
             // specially.
@@ -1046,6 +1146,54 @@ impl Parser {
         Ok(Expr {
             kind,
             span: tok.span,
+        })
+    }
+
+    /// `defer name(args)` — capture a call as data instead of executing
+    /// it. The argument syntax matches a call's (labels are parsed the
+    /// same way and rejected later by the checker, which keeps the error
+    /// span on the label itself).
+    fn parse_defer(&mut self) -> Result<Expr> {
+        let start = self.advance().span; // `defer`
+        let name = self.expect_ident()?;
+        self.expect(&TokenKind::LParen)?;
+        let mut args = Vec::new();
+        if !self.check(&TokenKind::RParen) {
+            loop {
+                let label = if matches!(self.peek().kind, TokenKind::Ident(_))
+                    && matches!(self.kind_at(1), TokenKind::Colon)
+                {
+                    let id = self.expect_ident()?;
+                    self.expect(&TokenKind::Colon)?;
+                    Some(id)
+                } else {
+                    None
+                };
+                let value = self.parse_expr()?;
+                let arg = match label {
+                    Some(label) => {
+                        let span = label.span.to(value.span);
+                        Expr {
+                            kind: ExprKind::NamedArg {
+                                label,
+                                expr: Box::new(value),
+                            },
+                            span,
+                        }
+                    }
+                    None => value,
+                };
+                args.push(arg);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        let close = self.expect(&TokenKind::RParen)?;
+        let span = start.to(close.span);
+        Ok(Expr {
+            kind: ExprKind::Defer { name, args },
+            span,
         })
     }
 
@@ -1694,4 +1842,49 @@ fn path_expr(inner: &str, span: Span) -> Result<Expr> {
         };
     }
     Ok(expr)
+}
+
+/// Remap a span from `@js` signature coordinates (relative to the
+/// signature text, which starts at `base.start + 3`, right after
+/// `@js`) into main-source coordinates.
+fn remap_span(span: Span, base: Span) -> Span {
+    Span {
+        start: base.start + 3 + span.start,
+        end: base.start + 3 + span.end,
+        line: base.line + span.line.saturating_sub(1),
+        col: if span.line <= 1 {
+            base.col + 3 + span.col.saturating_sub(1)
+        } else {
+            span.col
+        },
+        file: base.file,
+    }
+}
+
+fn remap_type_spans(te: &mut TypeExpr, base: Span) {
+    te.span = remap_span(te.span, base);
+    match &mut te.kind {
+        TypeExprKind::Named(_) => {}
+        TypeExprKind::Vec(t) | TypeExprKind::Option(t) => remap_type_spans(t, base),
+        TypeExprKind::Result(a, b) => {
+            remap_type_spans(a, base);
+            remap_type_spans(b, base);
+        }
+        TypeExprKind::Function { params, ret } => {
+            for p in params {
+                remap_type_spans(p, base);
+            }
+            remap_type_spans(ret, base);
+        }
+    }
+}
+
+/// `SHOW`, `BG_EFFECT1`, `_X`: ASCII uppercase letters, digits and
+/// underscores only, with at least one uppercase letter.
+fn is_screaming_snake(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && name.chars().any(|c| c.is_ascii_uppercase())
 }

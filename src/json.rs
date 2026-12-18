@@ -772,6 +772,21 @@ fn write_value(v: &Value, out: &mut String, depth: usize, layout: Layout) -> Res
                 None,
             ));
         }
+        Value::Js(v) => {
+            return Err(Error::runtime(
+                format!(
+                    "js value `{}` cannot be serialized to JSON; use `serialize(..)` to render it as JavaScript source",
+                    v.name
+                ),
+                None,
+            ));
+        }
+        Value::Deferred { name, .. } => {
+            return Err(Error::runtime(
+                format!("deferred call `{name}(...)` cannot be serialized to JSON"),
+                None,
+            ));
+        }
         Value::Vec(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
@@ -964,7 +979,12 @@ fn decode_at(
                 _ => Err(mismatch(&format!("a string naming a variant of `{name}`"))),
             }
         }
-        Type::Result(..) | Type::Void | Type::Descriptor | Type::Function(..) | Type::Host(..) => {
+        Type::Result(..)
+        | Type::Void
+        | Type::Descriptor
+        | Type::Function(..)
+        | Type::Host(..)
+        | Type::Js => {
             Err(format!("{path}: cannot decode into `{ty}`"))
         }
     }

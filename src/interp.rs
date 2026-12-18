@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::ast::{
     ArmBody, AssignOp, BinaryOp, Block, ElseBranch, Expr, ExprKind, FnDecl, IfCond, IfStmt,
-    LambdaBody, MatchArm, Pat, PatKind, Pattern, Stmt, StmtKind, TemplatePiece, UnaryOp,
+    JsDecl, LambdaBody, MatchArm, Pat, PatKind, Pattern, Stmt, StmtKind, TemplatePiece, UnaryOp,
 };
-use std::sync::Arc;
-use crate::check::{SOFT_BUILTINS, expr_key};
+use std::sync::{Arc, Mutex};
+use crate::check::{SOFT_BUILTINS, expr_key, resolve_type};
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::host::HostRegistry;
@@ -26,7 +26,7 @@ use std::time::Instant;
 use crate::Script;
 use crate::span::Span;
 use crate::types::Type;
-use crate::value::{Closure, Object, Value};
+use crate::value::{Closure, JsValue, Object, Value};
 
 /// Control-flow signal from executing a statement.
 #[derive(Debug)]
@@ -75,6 +75,12 @@ fn flow_result(r: std::result::Result<Flow, EvalError>) -> Result<Flow> {
 /// Binding introduced for the duration of a block: (name, value, mutable).
 type Binding = (String, Value, bool);
 
+/// Engine-owned persistent store for `@global` declarations:
+/// name -> (value, declared type). Shared across every execution on
+/// the owning `Engine` (the Lua `_G` analogue); seeded into the
+/// interpreter's global scope at run start, written back at the end.
+pub(crate) type GlobalStore = Arc<Mutex<HashMap<String, (Value, Type)>>>;
+
 pub struct Interpreter<'a> {
     host: &'a HostRegistry,
     print: &'a dyn Fn(&str),
@@ -89,6 +95,7 @@ pub struct Interpreter<'a> {
     output_bytes: usize,
     started: Option<Instant>,
     abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    globals: Option<GlobalStore>,
 }
 
 impl<'a> Interpreter<'a> {
@@ -117,6 +124,7 @@ impl<'a> Interpreter<'a> {
             output_bytes: 0,
             started: limits.max_duration.map(|_| Instant::now()),
             abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            globals: None,
         }
     }
 
@@ -125,6 +133,193 @@ impl<'a> Interpreter<'a> {
     pub fn with_abort(mut self, abort: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         self.abort = abort;
         self
+    }
+
+    /// Share the owning engine's `@global` store with this interpreter
+    /// (see `Engine::globals_handle`). Without it, `@global`
+    /// declarations are seeded nowhere and read as undefined.
+    pub fn with_globals(mut self, globals: GlobalStore) -> Self {
+        self.globals = Some(globals);
+        self
+    }
+
+    /// Owned `(name, name span, initializer, declared type)` for every
+    /// top-level `@global` declaration in the program (imported items
+    /// are spliced into the program, so they are included).
+    fn global_decls(&self) -> Vec<(String, Span, Expr, Option<Type>)> {
+        self.script
+            .program
+            .items
+            .iter()
+            .filter_map(|stmt| match &stmt.kind {
+                StmtKind::Var(v) if v.global => Some((
+                    v.name.name.clone(),
+                    v.name.span,
+                    v.init.clone(),
+                    self.script.info.global_types.get(&v.name.name).cloned(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Seed scope 0 with `@global` bindings from the engine store.
+    /// A global with no stored value yet evaluates its initializer
+    /// (once) and is stored immediately; a stored value whose type no
+    /// longer matches the declaration is a runtime error.
+    fn seed_globals(&mut self) -> Result<()> {
+        let Some(store) = self.globals.clone() else {
+            return Ok(());
+        };
+        for (name, span, init, expected) in self.global_decls() {
+            let stored = {
+                let map = store.lock().expect("globals lock poisoned");
+                map.get(&name).cloned()
+            };
+            let value = match stored {
+                Some((value, ty)) => {
+                    if let Some(exp) = &expected {
+                        if ty != *exp {
+                            return Err(Error::runtime(
+                                format!(
+                                    "global `{name}` holds a `{ty}` but this script declares `{exp}`; \
+                                     clear the engine globals or fix the declaration"
+                                ),
+                                Some(span),
+                            ));
+                        }
+                        if *exp == Type::Float {
+                            if let Value::Int(n) = value {
+                                Value::Float(n as f64)
+                            } else {
+                                value
+                            }
+                        } else {
+                            value
+                        }
+                    } else {
+                        value
+                    }
+                }
+                None => {
+                    let value = match self.eval_expr(&init) {
+                        Ok(v) => v,
+                        Err(EvalError::Runtime(e)) => return Err(e),
+                        Err(EvalError::EarlyReturn(v)) => v,
+                    };
+                    let ty = expected.clone().unwrap_or_else(|| value.type_of());
+                    store
+                        .lock()
+                        .expect("globals lock poisoned")
+                        .insert(name.clone(), (value.clone(), ty));
+                    value
+                }
+            };
+            // Duplicate `@global` names in one program are a checker
+            // error; if one slips through, the first seeding wins.
+            self.env.declare_global(&name, value, true);
+        }
+        Ok(())
+    }
+
+    /// Bind every `@js` declaration in the global scope as an
+    /// unbound `js` value (definition only). Calls resolve this
+    /// binding like a closure variable.
+    fn seed_js_names(&mut self) {
+        let decls: Vec<&JsDecl> = self
+            .script
+            .program
+            .items
+            .iter()
+            .filter_map(|stmt| match &stmt.kind {
+                StmtKind::Js(j) => Some(j),
+                _ => None,
+            })
+            .collect();
+        for decl in decls {
+            let params: Vec<(String, Type)> = decl
+                .params
+                .iter()
+                .map(|p| {
+                    let ty = resolve_type(&p.ty, &self.script.info).unwrap_or(Type::Json);
+                    (p.name.name.clone(), ty)
+                })
+                .collect();
+            let value = Value::Js(JsValue {
+                name: decl.name.name.clone(),
+                params,
+                body: decl.body.clone(),
+                args: None,
+            });
+            self.env.declare_global(&decl.name.name, value, false);
+        }
+    }
+
+    /// Bind arguments to an `@js` definition, producing a callable
+    /// `js` value. Arity and declared types are checked (the checker
+    /// already validated the call site; this guards values arriving
+    /// through variables), as is renderability as JSON literals.
+    fn bind_js_call(
+        &self,
+        def: &JsValue,
+        args: Vec<Value>,
+        span: Span,
+    ) -> std::result::Result<Value, EvalError> {
+        if args.len() != def.params.len() {
+            return Err(Error::runtime(
+                format!(
+                    "`{}` expects {} argument(s), got {}",
+                    def.name,
+                    def.params.len(),
+                    args.len()
+                ),
+                Some(span),
+            )
+            .into());
+        }
+        let mut bound = Vec::with_capacity(args.len());
+        for (v, (_, ty)) in args.into_iter().zip(&def.params) {
+            let v = if *ty == Type::Float {
+                if let Value::Int(n) = v {
+                    Value::Float(n as f64)
+                } else {
+                    v
+                }
+            } else {
+                v
+            };
+            if !value_conforms(&v, ty) {
+                return Err(Error::runtime(
+                    format!("argument must be `{ty}`, got `{}`", v.type_of()),
+                    Some(span),
+                )
+                .into());
+            }
+            bound.push(v);
+        }
+        JsValue::render_args(&bound).map_err(|msg| Error::runtime(msg, Some(span)))?;
+        Ok(Value::Js(JsValue {
+            name: def.name.clone(),
+            params: def.params.clone(),
+            body: def.body.clone(),
+            args: Some(bound),
+        }))
+    }
+
+    /// Write current `@global` values back to the engine store. Runs on
+    /// every exit path (success, error, abort) — mutations made before
+    /// a failure persist, like assignments to Lua globals.
+    fn flush_globals(&self) {
+        let Some(store) = &self.globals else {
+            return;
+        };
+        let mut map = store.lock().expect("globals lock poisoned");
+        for (name, _, _, expected) in self.global_decls() {
+            if let Some(value) = self.env.get(&name) {
+                let ty = expected.unwrap_or_else(|| value.type_of());
+                map.insert(name, (value.clone(), ty));
+            }
+        }
     }
 
     // ---- limits -------------------------------------------------------------------
@@ -184,7 +379,17 @@ impl<'a> Interpreter<'a> {
 
     /// Run top-level items in order. Function and type declarations are
     /// hoisted. A top-level `return expr;` becomes the script's result.
+    /// `@global` values are seeded from (and written back to) the
+    /// engine store around the run.
     pub fn run(&mut self) -> Result<Value> {
+        let result = self.run_inner();
+        self.flush_globals();
+        result
+    }
+
+    fn run_inner(&mut self) -> Result<Value> {
+        self.seed_globals()?;
+        self.seed_js_names();
         let script = self.script;
         for stmt in &script.program.items {
             if matches!(
@@ -192,6 +397,11 @@ impl<'a> Interpreter<'a> {
                 StmtKind::Fn(_) | StmtKind::Object(_) | StmtKind::Enum(_) | StmtKind::Import(_)
             ) {
                 continue;
+            }
+            if let StmtKind::Var(v) = &stmt.kind {
+                if v.global {
+                    continue; // seeded from the engine store, above
+                }
             }
             if let Flow::Return(v) = flow_result(self.exec_stmt(stmt))? {
                 return Ok(v);
@@ -202,7 +412,8 @@ impl<'a> Interpreter<'a> {
 
     /// Call a script function from the host. Only top-level `let`/`const`
     /// declarations are (re)initialised first; other top-level statements
-    /// do not run.
+    /// do not run. `@global` declarations are seeded from the engine
+    /// store instead, and written back when the call finishes.
     pub fn call_fn(&mut self, name: &str, args: Vec<Value>) -> Result<Value> {
         let script = self.script;
         let Some(decl) = self.fns.get(name).copied() else {
@@ -241,12 +452,19 @@ impl<'a> Interpreter<'a> {
             checked.push(v);
         }
 
+        self.seed_globals()?;
+        self.seed_js_names();
         for stmt in &script.program.items {
-            if matches!(stmt.kind, StmtKind::Var(_)) {
+            if let StmtKind::Var(v) = &stmt.kind {
+                if v.global {
+                    continue; // seeded from the engine store, above
+                }
                 let _ = flow_result(self.exec_stmt(stmt))?;
             }
         }
-        runtime_value(self.call_user(decl, checked, None))
+        let result = runtime_value(self.call_user(decl, checked, None));
+        self.flush_globals();
+        result
     }
 
     // ---- statements -----------------------------------------------------------
@@ -265,9 +483,11 @@ impl<'a> Interpreter<'a> {
                 Ok(Flow::Normal)
             }
             // Declarations are hoisted / compile-time only.
-            StmtKind::Object(_) | StmtKind::Fn(_) | StmtKind::Enum(_) | StmtKind::Import(_) => {
-                Ok(Flow::Normal)
-            }
+            StmtKind::Object(_)
+            | StmtKind::Fn(_)
+            | StmtKind::Enum(_)
+            | StmtKind::Import(_)
+            | StmtKind::Js(_) => Ok(Flow::Normal),
             StmtKind::Match { scrutinee, arms } => self.exec_match(scrutinee, arms, stmt.span),
             StmtKind::Expr(e) => {
                 self.eval_expr(e)?;
@@ -662,6 +882,19 @@ impl<'a> Interpreter<'a> {
                     self.call_fn_value(&callee_v, argv, e.span)
                 }
             },
+            // `defer name(args)`: evaluate the arguments now, capture the
+            // call as inert data — never invoked here (the host runs it,
+            // if at all).
+            ExprKind::Defer { name, args } => {
+                let mut argv = Vec::with_capacity(args.len());
+                for a in args {
+                    argv.push(self.eval_expr(a)?);
+                }
+                Ok(Value::Deferred {
+                    name: name.name.clone(),
+                    args: argv,
+                })
+            }
             // Labels are consumed by call handling before evaluation;
             // reaching one here just evaluates the value.
             ExprKind::NamedArg { expr, .. } => self.eval_expr(expr),
@@ -882,8 +1115,10 @@ impl<'a> Interpreter<'a> {
         // A closure stored in a variable shadows functions/host fns of
         // the same name in call position (lexical binding wins).
         if let Some(f) = self.env.get(name).cloned() {
-            if matches!(f, Value::Function(_)) {
-                return self.call_fn_value(&f, values, e.span);
+            match f {
+                Value::Function(_) => return self.call_fn_value(&f, values, e.span),
+                Value::Js(def) => return self.bind_js_call(&def, values, e.span),
+                _ => {}
             }
         }
 
@@ -959,6 +1194,13 @@ impl<'a> Interpreter<'a> {
             }
             "serialize" | "serialize_pretty" => {
                 return match values.first() {
+                    Some(Value::Js(v)) => {
+                        let text = v
+                            .render()
+                            .map_err(|msg| Error::runtime(msg, Some(e.span)))?;
+                        self.check_str_len(text.len(), e.span)?;
+                        Ok(Value::Str(text))
+                    }
                     Some(v) => {
                         let text = if name == "serialize" {
                             json::stringify(v)
@@ -1211,6 +1453,7 @@ impl<'a> Interpreter<'a> {
     ) -> std::result::Result<Value, EvalError> {
         match f {
             Value::Function(closure) => self.call_closure(closure, args, span),
+            Value::Js(def) => self.bind_js_call(def, args, span),
             other => Err(Error::runtime(
                 format!("`{}` is not callable", other.type_of()),
                 Some(span),
@@ -1603,6 +1846,7 @@ pub fn value_conforms(v: &Value, t: &Type) -> bool {
         (Value::Result(Err(x)), Type::Result(_, err)) => value_conforms(x, err),
         (Value::Type(_), Type::Descriptor) => true,
         (Value::Enum(e, _), Type::Enum(n)) => e == n,
+        (Value::Js(_), Type::Js) => true,
         _ => false,
     }
 }

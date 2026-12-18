@@ -1,6 +1,6 @@
 [package]
 name = "ntek"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 rust-version = "1.85"
 description = "ntek: a small, statically typed, Rust-inspired embedded scripting language"
@@ -21,9 +21,10 @@ path = "src/main.rs"
 [[bin]]
 name = "ntek-lsp"
 path = "src/bin/ntek-lsp.rs"
-
+# E:\_CODE\rust\ntek-language\tree-sitter-ntek\generate\zed\
 [workspace]
 members = ["crates/ntek-derive"]
+exclude = ["tree-sitter-ntek/zed-extensions", "tree-sitter-ntek/generate/zed"]
 
 [features]
 default = ["derive"]

@@ -43,7 +43,7 @@ use crate::value::Value;
 
 const KEYWORDS: &[&str] = &[
     "let", "const", "fn", "return", "try", "if", "else", "for", "in", "while", "json", "true",
-    "false", "match", "enum", "import",
+    "false", "match", "enum", "import", "defer",
 ];
 const CONTEXTUAL: &[&str] = &["some", "ok", "err", "none", "null"];
 const TYPES: &[&str] = &[
@@ -589,6 +589,7 @@ struct HostDecl {
     name: String,
     params: Vec<Type>,
     ret: Type,
+    doc: Option<String>,
 }
 
 impl HostDecl {
@@ -634,6 +635,7 @@ fn standard_host_decls() -> Vec<HostDecl> {
             name: hf.name,
             params: hf.params,
             ret: hf.ret,
+            doc: hf.doc,
         })
         .collect()
 }
@@ -755,10 +757,12 @@ impl Server {
         let ret = get_str(item, "ret")
             .and_then(parse_type_str)
             .unwrap_or(Type::Void);
+        let doc = get_str(item, "doc").map(|d| d.to_string());
         self.host.push(HostDecl {
             name: name.to_string(),
             params: param_types,
             ret,
+            doc,
         });
     }
 
@@ -978,7 +982,7 @@ impl Server {
     }
 
     fn hover(&self, params: &Value) -> Value {
-        let Some((_, text, offset)) = self.locate(params) else {
+        let Some((uri, text, offset)) = self.locate(params) else {
             return Value::Null;
         };
         let Some((word, start, end)) = word_at(text, offset) else {
@@ -992,6 +996,14 @@ impl Server {
             blocks.push(code_block(&d.detail));
         } else if let Some(h) = self.host.iter().find(|h| h.name == word) {
             blocks.push(code_block(&h.signature()));
+            if let Some(doc) = &h.doc {
+                blocks.push(doc.clone());
+            }
+        } else if let Some(path) = uri_to_path(&uri) {
+            let mut visited = Vec::new();
+            if let Some(detail) = self.hover_in_imports(&path, text, &word, &mut visited) {
+                blocks.push(code_block(&detail));
+            }
         }
         if let Some(doc) = builtin_doc(&word) {
             blocks.push(doc.to_string());
@@ -1097,6 +1109,41 @@ impl Server {
                     self.definition_in_imports(&path, &text, word, visited, member)
                 {
                     return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// Hover detail for a top-level name defined in an imported
+    /// module (transitively), mirroring `definition_in_imports`.
+    fn hover_in_imports(
+        &self,
+        from_file: &Path,
+        from_text: &str,
+        word: &str,
+        visited: &mut Vec<PathBuf>,
+    ) -> Option<String> {
+        for module in imports_of(from_text) {
+            for path in module_candidates(from_file, &module) {
+                if visited.contains(&path) {
+                    continue;
+                }
+                visited.push(path.clone());
+                let uri = uri_of(&path);
+                let Some(text) = self
+                    .docs
+                    .get(&uri)
+                    .cloned()
+                    .or_else(|| std::fs::read_to_string(&path).ok())
+                else {
+                    continue;
+                };
+                if let Some(d) = declarations(&text).iter().find(|d| d.name == word) {
+                    return Some(d.detail.clone());
+                }
+                if let Some(detail) = self.hover_in_imports(&path, &text, word, visited) {
+                    return Some(detail);
                 }
             }
         }
@@ -1489,6 +1536,30 @@ impl DefSearch<'_> {
             }
             StmtKind::Block(b) => self.visit_block(b),
             StmtKind::Expr(e) => self.visit_expr(e),
+            StmtKind::Js(j) => {
+                let detail = format!("@js {}(..)", j.name.name);
+                if self.contains(j.name.span.start, j.name.span.end) {
+                    self.found = Some((j.name.span.start, j.name.span.end));
+                    self.hover = Some(detail);
+                    return;
+                }
+                self.scopes.push(HashMap::new());
+                for p in &j.params {
+                    let pdetail = self.param_detail(p.name.span.start, p.ty.span.end);
+                    if self.contains(p.name.span.start, p.name.span.end) {
+                        self.found = Some((p.name.span.start, p.name.span.end));
+                        self.hover = Some(pdetail);
+                        return;
+                    }
+                    self.bind(&p.name.name, (p.name.span.start, p.name.span.end), pdetail);
+                }
+                self.scopes.pop();
+                self.bind(
+                    &j.name.name,
+                    (j.name.span.start, j.name.span.end),
+                    detail,
+                );
+            }
             StmtKind::Object(_) | StmtKind::Enum(_) | StmtKind::Import(_) => {}
         }
     }

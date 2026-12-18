@@ -1,0 +1,25 @@
+@js data(hello:int,something:str){
+ console.log("Hello World");
+}@
+
+@js execute(){
+executeAsModal(
+  async (e, d) => {
+    await batchPlay(
+      [
+        {
+          '_obj': 'newPlacedLayer',
+        },
+      ],
+      {}
+    );
+
+    await core.performMenuCommand({'commandID': -516});
+  },
+  {commandName: 'blur'}
+).catch((e) => console.log(e));
+
+}@
+
+// print("something {}", data(20, "what the fuck"));
+print("{}", execute());

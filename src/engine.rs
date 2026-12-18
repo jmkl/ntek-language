@@ -9,7 +9,7 @@ use crate::error::{Error, ErrorKind, Result};
 use std::sync::Arc;
 
 use crate::host::{HostFunction, HostRegistry, IntoHostFn};
-use crate::interp::Interpreter;
+use crate::interp::{GlobalStore, Interpreter};
 use crate::lexer::Lexer;
 use crate::limits::Limits;
 use crate::parser::Parser;
@@ -21,6 +21,19 @@ use crate::value::Value;
 pub struct Script {
     pub(crate) program: Program,
     pub(crate) info: TypeInfo,
+}
+
+impl Script {
+    /// Whether this script defines a user function with this name — the
+    /// same table [`Interpreter`] resolves calls against. Host functions
+    /// are *not* script-defined; they live in the [`Engine`]'s registry
+    /// (see [`Engine::call_host_fn`]).
+    pub fn defines_fn(&self, name: &str) -> bool {
+        self.program
+            .items
+            .iter()
+            .any(|stmt| matches!(&stmt.kind, StmtKind::Fn(f) if f.name.name == name))
+    }
 }
 
 /// Finds the source of `import a::b;` given the module path `"a::b"`.
@@ -69,6 +82,9 @@ pub struct Engine {
     limits: Limits,
     loader: Option<ModuleLoader>,
     abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Persistent `@global` store: name -> (value, declared type),
+    /// shared by every execution on this engine.
+    globals: GlobalStore,
     /// Extra `import` resolution directories for disk loading
     /// ([`Engine::compile_file`]), after the script's own directory.
     module_fallback_dirs: Vec<PathBuf>,
@@ -88,6 +104,7 @@ impl Engine {
             limits: Limits::default(),
             loader: None,
             abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            globals: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             module_fallback_dirs: global_module_dir().into_iter().collect(),
         }
     }
@@ -164,6 +181,7 @@ impl Engine {
             name: name.to_string(),
             params: <F as IntoHostFn<Args>>::param_types(),
             ret: <F as IntoHostFn<Args>>::ret_type(),
+            doc: None,
             callback: f.into_callback(),
         });
         self
@@ -178,6 +196,7 @@ impl Engine {
             name: name.to_string(),
             params,
             ret,
+            doc: None,
             callback: Arc::new(move |_args: &[Value]| -> Result<Value> {
                 Err(Error::host(format!(
                     "host function `{label}` is declared but not implemented"
@@ -202,8 +221,20 @@ impl Engine {
             name: name.to_string(),
             params,
             ret,
+            doc: None,
             callback: Arc::new(f),
         });
+        self
+    }
+
+    /// Attach documentation text to a registered host function;
+    /// editor tooling shows it on hover. Panics when no function
+    /// with that name is registered (a host programming error).
+    pub fn set_host_doc(&mut self, name: &str, doc: &str) -> &mut Self {
+        assert!(
+            self.host.set_doc(name, doc),
+            "no host function `{name}` to document"
+        );
         self
     }
 
@@ -474,6 +505,7 @@ impl Engine {
                                 | StmtKind::Object(_)
                                 | StmtKind::Enum(_)
                                 | StmtKind::Var(_)
+                                | StmtKind::Js(_)
                         )
                     {
                         return Err(Error::parse(
@@ -501,10 +533,20 @@ impl Engine {
         AbortHandle(self.abort.clone())
     }
 
+    /// A handle to this engine's persistent `@global` store (the
+    /// Lua-style global table): `run` and `call_fn` seed `@global`
+    /// declarations from it and write mutations back, so values
+    /// survive across executions for the engine's lifetime. One store
+    /// per engine — a shared `Arc<Engine>` shares one table.
+    pub fn globals_handle(&self) -> GlobalsHandle {
+        GlobalsHandle(self.globals.clone())
+    }
+
     /// Execute an already-compiled script.
     pub fn execute(&self, script: &Script) -> Result<Value> {
         Interpreter::new(&self.host, &*self.print, script, self.limits)
             .with_abort(self.abort.clone())
+            .with_globals(self.globals.clone())
             .run()
     }
 
@@ -516,9 +558,13 @@ impl Engine {
 
     /// Call a script-defined function from Rust. Top-level `let`/`const`
     /// declarations are initialised first; other top-level statements are not run.
+    /// `@global` declarations are seeded from the engine's persistent
+    /// store instead of their initializers (see
+    /// [`Engine::globals_handle`]).
     pub fn call_fn(&self, script: &Script, name: &str, args: Vec<Value>) -> Result<Value> {
         Interpreter::new(&self.host, &*self.print, script, self.limits)
             .with_abort(self.abort.clone())
+            .with_globals(self.globals.clone())
             .call_fn(name, args)
     }
 }
@@ -542,6 +588,29 @@ impl AbortHandle {
     /// Whether abort has been requested (and not yet reset).
     pub fn is_aborted(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Handle to an engine's persistent `@global` store. Cheap to clone
+/// and share across threads. Clearing a name makes the next execution
+/// re-evaluate its initializer — the way to apply a changed
+/// initializer or a changed declared type on reload.
+#[derive(Debug, Clone)]
+pub struct GlobalsHandle(GlobalStore);
+
+impl GlobalsHandle {
+    /// Drop every stored `@global` value.
+    pub fn clear(&self) {
+        self.0.lock().expect("globals lock poisoned").clear();
+    }
+
+    /// Drop one stored `@global` value; returns whether one was present.
+    pub fn remove(&self, name: &str) -> bool {
+        self.0
+            .lock()
+            .expect("globals lock poisoned")
+            .remove(name)
+            .is_some()
     }
 }
 

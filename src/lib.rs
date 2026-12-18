@@ -40,7 +40,7 @@ pub mod types;
 pub mod value;
 
 pub use convert::{FromValue, IntoValue, Typed};
-pub use engine::{AbortHandle, Engine, Script};
+pub use engine::{AbortHandle, Engine, GlobalsHandle, Script};
 pub use error::{Error, ErrorKind, Result};
 pub use host_io::{IoOptions, register_io_fns};
 #[cfg(feature = "terminal")]
@@ -52,4 +52,4 @@ pub use limits::Limits;
 #[cfg(feature = "derive")]
 pub use ntek_derive::{FromJsonValue, ToJsonValue};
 pub use types::Type;
-pub use value::{Closure, HostValue, Value};
+pub use value::{Closure, HostValue, JsValue, Value};

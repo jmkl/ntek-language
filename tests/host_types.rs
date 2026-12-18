@@ -119,6 +119,26 @@ fn host_values_print_by_type_name_and_refuse_json() {
 }
 
 #[test]
+fn host_function_docs_ride_along_signatures() {
+    let mut e = Engine::new();
+    e.register_fn("greet", |n: String| -> String { n });
+    e.set_host_doc("greet", "Greets by name.");
+    // Undocumented functions simply have no doc.
+    e.register_fn("plain", || -> i64 { 1 });
+    let sigs = e.host_signatures();
+    let g = sigs.iter().find(|s| s.name == "greet").unwrap();
+    assert_eq!(g.doc.as_deref(), Some("Greets by name."));
+    let p = sigs.iter().find(|s| s.name == "plain").unwrap();
+    assert_eq!(p.doc, None);
+}
+
+#[test]
+#[should_panic(expected = "no host function")]
+fn documenting_unknown_function_panics() {
+    Engine::new().set_host_doc("nope", "x");
+}
+
+#[test]
 #[should_panic(expected = "already registered")]
 fn duplicate_host_type_registration_panics() {
     let mut e = Engine::new();

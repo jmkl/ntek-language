@@ -60,6 +60,8 @@ pub enum StmtKind {
     },
     /// `import a::b;` (top level only)
     Import(Vec<Ident>),
+    /// `@js name(params) { raw JS }@` (top level only)
+    Js(JsDecl),
     Block(Block),
 }
 
@@ -73,10 +75,24 @@ pub struct Block {
 pub struct VarDecl {
     /// `true` for `let`, `false` for `const`.
     pub mutable: bool,
+    /// `@global NAME = ...;`: persistent engine-wide mutable (Lua-style
+    /// global table entry), top-level only, always mutable.
+    pub global: bool,
     pub name: Ident,
     /// `None` when the type is inferred from the initializer.
     pub ty: Option<TypeExpr>,
     pub init: Expr,
+}
+
+/// `@js name(p: T, ...) { body }@`: a raw JavaScript function snippet.
+/// `body` is verbatim source text (never tokenized by ntek); calling
+/// the declaration from ntek binds typed arguments and yields a `js`
+/// value that `serialize` renders as definition + call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsDecl {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -329,6 +345,16 @@ pub enum ExprKind {
     },
     /// `try expr` — evaluate, converting a raised error into `err(message)`.
     Try(Box<Expr>),
+    /// `defer name(args)` — capture a call as data (`Value::Deferred`)
+    /// without executing it: the callee must be a plain function name
+    /// (script-defined, builtin, or host), arguments are positional and
+    /// evaluated when the `defer` expression itself is evaluated. The
+    /// expression's type is `json`; the host decides when (or whether)
+    /// to run the captured call.
+    Defer {
+        name: Ident,
+        args: Vec<Expr>,
+    },
 }
 
 /// Which result/option constructor an expression builds.
