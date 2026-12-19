@@ -1,31 +1,32 @@
 import test;
 
+/// list dir recursively
 fn recursive(p: str): result<vec<str>, str> {
-    let result = list_dir(p) ?;
-    let r : vec<str >= [];
-    for i in result {
-        let np = path_join( [p, i]);
+  let result = list_dir(p) ?;
+  let r : vec<str >= [];
+  for i in result {
+    let np = path_join( [p, i]);
 
-        if is_dir(np) && ! ["target", ".git"].contains(i) {
-            let result = recursive(np) ?;
-            r.extend(result);
-        } else {
-            r.push(path_join( [p, i]));
-        }
+    if is_dir(np) && ! ["target", ".git"].contains(i) {
+      let result = recursive(np) ?;
+      r.extend(result);
+    } else {
+      r.push(path_join( [p, i]));
     }
-    return (r);
+  }
+  return (r);
 }
 
 fn read_me() : result<vec<str>, str> {
-    let p = path_dirname("E:/_CODE/rust/ntek-language/");
-    print("dir {p}");
-    let r = recursive(p) ?;
-    return ok(r);
+  let p = path_dirname("E:/_CODE/rust/ntek-language/");
+  print("dir {p}");
+  let r = recursive(p) ?;
+  return ok(r);
 }
 fn test() {
-    let num = 2;
-    let result = num > 2 ? "true" : "false";
-    print("{}", result);
+  let num = 2;
+  let result = num> 2 ? "true" : "false";
+  print("{}", result);
 }
 test();
 // match read_me() {

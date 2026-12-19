@@ -27,7 +27,7 @@ members = ["crates/ntek-derive"]
 exclude = ["tree-sitter-ntek/zed-extensions", "tree-sitter-ntek/generate/zed"]
 
 [features]
-default = ["derive"]
+default = ["derive", "terminal"]
 # Derive macros for the host-side ToJsonValue/FromJsonValue traits
 # (see crates/ntek-derive). The interpreter core itself stays dependency-free.
 derive = ["dep:ntek-derive"]
