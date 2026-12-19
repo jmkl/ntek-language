@@ -383,6 +383,189 @@ fn js_name_in(signature: &str, sig_start: usize) -> Option<(String, usize, usize
     Some((signature[start..i].to_string(), sig_start + start, sig_start + i))
 }
 
+/// One diagnostic per `@js` block whose body has unbalanced brackets.
+/// The body is raw JavaScript the ntek parser never looks inside; a
+/// cheap JS-aware scanner (strings, comments, template literals and
+/// regex literals are skipped) catches the common mistake of writing the
+/// function's own closing `}` before the block's `}@`.
+fn js_balance_diagnostics(text: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for t in tokens_of(text) {
+        let TokenKind::JsBlock { signature, body } = &t.kind else {
+            continue;
+        };
+        // The body starts after `@js` + signature + the opening `{`.
+        let body_start = t.span.start + "@js".len() + signature.len() + 1;
+        let Some((offset, message)) = check_js_balance(body) else {
+            continue;
+        };
+        let abs = (body_start + offset).min(text.len());
+        let end = text[abs..]
+            .chars()
+            .next()
+            .map(|c| abs + c.len_utf8())
+            .unwrap_or(abs);
+        out.push(Value::json_object([
+            ("range", range(text, abs, end)),
+            ("severity", i(1)),
+            ("source", s("ntek")),
+            ("code", s("js error")),
+            ("message", s(&message)),
+        ]));
+    }
+    out
+}
+
+/// First bracket/string problem in a JS body: (byte offset, message).
+fn check_js_balance(body: &str) -> Option<(usize, String)> {
+    #[derive(Debug)]
+    enum Frame {
+        /// An opened bracket: expected closer, offset of the opener.
+        Block(char, usize),
+        /// Inside a template literal's text.
+        Template(usize),
+        /// Inside `${ ... }` of a template.
+        Interp,
+    }
+    let bytes = body.as_bytes();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut i = 0;
+    // Last significant code char, to tell regex literals from division.
+    let mut prev: Option<u8> = None;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match stack.last() {
+            Some(Frame::Template(_)) => match c {
+                b'\\' => i += 2,
+                b'`' => {
+                    stack.pop();
+                    i += 1;
+                }
+                b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                    stack.push(Frame::Interp);
+                    i += 2;
+                }
+                _ => i += 1,
+            },
+            _ => match c {
+                b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                    i = body[i..].find('\n').map(|n| i + n + 1).unwrap_or(bytes.len());
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i = body[i + 2..]
+                        .find("*/")
+                        .map(|n| i + 2 + n + 2)
+                        .unwrap_or(bytes.len());
+                }
+                b'/' if regex_can_start(prev) => {
+                    // Regex literal: skip to the closing unescaped `/`.
+                    i += 1;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'\\' => i += 2,
+                            b'/' => {
+                                i += 1;
+                                break;
+                            }
+                            b'\n' => break, // not a regex after all
+                            _ => i += 1,
+                        }
+                    }
+                }
+                b'\'' | b'"' => {
+                    let quote = c;
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != quote && bytes[i] != b'\n' {
+                        i += if bytes[i] == b'\\' { 2 } else { 1 };
+                    }
+                    i += 1;
+                }
+                b'`' => {
+                    stack.push(Frame::Template(i));
+                    i += 1;
+                }
+                b'(' => {
+                    stack.push(Frame::Block(')', i));
+                    i += 1;
+                }
+                b'[' => {
+                    stack.push(Frame::Block(']', i));
+                    i += 1;
+                }
+                b'{' => {
+                    stack.push(Frame::Block('}', i));
+                    i += 1;
+                }
+                b')' | b']' | b'}' => {
+                    match stack.pop() {
+                        Some(Frame::Block(expected, _)) if expected as u8 == c => {}
+                        Some(Frame::Interp) if c == b'}' => {}
+                        Some(Frame::Block(expected, open)) => {
+                            return Some((
+                                i,
+                                format!(
+                                    "mismatched `{}` in @js body: expected `{expected}` for the `{}` at byte {open}",
+                                    c as char,
+                                    body.as_bytes()[open] as char
+                                ),
+                            ));
+                        }
+                        Some(Frame::Template(open)) => {
+                            return Some((
+                                i,
+                                format!(
+                                    "unclosed template literal in @js body (opened at byte {open})"
+                                ),
+                            ));
+                        }
+                        Some(Frame::Interp) => {
+                            return Some((
+                                i,
+                                "unexpected `}` in @js body (no `${` opened it)".to_string(),
+                            ));
+                        }
+                        None => {
+                            return Some((
+                                i,
+                                format!(
+                                    "unexpected `{}` in @js body: no bracket was opened \
+                                     (the block ends at the first `}}@`)",
+                                    c as char
+                                ),
+                            ));
+                        }
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            },
+        }
+        prev = Some(c);
+    }
+    match stack.pop() {
+        Some(Frame::Block(expected, open)) => Some((
+            open,
+            format!(
+                "unclosed `{}` in @js body: `{expected}` missing (the block ends at the first `}}@`)",
+                body.as_bytes()[open] as char
+            ),
+        )),
+        Some(Frame::Template(open)) => Some((
+            open,
+            format!("unclosed template literal in @js body (opened at byte {open})"),
+        )),
+        _ => None,
+    }
+}
+
+/// Can a `/` here start a regex literal (rather than divide)?
+fn regex_can_start(prev: Option<u8>) -> bool {
+    match prev {
+        None => true,
+        Some(c) => b"(,=:[!&|?{};+-*%<>~^".contains(&c),
+    }
+}
+
 /// Every name introduced anywhere in the file (for completion).
 fn scan_names(text: &str) -> BTreeMap<String, i64> {
     let tokens = tokens_of(text);
@@ -842,10 +1025,11 @@ impl Server {
             Some(path) => engine.check_at(text, &path),
             None => engine.check_all(text),
         };
-        errors
-            .iter()
-            .map(|e| Self::one_diagnostic(e, text))
-            .collect()
+        let mut out: Vec<Value> = errors.iter().map(|e| Self::one_diagnostic(e, text)).collect();
+        // `@js` bodies are opaque to the ntek parser: check their
+        // brackets/strings/comments here (see `js_balance_diagnostics`).
+        out.extend(js_balance_diagnostics(text));
+        out
     }
 
     fn one_diagnostic(e: &crate::error::Error, text: &str) -> Value {

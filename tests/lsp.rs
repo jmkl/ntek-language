@@ -837,6 +837,41 @@ fn doc_comments_follow_imports_in_hover_and_completion() {
 }
 
 #[test]
+fn unbalanced_js_bodies_are_reported() {
+    let mut server = Server::new();
+    // The function already closed before `}@`, so the body holds an
+    // extra `}` (the exact bug that broke create_solid).
+    let src = "@js f(){\n  foo();\n  }\n}@\nlet x = 1;\n";
+    let out = open(&mut server, URI, src);
+    let d = at(&out[0], "params.diagnostics.0");
+    assert_eq!(text_of(at(d, "code")), "js error");
+    let message = text_of(at(d, "message"));
+    assert!(message.contains("unexpected `}`"), "{message}");
+    assert_eq!(int_of(at(d, "range.start.line")), 2);
+    assert_eq!(int_of(at(d, "range.start.character")), 2);
+
+    // An unclosed opener names the opener.
+    let out = open(&mut server, URI, "@js e(){ if (x) { y(); }@\n");
+    let message = text_of(at(at(&out[0], "params.diagnostics.0"), "message"));
+    assert!(message.contains("unclosed `{`"), "{message}");
+
+    // Braces inside strings, comments, template literals and regex
+    // literals do not count.
+    let ok_src = concat!(
+        "@js a(){ let s = \"}\"; }@\n",
+        "@js b(){ // }\n}@\n",
+        "@js c(){ let t = `x${ {a: 1} }y`; }@\n",
+        "@js d(){ let r = /[{}]/; }@\n",
+    );
+    let out = open(&mut server, URI, ok_src);
+    assert!(
+        matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.is_empty()),
+        "{:?}",
+        at(&out[0], "params.diagnostics")
+    );
+}
+
+#[test]
 fn formatting_reindents_the_document() {
     let mut server = Server::new();
     open(
