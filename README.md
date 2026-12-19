@@ -226,12 +226,13 @@ print(greet(Person::Ann));
 An imported file may only contain `import`, `fn`, `json`, `enum`, `let` and
 `const`. Everything it declares joins one shared namespace (a name declared
 twice is an error that points at the second one), each file is loaded once,
-and imports are resolved from the directory of the script you run. Errors
+and imports are resolved from the directory of the file containing the
+`import` (a module's own imports look next to that module first). Errors
 inside a module are reported with that module's name and line.
 
 From Rust: `engine.compile_file(path)` / `run_file(path)` read modules from
 disk; for scripts that do not come from files give the engine a loader:
-`engine.set_module_loader(|name| Ok(source_of(name)))`.
+`engine.set_module_loader(|name, importer| Ok(source_of(name, importer)))`.
 
 ## Serialize / deserialize
 

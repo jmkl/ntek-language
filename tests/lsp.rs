@@ -468,6 +468,91 @@ fn go_to_definition_follows_imports() {
 }
 
 #[test]
+fn js_functions_from_imported_files_are_found() {
+    // `import script;` + `@js` declarations in the module: the whole
+    // `@js name(...) { ... }@` block is one lexer token, so the
+    // declaration scanner has to read the name out of the signature.
+    let dir = std::env::temp_dir().join(format!("ntek-lsp-jsimport-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("script.ntek"),
+        "@js blur_me() {\n  console.log(1);\n}@\n\n@js split_text() {\n  console.log(2);\n}@\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("photoshop.ntek"),
+        "import script;\n\nfn photoshop(): json {\n  return { B: { action: eval_script(blur_me()) } };\n}\n",
+    )
+    .unwrap();
+    let uri = format!(
+        "file:///{}",
+        dir.join("photoshop.ntek").to_string_lossy().replace('\\', "/")
+    );
+    let script_uri = format!(
+        "file:///{}",
+        dir.join("script.ntek").to_string_lossy().replace('\\', "/")
+    );
+    let mut server = Server::new();
+    open(&mut server, &uri, &std::fs::read_to_string(dir.join("photoshop.ntek")).unwrap());
+
+    // Cursor on the `blur_me` call (line 3) -> the name in script.ntek's
+    // `@js` signature (line 0, right after `@js `).
+    let line3 = "  return { B: { action: eval_script(blur_me()) } };";
+    let col = line3.find("blur_me").unwrap() as i64 + 2;
+    let reply = request(
+        &mut server,
+        30,
+        "textDocument/definition",
+        doc_pos(&uri, 3, col),
+    );
+    assert_eq!(text_of(at(&reply, "result.uri")), script_uri);
+    assert_eq!(int_of(at(&reply, "result.range.start.line")), 0);
+    assert_eq!(int_of(at(&reply, "result.range.start.character")), 4);
+
+    // Hover shows the @js signature.
+    let reply = request(&mut server, 31, "textDocument/hover", doc_pos(&uri, 3, col));
+    let md = text_of(at(&reply, "result.contents.value"));
+    assert!(md.contains("@js blur_me()"), "{md}");
+
+    // Document symbols of the module list both @js functions.
+    open(&mut server, &script_uri, &std::fs::read_to_string(dir.join("script.ntek")).unwrap());
+    let reply = request(
+        &mut server,
+        32,
+        "textDocument/documentSymbol",
+        Value::json_object([(
+            "textDocument",
+            Value::json_object([("uri", Value::Str(script_uri.clone()))]),
+        )]),
+    );
+    let names: Vec<&str> = at(&reply, "result")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.get("name").and_then(|v| v.as_str()).unwrap())
+        .collect();
+    assert_eq!(names, vec!["blur_me", "split_text"]);
+
+    // Completion offers the imported @js names.
+    let reply = request(
+        &mut server,
+        33,
+        "textDocument/completion",
+        doc_pos(&uri, 3, 44),
+    );
+    let labels: Vec<&str> = at(&reply, "result")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i.get("label").and_then(|v| v.as_str()).unwrap())
+        .collect();
+    assert!(labels.contains(&"blur_me"), "{labels:?}");
+    assert!(labels.contains(&"split_text"), "{labels:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn hover_shows_signatures_and_builtin_docs() {
     let mut server = Server::new();
     open(&mut server, URI, &format!("{SAMPLE}print(\"hi\");\n"));
@@ -678,6 +763,31 @@ fn formatting_reindents_the_document() {
         doc_pos(URI, 0, 0),
     );
     assert_eq!(at(&reply, "result"), &Value::Null);
+}
+
+#[test]
+fn formatting_honors_tab_size() {
+    let mut server = Server::new();
+    open(&mut server, URI, "fn f() {\nlet x = 1;\n}\n");
+    let params = Value::json_object([
+        (
+            "textDocument",
+            Value::json_object([("uri", Value::Str(URI.into()))]),
+        ),
+        (
+            "options",
+            Value::json_object([
+                ("tabSize", Value::Int(2)),
+                ("insertSpaces", Value::Bool(true)),
+            ]),
+        ),
+    ]);
+    let reply = request(&mut server, 31, "textDocument/formatting", params);
+    let edit = at(&reply, "result.0");
+    assert_eq!(
+        text_of(at(edit, "newText")),
+        "fn f() {\n  let x = 1;\n}\n"
+    );
 }
 
 #[test]

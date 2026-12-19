@@ -36,9 +36,11 @@ impl Script {
     }
 }
 
-/// Finds the source of `import a::b;` given the module path `"a::b"`.
+/// Finds the source of `import a::b;` given the module path `"a::b"` and
+/// the module path of the file the `import` sits in (`""` for the root
+/// script), so nested imports resolve relative to the importing file.
 type ModuleLoader =
-    Arc<dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync>;
+    Arc<dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync>;
 
 /// At most this many imported modules per script.
 const MAX_MODULES: usize = 256;
@@ -111,11 +113,12 @@ impl Engine {
 
     /// Decide where `import a::b;` finds its source (for scripts compiled with
     /// [`Engine::compile`]). The closure receives the module path `"a::b"`
-    /// and returns the module's source text or an error message.
-    /// [`Engine::compile_file`] reads modules from disk instead.
+    /// and the module path of the file containing the `import` (`""` for
+    /// the root script), and returns the module's source text or an error
+    /// message. [`Engine::compile_file`] reads modules from disk instead.
     pub fn set_module_loader(
         &mut self,
-        loader: impl Fn(&str) -> std::result::Result<String, String> + Send + Sync + 'static,
+        loader: impl Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync + 'static,
     ) -> &mut Self {
         self.loader = Some(Arc::new(loader));
         self
@@ -265,10 +268,12 @@ impl Engine {
         self.compile_with(source, "<script>", self.loader.as_deref())
     }
 
-    /// Compile a script file. `import a::b;` loads `a/b.ntek` relative to the
-    /// directory of this file, falling back to [`global_module_dir`]
-    /// (the per-user library directory) when no such file sits next to the
-    /// script, so `import fancylib;` works from any script.
+    /// Compile a script file. `import a::b;` loads `a/b.ntek` relative to
+    /// the directory of the file containing the `import` (the root script's
+    /// directory, or — inside a module — that module's own directory),
+    /// falling back to [`global_module_dir`] (the per-user library
+    /// directory) when no such file sits next to it, so `import fancylib;`
+    /// works from any script.
     pub fn compile_file(&self, path: &Path) -> Result<Script> {
         let source = std::fs::read_to_string(path)
             .map_err(|e| Error::host(format!("cannot read `{}`: {e}", path.display())))?;
@@ -294,7 +299,7 @@ impl Engine {
         &self,
         source: &str,
         name: &str,
-        loader: Option<&(dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync)>,
+        loader: Option<&(dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync)>,
     ) -> Result<Script> {
         // files[0] is the script itself; imported modules are appended.
         let mut files: Vec<(String, String)> = vec![(name.to_string(), source.to_string())];
@@ -326,7 +331,7 @@ impl Engine {
         &self,
         source: &str,
         name: &str,
-        loader: Option<&(dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync)>,
+        loader: Option<&(dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync)>,
     ) -> Vec<Error> {
         let mut files: Vec<(String, String)> = vec![(name.to_string(), source.to_string())];
         match self.prepare(&mut files, loader) {
@@ -350,17 +355,43 @@ impl Engine {
     fn file_loader(
         &self,
         path: &Path,
-    ) -> impl Fn(&str) -> std::result::Result<String, String> + Send + Sync {
-        let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let mut dirs = vec![base];
+    ) -> impl Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync {
+        let root_base = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut dirs = vec![root_base];
         for fallback in &self.module_fallback_dirs {
             if !dirs.contains(fallback) {
                 dirs.push(fallback.clone());
             }
         }
-        move |module: &str| -> std::result::Result<String, String> {
-            let mut last = String::new();
+        move |module: &str, importer: &str| -> std::result::Result<String, String> {
+            // Search the importing file's directory first, so `import
+            // script;` inside `apps/photoshop.ntek` finds `apps/script.ntek`
+            // next to it, not next to the root script. The importer's own
+            // location is re-derived with the same first-match rule that
+            // loaded it.
+            let mut search: Vec<std::path::PathBuf> = Vec::new();
+            if !importer.is_empty() {
+                for dir in &dirs {
+                    let mut p = dir.clone();
+                    for part in importer.split("::") {
+                        p.push(part);
+                    }
+                    p.set_extension("ntek");
+                    if p.is_file() {
+                        if let Some(parent) = p.parent() {
+                            search.push(parent.to_path_buf());
+                        }
+                        break;
+                    }
+                }
+            }
             for dir in &dirs {
+                if !search.contains(dir) {
+                    search.push(dir.clone());
+                }
+            }
+            let mut last = String::new();
+            for dir in &search {
                 let mut file = dir.clone();
                 for part in module.split("::") {
                     file.push(part);
@@ -378,7 +409,7 @@ impl Engine {
     fn build(
         &self,
         files: &mut Vec<(String, String)>,
-        loader: Option<&(dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync)>,
+        loader: Option<&(dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync)>,
     ) -> Result<Script> {
         let (program, info, errors) = self.prepare(files, loader)?;
         match errors.into_iter().next() {
@@ -393,7 +424,7 @@ impl Engine {
     fn prepare(
         &self,
         files: &mut Vec<(String, String)>,
-        loader: Option<&(dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync)>,
+        loader: Option<&(dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync)>,
     ) -> Result<(Program, TypeInfo, Vec<Error>)> {
         let source = files[0].1.clone();
         self.check_source_len(&source)?;
@@ -402,7 +433,7 @@ impl Engine {
 
         let mut loaded: HashMap<String, u16> = HashMap::new();
         let mut stack: Vec<String> = Vec::new();
-        let items = self.expand_imports(program, 0, files, &mut loaded, &mut stack, loader)?;
+        let items = self.expand_imports(program, 0, files, &mut loaded, &mut stack, "", loader)?;
         let program = Program { items };
 
         let (info, errors) = check::check_all(&program, &self.host);
@@ -434,7 +465,8 @@ impl Engine {
         files: &mut Vec<(String, String)>,
         loaded: &mut HashMap<String, u16>,
         stack: &mut Vec<String>,
-        loader: Option<&(dyn Fn(&str) -> std::result::Result<String, String> + Send + Sync)>,
+        importer: &str,
+        loader: Option<&(dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync)>,
     ) -> Result<Vec<Stmt>> {
         let mut imported: Vec<Stmt> = Vec::new();
         let mut own: Vec<Stmt> = Vec::new();
@@ -465,7 +497,7 @@ impl Engine {
                             span,
                         ));
                     };
-                    let source = load(&name).map_err(|msg| {
+                    let source = load(&name, importer).map_err(|msg| {
                         Error::parse(format!("cannot import `{name}`: {msg}"), span)
                     })?;
                     self.check_source_len(&source).map_err(|mut e| {
@@ -492,8 +524,9 @@ impl Engine {
                         .parse_program()
                         .map_err(|e| in_file(e, id))?;
 
-                    stack.push(name);
-                    let items = self.expand_imports(module, id, files, loaded, stack, loader)?;
+                    stack.push(name.clone());
+                    let items =
+                        self.expand_imports(module, id, files, loaded, stack, &name, loader)?;
                     stack.pop();
                     imported.extend(items);
                 }

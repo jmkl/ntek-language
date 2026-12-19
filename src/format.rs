@@ -9,7 +9,9 @@
 //!   spacing when they were written on one line, contain no comments, and
 //!   fit within [`WIDTH`] columns;
 //! - otherwise a group breaks: one element/statement per line, indented
-//!   4 spaces per level, closing bracket on its own line;
+//!   one level (4 spaces by default; [`format_source_with_indent`] lets
+//!   the caller choose the width, e.g. the editor's `tab_size`), closing
+//!   bracket on its own line;
 //! - blank lines between elements are preserved (collapsed to one max),
 //!   trailing whitespace is trimmed, and the file ends with a newline.
 //!
@@ -32,7 +34,7 @@ const WIDTH: usize = 120;
 /// line back to `indent`), preserving the body's relative indentation by
 /// stripping the whitespace prefix common to all interior lines first.
 /// Idempotent. Single-line blocks are returned unchanged.
-fn reindent_js_block(text: &str, indent: usize) -> String {
+fn reindent_js_block(text: &str, indent: usize, indent_width: usize) -> String {
     if !text.contains('\n') {
         return text.to_owned();
     }
@@ -74,7 +76,7 @@ fn reindent_js_block(text: &str, indent: usize) -> String {
         }
     }
 
-    let body_pad = "    ".repeat(indent + 1);
+    let body_pad = " ".repeat(indent_width * (indent + 1));
     let mut out = String::with_capacity(text.len() + body_pad.len() * lines.len());
     out.push_str(lines[0]);
     for line in &lines[1..last] {
@@ -86,7 +88,7 @@ fn reindent_js_block(text: &str, indent: usize) -> String {
     }
     out.push('\n');
     if closing_only {
-        out.push_str(&"    ".repeat(indent));
+        out.push_str(&" ".repeat(indent_width * indent));
         out.push_str("}@");
     } else {
         out.push_str(&body_pad);
@@ -434,6 +436,7 @@ fn bump_state(st: &mut SpaceState, leaf: &Leaf) {
 struct Renderer<'a> {
     source: &'a str,
     items: &'a [Leaf],
+    indent_width: usize,
 }
 
 impl<'a> Renderer<'a> {
@@ -523,13 +526,13 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    fn newline_indent(out: &mut String, col: &mut usize, indent: usize, blank: bool) {
+    fn newline_indent(&self, out: &mut String, col: &mut usize, indent: usize, blank: bool) {
         if blank {
             out.push('\n');
         }
         out.push('\n');
-        out.push_str(&"    ".repeat(indent));
-        *col = indent * 4;
+        out.push_str(&" ".repeat(self.indent_width * indent));
+        *col = indent * self.indent_width;
     }
 
     /// Renders a sequence of sibling nodes. The cursor must already be at
@@ -604,7 +607,7 @@ impl<'a> Renderer<'a> {
                     || (matches!(first, LeafKind::LineComment | LeafKind::BlockComment)
                         && prev_end_line.is_some_and(|l| start_line > l))
                 {
-                    Self::newline_indent(out, col, indent, blank);
+                    self.newline_indent(out, col, indent, blank);
                     own_line = true;
                     // At a fresh line start no separating space is due;
                     // prev/prev2/question/generic state carries over.
@@ -655,7 +658,7 @@ impl<'a> Renderer<'a> {
                 let text = leaf.text(self.source);
                 let text: Cow<'_, str> =
                     if matches!(leaf.kind, LeafKind::Tok(TokenKind::JsBlock { .. })) {
-                        Cow::Owned(reindent_js_block(text, indent))
+                        Cow::Owned(reindent_js_block(text, indent, self.indent_width))
                     } else if matches!(leaf.kind, LeafKind::LineComment) {
                         Cow::Borrowed(text.strip_suffix('\r').unwrap_or(text))
                     } else {
@@ -708,12 +711,12 @@ impl<'a> Renderer<'a> {
                     out.push_str(open_leaf.text(self.source));
                     bump_state(st, open_leaf);
                     out.push('\n');
-                    out.push_str(&"    ".repeat(indent + 1));
-                    *col = (indent + 1) * 4;
+                    out.push_str(&" ".repeat(self.indent_width * (indent + 1)));
+                    *col = (indent + 1) * self.indent_width;
                     self.render_seq(children, indent + 1, out, col, st);
                     out.push('\n');
-                    out.push_str(&"    ".repeat(indent));
-                    *col = indent * 4;
+                    out.push_str(&" ".repeat(self.indent_width * indent));
+                    *col = indent * self.indent_width;
                     let close_leaf = &self.items[*close];
                     out.push_str(close_leaf.text(self.source));
                     *col += close_leaf.text(self.source).chars().count();
@@ -730,7 +733,18 @@ impl<'a> Renderer<'a> {
     }
 }
 
+/// Default indentation width used by [`format_source`]: 4 spaces.
+pub const DEFAULT_INDENT_WIDTH: usize = 4;
+
+/// Formats with the default indentation width ([`DEFAULT_INDENT_WIDTH`]).
 pub fn format_source(source: &str) -> Result<String> {
+    format_source_with_indent(source, DEFAULT_INDENT_WIDTH)
+}
+
+/// Formats `source` with `indent_width` spaces per nesting level (clamped
+/// to `1..=16`). The language server passes the editor's `tab_size` here.
+pub fn format_source_with_indent(source: &str, indent_width: usize) -> Result<String> {
+    let indent_width = indent_width.clamp(1, 16);
     let tokens: Vec<crate::token::Token> = Lexer::new(source)
         .tokenize()?
         .into_iter()
@@ -763,6 +777,7 @@ pub fn format_source(source: &str) -> Result<String> {
     let renderer = Renderer {
         source,
         items: &items,
+        indent_width,
     };
     let mut out = String::new();
     let mut col = 0usize;
@@ -776,7 +791,7 @@ pub fn format_source(source: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::format_source;
+    use super::{format_source, format_source_with_indent};
 
     fn fmt(src: &str) -> String {
         format_source(src).expect("must format")
@@ -788,6 +803,21 @@ mod tests {
         assert_eq!(
             fmt(src),
             "fn f() {\n    let x = 1;\n    if true {\n        print(\"{}\", x);\n    }\n}\n"
+        );
+    }
+
+    #[test]
+    fn indent_width_is_configurable() {
+        let src = "fn f() {\nlet x = 1;\nif true {\nprint(\"{}\", x);\n}\n}\n";
+        assert_eq!(
+            format_source_with_indent(src, 2).unwrap(),
+            "fn f() {\n  let x = 1;\n  if true {\n    print(\"{}\", x);\n  }\n}\n"
+        );
+        // `@js` bodies follow the same width.
+        let src = "@js f() {\na();\n}@\n";
+        assert_eq!(
+            format_source_with_indent(src, 2).unwrap(),
+            "@js f() {\n  a();\n}@\n"
         );
     }
 

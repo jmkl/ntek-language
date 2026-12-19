@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use common::{lines, run_with};
 use ntek::{Engine, ErrorKind};
 
-fn load(name: &str) -> Result<String, String> {
+fn load(name: &str, _importer: &str) -> Result<String, String> {
     let source = match name {
         "math" => {
             "const BASE = 10;\n\
@@ -156,6 +156,40 @@ fn import_works_with_files_next_to_the_script() {
         .compile_file(&dir.join("does_not_exist.ntek"))
         .unwrap_err();
     assert!(e.message.contains("cannot read"), "{e}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nested_imports_resolve_next_to_the_importing_module() {
+    // main.ntek -> apps::photoshop -> script: `script.ntek` sits next to
+    // `photoshop.ntek`, not next to the root script.
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("ntek-nested-import-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("apps")).unwrap();
+    std::fs::write(
+        dir.join("main.ntek"),
+        "import apps::photoshop;\nprint(\"{}\", photoshop());\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("apps/photoshop.ntek"),
+        "import script;\nfn photoshop(): int { return script_val(); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("apps/script.ntek"),
+        "fn script_val(): int { return 7; }\n",
+    )
+    .unwrap();
+
+    let out = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&out);
+    let mut engine = Engine::new();
+    engine.set_module_fallback_dirs(vec![]);
+    engine.on_print(move |line| sink.lock().unwrap().push(line.to_string()));
+    engine.run_file(&dir.join("main.ntek")).unwrap();
+    assert_eq!(*out.lock().unwrap(), ["7"]);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

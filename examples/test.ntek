@@ -28,8 +28,8 @@ fn print_me() {
     }
 }@
 
-let test = serialize(something(true));
-print("{}",test);
+// let test = serialize(something(true));
+// print("{}",test);
 
 // let e = exec( ["git", "status"]);
 // print("hello {}", e);

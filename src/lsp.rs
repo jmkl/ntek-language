@@ -33,7 +33,7 @@ use crate::ast::{
 };
 use crate::check::resolve_type;
 use crate::engine::Engine;
-use crate::format::format_source;
+use crate::format::format_source_with_indent;
 use crate::host_io::{IoOptions, register_io_fns};
 use crate::lexer::Lexer;
 use crate::parser::Parser;
@@ -397,6 +397,24 @@ fn declarations(text: &str) -> Vec<Decl> {
         if depth != 0 {
             continue;
         }
+        // `@js name(...) { ... }@` is captured by the lexer as one token;
+        // the name lives in the signature text, not in a following token.
+        if let TokenKind::JsBlock { signature, .. } = &tokens[idx].kind {
+            if let Some((name, name_start, name_end)) =
+                js_name_in(signature, tokens[idx].span.start + "@js".len())
+            {
+                out.push(Decl {
+                    name,
+                    kind: 12,
+                    name_start,
+                    name_end,
+                    start: tokens[idx].span.start,
+                    end: tokens[idx].span.end,
+                    detail: format!("@js {} {{ ... }}@", signature.trim()),
+                });
+            }
+            continue;
+        }
         let kind = match &tokens[idx].kind {
             TokenKind::Fn => 12,
             TokenKind::Enum => 10,
@@ -464,6 +482,27 @@ fn declarations(text: &str) -> Vec<Decl> {
     out
 }
 
+/// The name of a `@js` declaration and its absolute span in the source,
+/// from the signature text captured by the lexer (`sig_start` is the
+/// offset just past `@js`). `None` for a malformed signature.
+fn js_name_in(signature: &str, sig_start: usize) -> Option<(String, usize, usize)> {
+    let bytes = signature.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && (bytes[i] as char).is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    while i < bytes.len()
+        && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_')
+    {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    Some((signature[start..i].to_string(), sig_start + start, sig_start + i))
+}
+
 /// Every name introduced anywhere in the file (for completion).
 fn scan_names(text: &str) -> BTreeMap<String, i64> {
     let tokens = tokens_of(text);
@@ -479,6 +518,11 @@ fn scan_names(text: &str) -> BTreeMap<String, i64> {
             }
             (TokenKind::Fn, Some(TokenKind::Ident(n))) => {
                 map.insert(n.clone(), 3);
+            }
+            (TokenKind::JsBlock { signature, .. }, _) => {
+                if let Some((name, _, _)) = js_name_in(signature, tokens[w].span.start + 3) {
+                    map.insert(name, 3);
+                }
             }
             (TokenKind::Enum, Some(TokenKind::Ident(n))) => {
                 map.insert(n.clone(), 13);
@@ -953,7 +997,8 @@ impl Server {
     }
 
     /// Full-document formatting as a single whole-document edit (the
-    /// formatter is token-based; see `crate::format`). Unparseable or
+    /// formatter is token-based; see `crate::format`). The editor's
+    /// `FormattingOptions.tabSize` is honored; unparseable or
     /// already-formatted documents produce no edits.
     fn formatting(&self, params: &Value) -> Value {
         let Some(uri) = get(params, "textDocument").and_then(|d| get_str(d, "uri")) else {
@@ -962,7 +1007,11 @@ impl Server {
         let Some(text) = self.docs.get(uri) else {
             return Value::Null;
         };
-        let Ok(formatted) = format_source(text) else {
+        let tab_size = get(params, "options")
+            .and_then(|o| get_int(o, "tabSize"))
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(crate::format::DEFAULT_INDENT_WIDTH);
+        let Ok(formatted) = format_source_with_indent(text, tab_size) else {
             return Value::Null;
         };
         if formatted == *text {
@@ -1171,7 +1220,7 @@ impl Server {
     }
 
     fn completion(&self, params: &Value) -> Value {
-        let Some((_, text, offset)) = self.locate(params) else {
+        let Some((uri, text, offset)) = self.locate(params) else {
             return arr(Vec::new());
         };
         let mut items: Vec<Value> = Vec::new();
@@ -1214,12 +1263,68 @@ impl Server {
             .copied()
             .chain(BUILTIN_FUNCTIONS.iter().map(|(n, _)| *n))
             .collect();
+        let mut offered: Vec<String> = builtin_names.iter().map(|s| s.to_string()).collect();
         for (name, kind) in scan_names(text) {
-            if !builtin_names.contains(&name.as_str()) {
+            if !offered.contains(&name) {
                 items.push(item(&name, kind, "declared in this file"));
+                offered.push(name);
+            }
+        }
+        // Top-level names from imported modules (transitively — the same
+        // modules go-to-definition walks), so `import script;` makes
+        // `blur_me` & friends completable here.
+        for (name, kind, module) in self.imported_decls(&uri, text) {
+            if !offered.contains(&name) {
+                items.push(item(&name, kind, &format!("imported from `{module}`")));
+                offered.push(name);
             }
         }
         arr(items)
+    }
+
+    /// Every top-level declaration reachable through `import`s from the
+    /// document at `uri`, as (name, symbol kind, module) triples in
+    /// resolution order, duplicates removed.
+    fn imported_decls(&self, uri: &str, text: &str) -> Vec<(String, i64, String)> {
+        let mut out: Vec<(String, i64, String)> = Vec::new();
+        let Some(path) = uri_to_path(uri) else {
+            return out;
+        };
+        let mut visited = Vec::new();
+        self.imported_decls_into(&path, text, &mut visited, &mut out);
+        out
+    }
+
+    fn imported_decls_into(
+        &self,
+        from_file: &Path,
+        from_text: &str,
+        visited: &mut Vec<PathBuf>,
+        out: &mut Vec<(String, i64, String)>,
+    ) {
+        for module in imports_of(from_text) {
+            for path in module_candidates(from_file, &module) {
+                if visited.contains(&path) {
+                    continue;
+                }
+                visited.push(path.clone());
+                let uri = uri_of(&path);
+                let Some(text) = self
+                    .docs
+                    .get(&uri)
+                    .cloned()
+                    .or_else(|| std::fs::read_to_string(&path).ok())
+                else {
+                    continue;
+                };
+                for d in declarations(&text) {
+                    if !out.iter().any(|(n, _, _)| *n == d.name) {
+                        out.push((d.name, d.kind, module.clone()));
+                    }
+                }
+                self.imported_decls_into(&path, &text, visited, out);
+            }
+        }
     }
 }
 

@@ -1,25 +1,54 @@
 @js data(hello:int,something:str){
- console.log("Hello World");
+    console.log("Hello World");
 }@
 
 @js execute(){
-executeAsModal(
-  async (e, d) => {
-    await batchPlay(
-      [
-        {
-          '_obj': 'newPlacedLayer',
-        },
-      ],
-      {}
-    );
+    executeAsModal(
+      async (e, d) => {
+        await batchPlay(
+          [
+            {
+              '_obj': 'newPlacedLayer',
+            },
+          ],
+          {}
+        );
 
-    await core.performMenuCommand({'commandID': -516});
-  },
-  {commandName: 'blur'}
-).catch((e) => console.log(e));
+        await core.performMenuCommand({'commandID': -516});
+      },
+      {commandName: 'blur'}
+    ).catch((e) => console.log(e));
 
+}@
+@js executeAsModal(){
+    executeAsModal(
+      async (e, d) => {
+        await batchPlay(
+          [
+            {
+              '_obj': 'newPlacedLayer',
+            },
+          ],
+          {}
+        );
+
+        await core.performMenuCommand({'commandID': -516});
+      },
+      {commandName: 'blur'}
+    )
 }@
 
 // print("something {}", data(20, "what the fuck"));
-print("{}", execute());
+// print("{}", execute());
+//
+fn combine_js() {
+    print("{}", data(10, "Hello"));
+}
+
+if args().len() > 0 {
+    for x in args() {
+        if x == "combine" {
+            combine_js();
+        }
+    }
+}
