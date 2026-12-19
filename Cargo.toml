@@ -32,8 +32,8 @@ default = ["derive", "terminal"]
 # (see crates/ntek-derive). The interpreter core itself stays dependency-free.
 derive = ["dep:ntek-derive"]
 # Terminal UI host functions (raw mode, key polling, alternate screen)
-# for TUI scripts and games. Opt-in only: default builds link no
-# terminal crate and the interpreter core stays dependency-free.
+# for TUI scripts and games. On by default (the desktop app needs it for
+# its menus); the interpreter core itself stays dependency-free.
 terminal = ["dep:crossterm"]
 
 # Zero runtime dependencies on purpose: the interpreter core stays tiny and
