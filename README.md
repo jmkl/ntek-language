@@ -47,6 +47,9 @@ Host functions can take/return `i64`, `f64`, `bool`, `String`, `Vec<T>`,
 ```text
 ntek run   script.ntek    # type-check, then execute
 ntek check script.ntek    # type-check only
+ntek help                 # every built-in and host function, with docs
+ntek help io              # one category: functions | methods | io | term | all
+ntek help --write         # dump the reference to %APPDATA%/ntek/builtins.md
 ```
 
 ## Layout

@@ -17,6 +17,7 @@
 extern crate self as ntek;
 
 pub mod ast;
+pub mod builtin_docs;
 pub mod check;
 pub mod convert;
 pub mod engine;

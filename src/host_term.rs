@@ -199,5 +199,17 @@ pub fn register_terminal_fns(engine: &mut Engine) -> &mut Engine {
             }
         },
     );
+    for (name, doc) in [
+        ("term_enter", "Enter raw mode and the alternate screen."),
+        ("term_leave", "Leave raw mode and the alternate screen."),
+        ("term_clear", "Clear the screen and move to (0, 0)."),
+        ("term_at", "Move to (x, y) and print text there."),
+        ("term_size", "The terminal size as [columns, rows]."),
+        ("key_in", "Wait up to ms for a key press (none on timeout)."),
+        ("menu", "Show a menu and return the picked item (none when cancelled)."),
+        ("menu_multi", "Show a multi-select menu and return the picked items."),
+    ] {
+        engine.set_host_doc(name, doc);
+    }
     engine
 }

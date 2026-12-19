@@ -18,6 +18,7 @@ ntek - embedded scripting language for JSON
 USAGE:
     ntek run   [options] <file> [args...]    type-check and execute a script
     ntek check [options] <file>              type-check a script without executing it
+    ntek help [category] [--write]           list built-ins and their documentation
     ntek dump-hosts                          print IO host-function declarations as JSON
     ntek associate                           register the .ntek file association (Windows)
 
@@ -72,7 +73,10 @@ fn real_main() -> ExitCode {
     // Implicit run: `ntek script.ntek` (also the env-shebang shape
     // once flags are hoisted) runs the file.
     if let Some(first) = args.first().map(String::as_str) {
-        if !matches!(first, "run" | "check" | "dump-hosts" | "associate" | "--version" | "-V")
+        if !matches!(
+            first,
+            "run" | "check" | "help" | "dump-hosts" | "associate" | "--version" | "-V"
+        )
             && (first.ends_with(".ntek") || Path::new(first).exists())
         {
             args.insert(0, "run".to_string());
@@ -128,6 +132,9 @@ fn real_main() -> ExitCode {
     }
     if command == "associate" {
         return associate();
+    }
+    if command == "help" {
+        return help_command(&args[1..]);
     }
     if command != "run" && command != "check" {
         return usage_error(&format!("unknown command `{command}`"));
@@ -210,6 +217,206 @@ fn pause_on_exit() -> bool {
     !["NU_VERSION", "PROMPT", "PSModulePath", "SHELL"]
         .iter()
         .any(|name| std::env::var_os(name).is_some())
+}
+
+// ---- built-in reference (`ntek help`) -------------------------------------
+
+/// `ntek help` categories, in menu order.
+const HELP_CATEGORIES: &[(&str, &str)] = &[
+    (
+        "functions",
+        "core built-ins: print, format, math, conversions, serialize",
+    ),
+    ("methods", "methods on str / vec / json values"),
+    ("io", "IO host functions: files, env, stdin, exec, exit"),
+    (
+        "term",
+        "terminal host functions: raw mode, key polling, menus (TUI)",
+    ),
+];
+
+fn help_menu() -> String {
+    let mut out = String::from(
+        "ntek - embedded scripting language for JSON\n\n\
+         USAGE:\n    ntek help [category] [--write]\n\nCATEGORIES:\n",
+    );
+    for (name, about) in HELP_CATEGORIES {
+        out.push_str(&format!("    {name:<10} {about}\n"));
+    }
+    out.push_str(
+        "    all        every category above\n\n\
+         --write dumps the reference to a file (%APPDATA%/ntek/builtins.md) and prints its path.\n",
+    );
+    out
+}
+
+/// An engine with the IO host functions registered, for their docs.
+fn io_engine() -> Engine {
+    let mut engine = Engine::new();
+    register_io_fns(
+        &mut engine,
+        IoOptions {
+            allow_exit: true,
+            allow_exec: true,
+            ..Default::default()
+        },
+    );
+    engine
+}
+
+fn terminal_engine() -> Engine {
+    let mut engine = Engine::new();
+    #[cfg(feature = "terminal")]
+    register_terminal_fns(&mut engine);
+    engine
+}
+
+/// `name(params): ret` plus its doc, for every host fn on `engine`, sorted.
+fn host_entries(engine: &Engine) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = engine
+        .host_signatures()
+        .iter()
+        .map(|hf| {
+            let params: Vec<String> = hf.params.iter().map(|t| t.to_string()).collect();
+            (
+                format!("{}({}): {}", hf.name, params.join(", "), hf.ret),
+                hf.doc.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+fn doc_entries(items: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = items
+        .iter()
+        .map(|(name, doc)| (name.to_string(), doc.to_string()))
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// One section per requested category (`"all"` = every category).
+fn help_sections(category: &str) -> Result<Vec<(&'static str, Vec<(String, String)>)>, String> {
+    use ntek::builtin_docs::{BUILTIN_FUNCTIONS, METHODS};
+    let all = category == "all";
+    if !all && !HELP_CATEGORIES.iter().any(|(n, _)| *n == category) {
+        return Err(format!("unknown category `{category}`"));
+    }
+    let mut out = Vec::new();
+    let io = io_engine();
+    let term = terminal_engine();
+    if all || category == "functions" {
+        // Host functions (IO, terminal) are documented under their own
+        // category; keep `functions` to the core built-ins.
+        let core: Vec<(&str, &str)> = BUILTIN_FUNCTIONS
+            .iter()
+            .copied()
+            .filter(|(name, _)| !io.has_fn(name) && !term.has_fn(name))
+            .collect();
+        out.push(("functions", doc_entries(&core)));
+    }
+    if all || category == "methods" {
+        out.push(("methods", doc_entries(METHODS)));
+    }
+    if all || category == "io" {
+        out.push(("io", host_entries(&io)));
+    }
+    if all || category == "term" {
+        if term.host_signatures().is_empty() {
+            out.push((
+                "term",
+                vec![(
+                    "(terminal functions not compiled in)".to_string(),
+                    "build with the `terminal` feature".to_string(),
+                )],
+            ));
+        } else {
+            out.push(("term", host_entries(&term)));
+        }
+    }
+    Ok(out)
+}
+
+/// Plain-text listing: the signature line, then the doc indented below it.
+fn render_sections(sections: &[(&str, Vec<(String, String)>)]) -> String {
+    let mut out = String::new();
+    for (title, entries) in sections {
+        out.push_str(&format!("{title}\n\n"));
+        for (head, doc) in entries {
+            out.push_str(&format!("{head}\n"));
+            for line in doc.lines() {
+                out.push_str(&format!("    {line}\n"));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Markdown dump: one bullet per entry.
+fn render_markdown(sections: &[(&str, Vec<(String, String)>)]) -> String {
+    let mut out = String::from(
+        "# ntek built-in reference\n\nGenerated by `ntek help --write`.\n\n",
+    );
+    for (title, entries) in sections {
+        out.push_str(&format!("## {title}\n\n"));
+        for (head, doc) in entries {
+            if doc.is_empty() {
+                out.push_str(&format!("- `{head}`\n"));
+            } else {
+                out.push_str(&format!("- `{head}` - {}\n", doc.replace('\n', " ")));
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn help_file_path() -> std::path::PathBuf {
+    match std::env::var_os("APPDATA") {
+        Some(dir) => std::path::PathBuf::from(dir).join("ntek").join("builtins.md"),
+        None => std::env::current_dir()
+            .unwrap_or_default()
+            .join("ntek-builtins.md"),
+    }
+}
+
+fn help_command(rest: &[String]) -> ExitCode {
+    let write = rest.iter().any(|a| a == "--write");
+    let category = rest
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .map(String::as_str);
+    if category.is_none() && !write {
+        print!("{}", help_menu());
+        return ExitCode::SUCCESS;
+    }
+    let sections = match help_sections(category.unwrap_or("all")) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}\n\n{}", help_menu());
+            return ExitCode::from(2);
+        }
+    };
+    if write {
+        let path = help_file_path();
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("error: cannot create {}: {e}", parent.display());
+                return ExitCode::FAILURE;
+            }
+        }
+        if let Err(e) = std::fs::write(&path, render_markdown(&sections)) {
+            eprintln!("error: cannot write {}: {e}", path.display());
+            return ExitCode::FAILURE;
+        }
+        println!("{}", path.display());
+    } else {
+        print!("{}", render_sections(&sections));
+    }
+    ExitCode::SUCCESS
 }
 
 /// `ntek associate`: make `.ntek` files runnable like a Unix script.
@@ -333,6 +540,64 @@ mod shebang_flag_tests {
         );
         assert!(shebang_flags("print(1);\n").is_empty());
         assert_eq!(shebang_flags("#!/usr/bin/env ntek --bogus\n"), ["bogus"]);
+    }
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::{HELP_CATEGORIES, help_menu, help_sections, render_markdown, render_sections};
+
+    #[test]
+    fn the_menu_lists_every_category() {
+        let menu = help_menu();
+        for (name, _) in HELP_CATEGORIES {
+            assert!(menu.contains(name), "`{name}` missing from the menu");
+        }
+    }
+
+    #[test]
+    fn every_category_renders_with_documentation() {
+        // functions: the doc tables, with the shared BUILTIN_FUNCTIONS text.
+        let sections = help_sections("functions").unwrap();
+        let print = sections[0]
+            .1
+            .iter()
+            .find(|(head, _)| head == "print")
+            .expect("print listed");
+        assert!(print.1.contains("prints a line"), "{}", print.1);
+
+        // methods come from the same shared table.
+        let sections = help_sections("methods").unwrap();
+        assert!(sections[0].1.iter().any(|(head, _)| head == "push"));
+
+        // io: registered host fns, with the docs we attach at registration.
+        let sections = help_sections("io").unwrap();
+        let read = sections[0]
+            .1
+            .iter()
+            .find(|(head, _)| head.starts_with("read_file"))
+            .expect("read_file listed");
+        assert!(read.1.contains("whole file"), "{}", read.1);
+
+        // term: compiled in by default now.
+        let sections = help_sections("term").unwrap();
+        assert!(sections[0].1.iter().any(|(head, _)| head.starts_with("key_in")));
+
+        assert!(help_sections("bogus").is_err());
+    }
+
+    #[test]
+    fn renders_plain_and_markdown() {
+        let sections = help_sections("all").unwrap();
+        let plain = render_sections(&sections);
+        assert!(plain.contains("io\n"));
+        assert!(plain.contains("    Read a whole file as text."));
+        let md = render_markdown(&sections);
+        assert!(md.starts_with("# ntek built-in reference"));
+        for title in ["## functions", "## methods", "## io", "## term"] {
+            assert!(md.contains(title), "{title} missing");
+        }
+        assert!(md.contains("- `read_file"));
     }
 }
 

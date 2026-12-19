@@ -885,6 +885,54 @@ pub fn register_io_fns(engine: &mut Engine, options: IoOptions) -> &mut Engine {
     engine.register_fn("format_iso", |ms: i64| -> String { format_iso_ms(ms) });
     engine.register_fn("parse_iso", |text: String| -> Option<i64> { parse_iso_ms(&text) });
 
+    // Documentation for `ntek dump-hosts` / `ntek help io` / editor hover.
+    for (name, doc) in [
+        ("read_file", "Read a whole file as text."),
+        ("write_file", "Write text to a file (creates or replaces it)."),
+        ("append_file", "Append text to a file."),
+        ("read_lines", "Read a file as a list of lines."),
+        ("list_dir", "List a directory's entries (sorted names)."),
+        ("file_exists", "Whether a path exists."),
+        ("is_dir", "Whether a path is a directory."),
+        ("make_dir", "Create a directory (and its parents)."),
+        ("remove_file", "Delete a file."),
+        ("remove_dir", "Delete a directory."),
+        ("move_path", "Move or rename a path."),
+        ("copy_file", "Copy a file."),
+        ("copy_dir", "Copy a directory recursively."),
+        ("file_info", "Size and timestamps of a path as a json object."),
+        ("touch", "Create an empty file or update its timestamp."),
+        ("temp_dir", "A fresh directory in the system temp folder."),
+        ("temp_file", "A fresh file path in the system temp folder."),
+        ("which", "Locate a program on PATH."),
+        ("env", "Read an environment variable (none when unset)."),
+        ("cwd", "The current working directory."),
+        ("args", "The script's arguments after the file name."),
+        ("read_stdin", "Read all of standard input as text."),
+        ("read_line", "Read one line from standard input."),
+        ("eprint", "Write a line to stderr."),
+        ("now_ms", "Current time as epoch milliseconds."),
+        ("sleep_ms", "Sleep for n milliseconds."),
+        ("path_join", "Join path parts with `/`."),
+        ("path_dirname", "The directory part of a path."),
+        ("path_basename", "The file name part of a path."),
+        ("path_ext", "The extension after the last dot (or empty)."),
+        ("path_with_ext", "Swap a path's extension."),
+        ("glob", "Find files by pattern (* and ? within a folder, ** across)."),
+        ("now_iso", "Current time as ISO-8601 text."),
+        ("format_iso", "Format epoch milliseconds as ISO-8601 text."),
+        ("parse_iso", "Parse ISO-8601 text to epoch milliseconds (none when invalid)."),
+        ("exit", "Exit the process with a status code (opt-in)."),
+        ("exec", "Run a program and capture its stdout (opt-in)."),
+        ("exec_with", "Run a program with stdin/cwd/env options (opt-in)."),
+    ] {
+        // Some functions are opt-in (args, exit, exec); document only
+        // what this engine actually registered.
+        if engine.has_fn(name) {
+            engine.set_host_doc(name, doc);
+        }
+    }
+
     if options.allow_exit {
         engine.register_fn("exit", |code: i64| -> () {
             std::process::exit(code as i32);
