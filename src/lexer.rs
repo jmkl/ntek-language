@@ -151,7 +151,14 @@ impl<'a> Lexer<'a> {
                 }
                 '"' | '\'' => self.string(c, start, line, col)?,
                 '`' => self.template_string(start, line, col)?,
-                c if c.is_ascii_digit() => self.number(start, line, col)?,
+                // After a `.` a number is a tuple position (`t.0.1`),
+                // never a float: `x.1.5` is two positions, not the field
+                // `1.5`.
+                c if c.is_ascii_digit() => {
+                    let after_dot =
+                        matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Dot));
+                    self.number(start, line, col, after_dot)?
+                }
                 c if is_ident_start(c) => self.ident(start),
                 other => {
                     let span = Span::new(start, self.pos, line, col);
@@ -252,13 +259,18 @@ impl<'a> Lexer<'a> {
     }
 
     /// The first digit has already been consumed by `tokenize`.
-    fn number(&mut self, start: usize, line: u32, col: u32) -> Result<TokenKind> {
+    /// `after_dot` suppresses the fraction part (tuple positions).
+    fn number(&mut self, start: usize, line: u32, col: u32, after_dot: bool) -> Result<TokenKind> {
         while matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '_') {
             self.bump();
         }
         let mut is_float = false;
-        // `1.5` is a float; `0..10` is int, range, int.
-        if self.peek() == Some('.') && matches!(self.peek_next(), Some(c) if c.is_ascii_digit()) {
+        // `1.5` is a float; `0..10` is int, range, int; `t.0.1` is
+        // dot, int, dot, int (the caller sets `after_dot`).
+        if !after_dot
+            && self.peek() == Some('.')
+            && matches!(self.peek_next(), Some(c) if c.is_ascii_digit())
+        {
             is_float = true;
             self.bump();
             while matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '_') {

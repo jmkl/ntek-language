@@ -516,6 +516,35 @@ fn scan_names(text: &str) -> BTreeMap<String, i64> {
             (TokenKind::Const, Some(TokenKind::Ident(n))) => {
                 map.insert(n.clone(), 21);
             }
+            // `let (a, (b, c)) = ...;` — the names live inside the
+            // pattern's parentheses, at any nesting depth.
+            (TokenKind::Let | TokenKind::Const, Some(TokenKind::LParen)) => {
+                let kind = if matches!(tokens[w].kind, TokenKind::Let) {
+                    6
+                } else {
+                    21
+                };
+                let mut j = w + 2;
+                let mut depth = 1i32;
+                while depth > 0 {
+                    match tokens.get(j).map(|t| &t.kind) {
+                        None => break, // unterminated pattern while typing
+                        Some(TokenKind::LParen) => {
+                            depth += 1;
+                            j += 1;
+                        }
+                        Some(TokenKind::RParen) => {
+                            depth -= 1;
+                            j += 1;
+                        }
+                        Some(TokenKind::Ident(n)) if n != "_" => {
+                            map.insert(n.clone(), kind);
+                            j += 1;
+                        }
+                        _ => j += 1,
+                    }
+                }
+            }
             (TokenKind::Fn, Some(TokenKind::Ident(n))) => {
                 map.insert(n.clone(), 3);
             }
@@ -1558,25 +1587,36 @@ impl DefSearch<'_> {
         match &stmt.kind {
             StmtKind::Var(v) => {
                 self.visit_expr(&v.init);
+                let names = v.names();
                 let detail_end = v
                     .ty
                     .as_ref()
                     .map(|t| t.span.end)
-                    .unwrap_or(v.name.span.end);
+                    .unwrap_or(names[0].span.end);
                 let detail = self
                     .text
                     .get(stmt.span.start..detail_end)
                     .unwrap_or_default()
                     .trim()
                     .to_string();
-                if self.found.is_none()
-                    && self.contains(v.name.span.start, v.name.span.end)
-                {
-                    self.found = Some((v.name.span.start, v.name.span.end));
-                    self.hover = Some(detail);
-                    return;
+                if self.found.is_none() {
+                    for name in &names {
+                        if self.contains(name.span.start, name.span.end) {
+                            self.found = Some((name.span.start, name.span.end));
+                            self.hover = Some(detail.clone());
+                            return;
+                        }
+                    }
                 }
-                self.bind(&v.name.name, (v.name.span.start, v.name.span.end), detail);
+                for name in names {
+                    if name.name != "_" {
+                        self.bind(
+                            &name.name,
+                            (name.span.start, name.span.end),
+                            detail.clone(),
+                        );
+                    }
+                }
             }
             StmtKind::Fn(f) => {
                 if self.contains(f.name.span.start, f.name.span.end) {
@@ -1816,7 +1856,7 @@ impl DefSearch<'_> {
                 self.visit_expr(target);
                 self.visit_expr(value);
             }
-            ExprKind::Array(items) => {
+            ExprKind::Array(items) | ExprKind::Tuple(items) => {
                 for item in items {
                     self.visit_expr(item);
                 }

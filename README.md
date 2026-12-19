@@ -213,6 +213,30 @@ name, and are JSON strings: `serialize(Color::Red)` is `"Red"`, and
 `deserialize<Color>("\"Red\"")` / `decode<Color>(json)` read them back.
 Enums, like schemas and functions, are declared at the top level.
 
+## Tuples
+
+Fixed-length, heterogeneous groups of values:
+
+```ntek
+let t = (1, "hello", 20.5);        // tuple<int, str, float> — inferred
+print("{}", t.0);                  // 1  (or t[0])
+print("{}", t.1);                  // hello
+
+let (which, value) = t;            // destructuring; `_` binds nothing
+let (a, (b, c)) = (1, (2, 3));     // nested
+
+fn divmod(a: int, b: int): tuple<int, int> {
+    return (a / b, a % b);
+}
+let (q, r) = divmod(17, 5);        // 3 2
+```
+
+Element types are checked statically (`t.5` on a 2-tuple is an error); match
+arms that produce tuples unify element-wise. Tuples serialize to JSON as
+arrays and `decode<tuple<int, str>>(json)` reads them back. There is no
+empty tuple — use `void` / `option` for "no value". Tuples are not a match
+pattern (yet): destructure with `let` or access with `.0` / `[0]`.
+
 ## Modules
 
 ```ntek

@@ -15,6 +15,9 @@ pub enum Type {
     Vec(Box<Type>),
     Option(Box<Type>),
     Result(Box<Type>, Box<Type>),
+    /// A fixed-length heterogeneous product: `tuple<int, str>`. Always
+    /// at least one element (there is no empty tuple).
+    Tuple(Vec<Type>),
     /// A lambda/closure value: parameter types and return type.
     Function(Vec<Type>, Box<Type>),
     /// A named object schema declared with `json Name = { ... };`.
@@ -78,6 +81,10 @@ impl fmt::Display for Type {
             Type::Vec(t) => write!(f, "vec<{t}>"),
             Type::Option(t) => write!(f, "option<{t}>"),
             Type::Result(t, e) => write!(f, "result<{t}, {e}>"),
+            Type::Tuple(ts) => {
+                let inner: Vec<String> = ts.iter().map(|t| t.to_string()).collect();
+                write!(f, "tuple<{}>", inner.join(", "))
+            }
             Type::Function(params, ret) => {
                 let params: Vec<String> = params.iter().map(|p| p.to_string()).collect();
                 write!(f, "fn({}) -> {ret}", params.join(", "))

@@ -35,7 +35,7 @@ fn spec_canonical_example_parses() {
 fn var_decls() {
     let p = ok("let a: int = 1; const B: vec<str> = [];");
     match &p.items[0].kind {
-        StmtKind::Var(v) => assert!(v.mutable && v.name.name == "a"),
+        StmtKind::Var(v) => assert!(v.mutable && v.names()[0].name == "a"),
         other => panic!("{other:?}"),
     }
     match &p.items[1].kind {

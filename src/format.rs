@@ -822,6 +822,15 @@ mod tests {
     }
 
     #[test]
+    fn tuples_and_destructuring_format_tight() {
+        let src = "let t=(1,2);\nlet (a,b)=(1,\"x\");\nlet (c,(d,e))=t;\nprint(\"{}\",t.0.1);\n";
+        assert_eq!(
+            fmt(src),
+            "let t = (1, 2);\nlet (a, b) = (1, \"x\");\nlet (c, (d, e)) = t;\nprint(\"{}\", t.0.1);\n"
+        );
+    }
+
+    #[test]
     fn dedents_closing_brace_and_else_lines() {
         let src = "fn f() {\nif true {\na();\n} else if false {\nb();\n} else {\nc();\n}\n}\n";
         assert_eq!(

@@ -791,6 +791,45 @@ fn formatting_honors_tab_size() {
 }
 
 #[test]
+fn destructured_let_names_complete_and_resolve() {
+    let mut server = Server::new();
+    open(
+        &mut server,
+        URI,
+        "let (a, b) = (1, \"x\");\nlet (c, (d, e)) = (2, (3, 4));\nprint(\"{}\", a);\n",
+    );
+
+    // Completion offers every name bound by the patterns.
+    let reply = request(
+        &mut server,
+        40,
+        "textDocument/completion",
+        doc_pos(URI, 2, 0),
+    );
+    let labels: Vec<String> = match at(&reply, "result") {
+        Value::Vec(items) => items
+            .iter()
+            .map(|i| text_of(at(i, "label")).to_string())
+            .collect(),
+        other => panic!("{other:?}"),
+    };
+    for want in ["a", "b", "c", "d", "e"] {
+        assert!(labels.contains(&want.to_string()), "missing `{want}`");
+    }
+
+    // Go-to-definition on the `a` in the print (line 2, col 12) jumps
+    // to its binding on line 0.
+    let reply = request(
+        &mut server,
+        41,
+        "textDocument/definition",
+        doc_pos(URI, 2, 12),
+    );
+    assert_eq!(int_of(at(&reply, "result.range.start.line")), 0);
+    assert_eq!(int_of(at(&reply, "result.range.start.character")), 5);
+}
+
+#[test]
 fn completion_offers_names_keywords_and_methods() {
     let mut server = Server::new();
     open(

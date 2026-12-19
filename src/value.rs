@@ -22,6 +22,9 @@ pub enum Value {
     Bool(bool),
     Str(String),
     Vec(Vec<Value>),
+    /// A tuple: fixed-length heterogeneous product (`(1, "a")`).
+    /// Never empty; serializes to JSON as an array.
+    Tuple(Vec<Value>),
     /// Both named object instances and dynamic `json` objects.
     Object(Object),
     Option(Option<Box<Value>>),
@@ -130,6 +133,7 @@ impl PartialEq for Value {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Vec(a), Value::Vec(b)) => a == b,
+            (Value::Tuple(a), Value::Tuple(b)) => a == b,
             (Value::Object(a), Value::Object(b)) => a == b,
             (Value::Option(a), Value::Option(b)) => a == b,
             (Value::Result(a), Value::Result(b)) => a == b,
@@ -209,7 +213,9 @@ impl Value {
     pub fn nesting_exceeds(&self, max: usize) -> bool {
         fn go(v: &Value, depth: usize, max: usize) -> bool {
             match v {
-                Value::Vec(items) => depth + 1 > max || items.iter().any(|x| go(x, depth + 1, max)),
+                Value::Vec(items) | Value::Tuple(items) => {
+                    depth + 1 > max || items.iter().any(|x| go(x, depth + 1, max))
+                }
                 Value::Object(o) => {
                     depth + 1 > max || o.fields.values().any(|x| go(x, depth + 1, max))
                 }
@@ -235,6 +241,7 @@ impl Value {
             Value::Vec(items) => Type::Vec(Box::new(
                 items.first().map(Value::type_of).unwrap_or(Type::Json),
             )),
+            Value::Tuple(items) => Type::Tuple(items.iter().map(Value::type_of).collect()),
             Value::Object(obj) => match &obj.type_name {
                 Some(name) => Type::Object(name.clone()),
                 None => Type::Json,
@@ -320,6 +327,16 @@ impl fmt::Display for Value {
                     write!(f, "{item}")?;
                 }
                 f.write_str("]")
+            }
+            Value::Tuple(items) => {
+                f.write_str("(")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str(")")
             }
             Value::Object(obj) => {
                 f.write_str("{")?;

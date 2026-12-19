@@ -78,10 +78,49 @@ pub struct VarDecl {
     /// `@global NAME = ...;`: persistent engine-wide mutable (Lua-style
     /// global table entry), top-level only, always mutable.
     pub global: bool,
-    pub name: Ident,
+    /// Binding pattern: `Name` for `let x = ...;`, `Tuple` for
+    /// destructuring `let (a, (b, c)) = pair;` (`_` binds nothing).
+    pub pattern: BindPat,
     /// `None` when the type is inferred from the initializer.
     pub ty: Option<TypeExpr>,
     pub init: Expr,
+}
+
+impl VarDecl {
+    /// Every bound name in source order, nested patterns flattened.
+    pub fn names(&self) -> Vec<&Ident> {
+        let mut out = Vec::new();
+        self.pattern.collect_idents(&mut out);
+        out
+    }
+
+    /// `true` for `let (a, b) = ...;` destructuring.
+    pub fn is_destructuring(&self) -> bool {
+        matches!(self.pattern, BindPat::Tuple(_))
+    }
+}
+
+/// A `let`/`const` binding pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BindPat {
+    /// A name (`_` binds nothing).
+    Name(Ident),
+    /// A nested tuple pattern: `let (a, (b, c)) = pair;`.
+    Tuple(Vec<BindPat>),
+}
+
+impl BindPat {
+    /// Collect every name in this pattern, in source order.
+    pub fn collect_idents<'a>(&'a self, out: &mut Vec<&'a Ident>) {
+        match self {
+            BindPat::Name(id) => out.push(id),
+            BindPat::Tuple(pats) => {
+                for p in pats {
+                    p.collect_idents(out);
+                }
+            }
+        }
+    }
 }
 
 /// `@js name(p: T, ...) { body }@`: a raw JavaScript function snippet.
@@ -231,6 +270,8 @@ pub enum TypeExprKind {
     Vec(Box<TypeExpr>),
     Option(Box<TypeExpr>),
     Result(Box<TypeExpr>, Box<TypeExpr>),
+    /// `tuple<int, str>` — one or more element types.
+    Tuple(Vec<TypeExpr>),
     /// `fn(param, ...) -> ret` function type.
     Function {
         params: Vec<TypeExpr>,
@@ -269,6 +310,9 @@ pub enum ExprKind {
     Bool(bool),
     Ident(String),
     Array(Vec<Expr>),
+    /// `(a, b, c)` — a tuple literal, two or more comma-separated
+    /// expressions. `(a)` alone stays a parenthesized expression.
+    Tuple(Vec<Expr>),
     Object(Vec<ObjectField>),
     Unary {
         op: UnaryOp,

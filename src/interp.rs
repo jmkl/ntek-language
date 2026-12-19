@@ -10,8 +10,9 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::ast::{
-    ArmBody, AssignOp, BinaryOp, Block, ElseBranch, Expr, ExprKind, FnDecl, IfCond, IfStmt,
-    JsDecl, LambdaBody, MatchArm, Pat, PatKind, Pattern, Stmt, StmtKind, TemplatePiece, UnaryOp,
+    ArmBody, AssignOp, BinaryOp, BindPat, Block, ElseBranch, Expr, ExprKind, FnDecl, IfCond,
+    IfStmt, JsDecl, LambdaBody, MatchArm, Pat, PatKind, Pattern, Stmt, StmtKind, TemplatePiece,
+    UnaryOp,
 };
 use std::sync::{Arc, Mutex};
 use crate::check::{SOFT_BUILTINS, expr_key, resolve_type};
@@ -152,12 +153,15 @@ impl<'a> Interpreter<'a> {
             .items
             .iter()
             .filter_map(|stmt| match &stmt.kind {
-                StmtKind::Var(v) if v.global => Some((
-                    v.name.name.clone(),
-                    v.name.span,
-                    v.init.clone(),
-                    self.script.info.global_types.get(&v.name.name).cloned(),
-                )),
+                StmtKind::Var(v) if v.global => {
+                    let name = &v.names()[0];
+                    Some((
+                        name.name.clone(),
+                        name.span,
+                        v.init.clone(),
+                        self.script.info.global_types.get(&name.name).cloned(),
+                    ))
+                }
                 _ => None,
             })
             .collect()
@@ -469,17 +473,63 @@ impl<'a> Interpreter<'a> {
 
     // ---- statements -----------------------------------------------------------
 
+    /// Bind a `let`/`const` pattern to an evaluated value. The checker
+    /// guarantees tuples for tuple patterns; at runtime a json array is
+    /// accepted too (dynamic `json` annotations). `_` binds nothing.
+    fn bind_pat(
+        &mut self,
+        pat: &BindPat,
+        value: Value,
+        mutable: bool,
+        span: Span,
+    ) -> std::result::Result<(), EvalError> {
+        match pat {
+            BindPat::Name(id) => {
+                if id.name == "_" {
+                    return Ok(());
+                }
+                if !self.env.declare(&id.name, value, mutable) {
+                    return Err(Error::runtime(
+                        format!("`{}` is already declared in this scope", id.name),
+                        Some(id.span),
+                    ).into());
+                }
+                Ok(())
+            }
+            BindPat::Tuple(pats) => {
+                let items = match value {
+                    Value::Tuple(items) | Value::Vec(items) => items,
+                    other => {
+                        return Err(Error::runtime(
+                            format!("cannot destructure a `{}` value", other.type_of()),
+                            Some(span),
+                        ).into())
+                    }
+                };
+                if items.len() != pats.len() {
+                    return Err(Error::runtime(
+                        format!(
+                            "tuple has {} element(s), but the pattern binds {}",
+                            items.len(),
+                            pats.len()
+                        ),
+                        Some(span),
+                    ).into());
+                }
+                for (p, item) in pats.iter().zip(items) {
+                    self.bind_pat(p, item, mutable, span)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn exec_stmt(&mut self, stmt: &Stmt) -> std::result::Result<Flow, EvalError> {
         self.tick(stmt.span)?;
         match &stmt.kind {
             StmtKind::Var(v) => {
                 let value = self.eval_expr(&v.init)?;
-                if !self.env.declare(&v.name.name, value, v.mutable) {
-                    return Err(Error::runtime(
-                        format!("`{}` is already declared in this scope", v.name.name),
-                        Some(v.name.span),
-                    ).into());
-                }
+                self.bind_pat(&v.pattern, value, v.mutable, stmt.span)?;
                 Ok(Flow::Normal)
             }
             // Declarations are hoisted / compile-time only.
@@ -733,6 +783,18 @@ impl<'a> Interpreter<'a> {
                 }
                 let nested = values.iter().any(is_container);
                 let result = Value::Vec(values);
+                if nested {
+                    self.check_depth(&result, e.span)?;
+                }
+                Ok(result)
+            }
+            ExprKind::Tuple(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                for item in items {
+                    values.push(self.eval_expr(item)?);
+                }
+                let nested = values.iter().any(is_container);
+                let result = Value::Tuple(values);
                 if nested {
                     self.check_depth(&result, e.span)?;
                 }
@@ -1061,6 +1123,18 @@ impl<'a> Interpreter<'a> {
                         object_slot_mut(obj, &name.name, create, max_len, span)
                             .map_err(EvalError::from)
                     }
+                    // Positional assignment on a tuple: `pair.0 = x`.
+                    Value::Tuple(items) => match name.name.parse::<usize>() {
+                        Ok(i) if i < items.len() => Ok(&mut items[i]),
+                        Ok(i) => Err(Error::runtime(
+                            format!("index {i} out of range (tuple has {} element(s))", items.len()),
+                            Some(span),
+                        ).into()),
+                        Err(_) => Err(Error::runtime(
+                            format!("cannot assign field `{}` on a tuple", name.name),
+                            Some(span),
+                        ).into()),
+                    },
                     other => Err(Error::runtime(
                         format!(
                             "cannot access field `{}` on `{}`",
@@ -1080,7 +1154,7 @@ impl<'a> Interpreter<'a> {
                         object_slot_mut(obj, &key, create, max_len, span)
                             .map_err(EvalError::from)
                     }
-                    (Value::Vec(items), Value::Int(i)) => {
+                    (Value::Vec(items) | Value::Tuple(items), Value::Int(i)) => {
                         let len = items.len();
                         if i < 0 || (i as usize) >= len {
                             Err(Error::runtime(
@@ -1672,6 +1746,18 @@ fn field_ref<'v>(base: &'v Value, name: &str, span: Span) -> Result<&'v Value> {
             .fields
             .get(name)
             .ok_or_else(|| Error::runtime(format!("no field `{name}`"), Some(span))),
+        // Positional access on a tuple: `pair.0`.
+        Value::Tuple(items) => match name.parse::<usize>() {
+            Ok(i) if i < items.len() => Ok(&items[i]),
+            Ok(i) => Err(Error::runtime(
+                format!("index {i} out of range (tuple has {} element(s))", items.len()),
+                Some(span),
+            )),
+            Err(_) => Err(Error::runtime(
+                format!("cannot access field `{name}` on a tuple"),
+                Some(span),
+            )),
+        },
         other => Err(Error::runtime(
             format!("cannot access field `{name}` on `{}`", other.type_of()),
             Some(span),
@@ -1685,7 +1771,7 @@ fn index_ref<'v>(base: &'v Value, idx: &Value, span: Span) -> Result<&'v Value> 
             .fields
             .get(key)
             .ok_or_else(|| Error::runtime(format!("no field `{key}`"), Some(span))),
-        (Value::Vec(items), Value::Int(i)) => {
+        (Value::Vec(items) | Value::Tuple(items), Value::Int(i)) => {
             if *i < 0 || (*i as usize) >= items.len() {
                 Err(Error::runtime(
                     format!("index {i} out of range (length {})", items.len()),
@@ -1839,6 +1925,9 @@ pub fn value_conforms(v: &Value, t: &Type) -> bool {
         (Value::Bool(_), Type::Bool) => true,
         (Value::Str(_), Type::Str) => true,
         (Value::Vec(items), Type::Vec(inner)) => items.iter().all(|x| value_conforms(x, inner)),
+        (Value::Tuple(items), Type::Tuple(slots)) => {
+            items.len() == slots.len() && items.iter().zip(slots).all(|(x, s)| value_conforms(x, s))
+        }
         (Value::Object(o), Type::Object(name)) => o.type_name.as_deref() == Some(name.as_str()),
         (Value::Option(None), Type::Option(_)) => true,
         (Value::Option(Some(x)), Type::Option(inner)) => value_conforms(x, inner),

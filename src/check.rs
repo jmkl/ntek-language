@@ -127,14 +127,16 @@ pub fn check_all(program: &Program, host: &HostRegistry) -> (TypeInfo, Vec<Error
                 if let Err(e) = c.check_stmt(stmt) {
                     c.errors.push(e);
                     c.reset_item_state();
-                    // Bind the name anyway (as dynamic json) so later
+                    // Bind the name(s) anyway (as dynamic json) so later
                     // uses don't cascade "unknown variable" errors.
-                    c.scopes[0]
-                        .entry(v.name.name.clone())
-                        .or_insert(VarInfo {
-                            ty: Type::Json,
-                            mutable: v.mutable,
-                        });
+                    for name in v.names() {
+                        c.scopes[0]
+                            .entry(name.name.clone())
+                            .or_insert(VarInfo {
+                                ty: Type::Json,
+                                mutable: v.mutable,
+                            });
+                    }
                 }
             }
             _ => {
@@ -170,6 +172,12 @@ pub fn resolve_type(te: &TypeExpr, info: &TypeInfo) -> Result<Type> {
         TypeExprKind::Result(ok, err) => Ok(Type::Result(
             Box::new(resolve_type(ok, info)?),
             Box::new(resolve_type(err, info)?),
+        )),
+        TypeExprKind::Tuple(elems) => Ok(Type::Tuple(
+            elems
+                .iter()
+                .map(|t| resolve_type(t, info))
+                .collect::<Result<Vec<_>>>()?,
         )),
         TypeExprKind::Function { params, ret } => Ok(Type::Function(
             params
@@ -512,6 +520,53 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    /// Declare the bindings of a `let`/`const` pattern against the
+    /// initializer's type. `_` binds nothing (and may repeat); tuple
+    /// patterns destructure `tuple<..>` element-wise (a dynamic `json`
+    /// annotation binds every name as `json`).
+    fn bind_pattern(
+        &mut self,
+        pat: &BindPat,
+        ty: &Type,
+        mutable: bool,
+        span: Span,
+    ) -> Result<()> {
+        match pat {
+            BindPat::Name(id) => {
+                if id.name == "_" {
+                    return Ok(());
+                }
+                self.declare(id, ty.clone(), mutable)
+            }
+            BindPat::Tuple(pats) => {
+                let elems: Vec<Type> = match ty {
+                    Type::Tuple(ts) => ts.clone(),
+                    Type::Json => vec![Type::Json; pats.len()],
+                    other => {
+                        return Err(terr(
+                            format!("cannot destructure `{other}`; expected a `tuple<..>`"),
+                            span,
+                        ))
+                    }
+                };
+                if elems.len() != pats.len() {
+                    return Err(terr(
+                        format!(
+                            "tuple has {} element(s), but the pattern binds {}",
+                            elems.len(),
+                            pats.len()
+                        ),
+                        span,
+                    ));
+                }
+                for (p, t) in pats.iter().zip(elems) {
+                    self.bind_pattern(p, &t, mutable, span)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn check_block(&mut self, b: &Block) -> Result<()> {
         self.scopes.push(HashMap::new());
         let r = self.check_stmts(&b.stmts);
@@ -567,7 +622,7 @@ impl<'a> Checker<'a> {
                 if v.global && self.scopes.len() != 1 {
                     return Err(terr(
                         "`@global` declarations are only allowed at the top level",
-                        v.name.span,
+                        v.names()[0].span,
                     ));
                 }
                 let ty = match &v.ty {
@@ -589,11 +644,12 @@ impl<'a> Checker<'a> {
                     }
                 };
                 if v.global {
+                    let name = &v.names()[0];
                     self.info
                         .global_types
-                        .insert(v.name.name.clone(), ty.clone());
+                        .insert(name.name.clone(), ty.clone());
                 }
-                self.declare(&v.name, ty, v.mutable)
+                self.bind_pattern(&v.pattern, &ty, v.mutable, stmt.span)
             }
             StmtKind::Object(o) => Err(terr(
                 "object types may only be declared at the top level",
@@ -947,6 +1003,7 @@ impl<'a> Checker<'a> {
             ExprKind::Bool(_) => Ok(Type::Bool),
             ExprKind::Ident(name) => self.check_ident(e, name),
             ExprKind::Array(items) => self.check_array(e, items, expected),
+            ExprKind::Tuple(items) => self.check_tuple(e, items, expected),
             ExprKind::Object(fields) => self.check_object(e, fields, expected),
             ExprKind::Unary { op, expr: inner } => {
                 let t = self.check_expr(inner, None)?;
@@ -1239,6 +1296,30 @@ impl<'a> Checker<'a> {
                         }
                         Ok(*t)
                     }
+                    Type::Tuple(elems) => {
+                        if it != Type::Int {
+                            return Err(terr(
+                                format!("a tuple index must be `int`, found `{it}`"),
+                                index.span,
+                            ));
+                        }
+                        // A literal index is bounds-checked and precisely
+                        // typed; a dynamic one yields `json`.
+                        if let ExprKind::Int(n) = &index.kind {
+                            if *n < 0 || (*n as usize) >= elems.len() {
+                                return Err(terr(
+                                    format!(
+                                        "index {n} out of range (tuple has {} element(s))",
+                                        elems.len()
+                                    ),
+                                    index.span,
+                                ));
+                            }
+                            Ok(elems[*n as usize].clone())
+                        } else {
+                            Ok(Type::Json)
+                        }
+                    }
                     Type::Json => {
                         if it != Type::Int && it != Type::Str {
                             return Err(terr(
@@ -1254,6 +1335,24 @@ impl<'a> Checker<'a> {
             ExprKind::Field { target, name } => {
                 let tt = self.check_expr(target, None)?;
                 match &tt {
+                    // Positional access on a tuple: `pair.0`, `pair.1`.
+                    Type::Tuple(elems) => match name.name.parse::<usize>() {
+                        Ok(i) => elems.get(i).cloned().ok_or_else(|| {
+                            terr(
+                                format!(
+                                    "tuple has {} element(s); no field `.{}{}`",
+                                    elems.len(),
+                                    name.name,
+                                    ""
+                                ),
+                                name.span,
+                            )
+                        }),
+                        Err(_) => Err(terr(
+                            format!("type `{tt}` has no field `{}`", name.name),
+                            name.span,
+                        )),
+                    },
                     Type::Object(obj) => {
                         let found = self
                             .info
@@ -1330,6 +1429,39 @@ impl<'a> Checker<'a> {
             self.check_expr_to(it, &first, "vector element")?;
         }
         Ok(Type::Vec(Box::new(first)))
+    }
+
+    /// `(a, b, c)` — a tuple literal. With a same-arity `tuple<..>`
+    /// expectation each element is checked against its slot (so match
+    /// arms and return positions unify element-wise); otherwise the
+    /// element types are inferred.
+    fn check_tuple(
+        &mut self,
+        e: &Expr,
+        items: &[Expr],
+        expected: Option<&Type>,
+    ) -> Result<Type> {
+        if let Some(Type::Tuple(slots)) = expected {
+            if slots.len() == items.len() {
+                let mut tys = Vec::with_capacity(items.len());
+                for (item, slot) in items.iter().zip(slots) {
+                    let got = self.check_expr(item, Some(slot))?;
+                    self.coerce(item, &got, slot, "tuple element")?;
+                    tys.push(slot.clone());
+                }
+                return Ok(Type::Tuple(tys));
+            }
+        }
+        let mut tys = Vec::with_capacity(items.len());
+        for item in items {
+            let t = self.check_expr(item, None)?;
+            if t == Type::Void {
+                return Err(terr("a tuple cannot contain `void`", item.span));
+            }
+            tys.push(t);
+        }
+        let _ = e;
+        Ok(Type::Tuple(tys))
     }
 
     fn check_object(

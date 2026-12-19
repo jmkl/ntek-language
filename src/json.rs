@@ -787,7 +787,8 @@ fn write_value(v: &Value, out: &mut String, depth: usize, layout: Layout) -> Res
                 None,
             ));
         }
-        Value::Vec(items) => {
+        // Tuples serialize as JSON arrays.
+        Value::Vec(items) | Value::Tuple(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
@@ -875,6 +876,7 @@ fn describe(v: &Value) -> String {
     match v {
         Value::Null | Value::Option(None) => "null".to_string(),
         Value::Vec(_) => "array".to_string(),
+        Value::Tuple(_) => "tuple".to_string(),
         Value::Object(_) => "object".to_string(),
         other => other.type_of().to_string(),
     }
@@ -925,6 +927,27 @@ fn decode_at(
                 Ok(Value::Vec(out))
             }
             _ => Err(mismatch("array")),
+        },
+        Type::Tuple(slots) => match v {
+            Value::Vec(items) | Value::Tuple(items) if items.len() == slots.len() => {
+                let mut out = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    out.push(decode_at(
+                        item,
+                        &slots[i],
+                        info,
+                        &format!("{path}[{i}]"),
+                        depth + 1,
+                    )?);
+                }
+                Ok(Value::Tuple(out))
+            }
+            Value::Vec(items) | Value::Tuple(items) => Err(format!(
+                "{path}: expected a tuple of {} element(s), found {}",
+                slots.len(),
+                items.len()
+            )),
+            _ => Err(mismatch(&format!("a tuple of {} element(s)", slots.len()))),
         },
         Type::Option(inner) => match v {
             Value::Null | Value::Option(None) => Ok(Value::Option(None)),

@@ -134,11 +134,12 @@ impl Parser {
         })
     }
 
-    /// `( "let" | "const" ) identifier [ ":" type ] "=" expression ";"`
+    /// `( "let" | "const" ) pattern [ ":" type ] "=" expression ";"`
+    /// where `pattern = identifier | "(" pattern { "," pattern } ")"`.
     fn parse_var_decl(&mut self) -> Result<VarDecl> {
         let keyword = self.advance();
         let mutable = keyword.kind == TokenKind::Let;
-        let name = self.expect_ident()?;
+        let pattern = self.parse_bind_pat()?;
 
         // `let x: int = 1;` or, with the type inferred, `let x = 1;`
         let ty = if self.eat(&TokenKind::Colon) {
@@ -152,10 +153,35 @@ impl Parser {
         Ok(VarDecl {
             mutable,
             global: false,
-            name,
+            pattern,
             ty,
             init,
         })
+    }
+
+    /// `identifier | "(" pattern { "," pattern } ")"` — tuple
+    /// destructuring, nestable: `let (a, (b, c)) = pair;`.
+    fn parse_bind_pat(&mut self) -> Result<crate::ast::BindPat> {
+        if self.check(&TokenKind::LParen) {
+            self.advance();
+            let mut pats = Vec::new();
+            loop {
+                pats.push(self.parse_bind_pat()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            let close = self.expect(&TokenKind::RParen)?;
+            if pats.is_empty() {
+                return Err(Error::parse(
+                    "a destructuring pattern needs at least one name",
+                    close.span,
+                ));
+            }
+            Ok(crate::ast::BindPat::Tuple(pats))
+        } else {
+            Ok(crate::ast::BindPat::Name(self.expect_ident()?))
+        }
     }
 
     /// `"@global" identifier [ ":" type ] "=" expression ";"`
@@ -185,7 +211,7 @@ impl Parser {
         Ok(VarDecl {
             mutable: true,
             global: true,
-            name,
+            pattern: crate::ast::BindPat::Name(name),
             ty,
             init,
         })
@@ -758,6 +784,29 @@ impl Parser {
                     span: start.to(close.span),
                 })
             }
+            "tuple" => {
+                self.expect(&TokenKind::Lt)?;
+                let mut elems = Vec::new();
+                if !self.check(&TokenKind::Gt) {
+                    loop {
+                        elems.push(self.parse_type()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                }
+                let close = self.expect_gt()?;
+                if elems.is_empty() {
+                    return Err(Error::parse(
+                        "`tuple` needs at least one type element",
+                        start.to(close.span),
+                    ));
+                }
+                Ok(TypeExpr {
+                    kind: TypeExprKind::Tuple(elems),
+                    span: start.to(close.span),
+                })
+            }
             _ => Ok(TypeExpr {
                 kind: TypeExprKind::Named(name.name.clone()),
                 span: name.span,
@@ -976,7 +1025,18 @@ impl Parser {
                 };
             } else if self.check(&TokenKind::Dot) {
                 self.advance();
-                let name = self.expect_ident()?;
+                // `t.0` — positional access on a tuple. (`1.5` is a single
+                // float token from the lexer, so this cannot swallow one.)
+                let name = match self.peek().kind.clone() {
+                    TokenKind::Int(n) => {
+                        let tok = self.advance();
+                        Ident {
+                            name: n.to_string(),
+                            span: tok.span,
+                        }
+                    }
+                    _ => self.expect_ident()?,
+                };
                 let span = expr.span.to(name.span);
                 expr = Expr {
                     kind: ExprKind::Field {
@@ -1130,9 +1190,25 @@ impl Parser {
             }
             TokenKind::LParen => {
                 self.advance();
-                let inner = self.parse_expr()?;
+                let first = self.parse_expr()?;
+                if self.check(&TokenKind::Comma) {
+                    // Tuple literal: `(a, b, ...)`, two or more elements.
+                    let mut items = vec![first];
+                    while self.eat(&TokenKind::Comma) {
+                        if self.check(&TokenKind::RParen) {
+                            break; // trailing comma
+                        }
+                        items.push(self.parse_expr()?);
+                    }
+                    let close = self.expect(&TokenKind::RParen)?;
+                    let span = tok.span.to(close.span);
+                    return Ok(Expr {
+                        kind: ExprKind::Tuple(items),
+                        span,
+                    });
+                }
                 self.expect(&TokenKind::RParen)?;
-                return Ok(inner);
+                return Ok(first);
             }
             TokenKind::LBracket => return self.parse_array(),
             TokenKind::LBrace => return self.parse_object_literal(),
@@ -1869,6 +1945,11 @@ fn remap_type_spans(te: &mut TypeExpr, base: Span) {
         TypeExprKind::Result(a, b) => {
             remap_type_spans(a, base);
             remap_type_spans(b, base);
+        }
+        TypeExprKind::Tuple(elems) => {
+            for t in elems {
+                remap_type_spans(t, base);
+            }
         }
         TypeExprKind::Function { params, ret } => {
             for p in params {
