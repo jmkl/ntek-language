@@ -8,9 +8,13 @@
 //! - diagnostics: lex, parse and type errors (with ranges)
 //! - hover, and go-to-definition for locals/params, top-level
 //!   `fn` / `json` / `let` / `const`, and names from imported modules
+//! - doc comments (`///` lines or `/** ... */` blocks directly above a
+//!   declaration) shown on hover and as completion `documentation`,
+//!   alongside the declared signature
 //! - document symbols (outline)
-//! - completion: keywords, types, built-ins, names declared in the file, and
-//!   the json / vec methods after a `.`
+//! - completion: keywords, types, built-ins, names declared in the file
+//!   (with signatures), imported names, and the json / vec methods
+//!   after a `.`
 //!
 //! The standard IO host functions are always known (generated from the
 //! same registry the `ntek` CLI registers). The editor does not know your
@@ -47,7 +51,8 @@ const KEYWORDS: &[&str] = &[
 ];
 const CONTEXTUAL: &[&str] = &["some", "ok", "err", "none", "null"];
 const TYPES: &[&str] = &[
-    "int", "float", "bool", "str", "void", "json", "vec", "option", "result", "fn",
+    "int", "float", "bool", "str", "void", "json", "vec", "option", "result", "fn", "tuple",
+    "js",
 ];
 
 const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
@@ -381,6 +386,65 @@ struct Decl {
     start: usize,
     end: usize,
     detail: String,
+    /// Doc comment (`/// ...` lines or a `/** ... */` block) immediately
+    /// preceding the declaration, if any.
+    doc: Option<String>,
+}
+
+/// The doc comment immediately preceding offset `start`: consecutive
+/// `///` lines on the lines directly above (four or more slashes is a
+/// plain comment, Rust-style), or a `/** ... */` block whose end is
+/// separated from `start` only by whitespace. Anything else breaks
+/// the attachment.
+fn doc_comment_before(text: &str, start: usize) -> Option<String> {
+    let start = start.min(text.len());
+    let prefix = &text[..start];
+    // Complete lines only: the final split segment is the partial line
+    // the declaration itself sits on.
+    let mut lines: Vec<&str> = prefix.split('\n').collect();
+    lines.pop();
+    let mut doc_lines: Vec<String> = Vec::new();
+    for line in lines.iter().rev() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("///") else {
+            break;
+        };
+        if rest.starts_with('/') {
+            break; // `////` and beyond: an ordinary comment
+        }
+        doc_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+    }
+    if !doc_lines.is_empty() {
+        doc_lines.reverse();
+        while matches!(doc_lines.last(), Some(l) if l.trim().is_empty()) {
+            doc_lines.pop();
+        }
+        let doc = doc_lines.join("\n").trim().to_string();
+        if !doc.is_empty() {
+            return Some(doc);
+        }
+    }
+    // Block form: `/** text */` immediately before the declaration.
+    let trimmed = prefix.trim_end();
+    let inner = trimmed.strip_suffix("*/")?;
+    let open = inner.rfind("/**")?;
+    let body = &inner[open + 3..];
+    let doc = body
+        .lines()
+        .map(|l| {
+            let l = l.trim();
+            let l = l.strip_prefix('*').unwrap_or(l).trim_start();
+            l.strip_prefix(' ').unwrap_or(l)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+    if doc.is_empty() {
+        None
+    } else {
+        Some(doc)
+    }
 }
 
 /// Top-level declarations, found by scanning tokens at brace depth 0.
@@ -411,6 +475,7 @@ fn declarations(text: &str) -> Vec<Decl> {
                     start: tokens[idx].span.start,
                     end: tokens[idx].span.end,
                     detail: format!("@js {} {{ ... }}@", signature.trim()),
+                    doc: doc_comment_before(text, tokens[idx].span.start),
                 });
             }
             continue;
@@ -418,7 +483,7 @@ fn declarations(text: &str) -> Vec<Decl> {
         let kind = match &tokens[idx].kind {
             TokenKind::Fn => 12,
             TokenKind::Enum => 10,
-            TokenKind::Let => 13,
+            TokenKind::Let | TokenKind::AtGlobal => 13,
             TokenKind::Const => 14,
             TokenKind::Json
                 if matches!(tokens.get(idx + 2).map(|t| &t.kind), Some(TokenKind::Eq)) =>
@@ -477,6 +542,7 @@ fn declarations(text: &str) -> Vec<Decl> {
             start,
             end,
             detail: text[start..detail_end.max(start)].trim().to_string(),
+            doc: doc_comment_before(text, start),
         });
     }
     out
@@ -510,7 +576,7 @@ fn scan_names(text: &str) -> BTreeMap<String, i64> {
     for w in 0..tokens.len() {
         let next = tokens.get(w + 1).map(|t| &t.kind);
         match (&tokens[w].kind, next) {
-            (TokenKind::Let, Some(TokenKind::Ident(n))) => {
+            (TokenKind::Let | TokenKind::AtGlobal, Some(TokenKind::Ident(n))) => {
                 map.insert(n.clone(), 6);
             }
             (TokenKind::Const, Some(TokenKind::Ident(n))) => {
@@ -1068,10 +1134,17 @@ impl Server {
         };
 
         let mut blocks: Vec<String> = Vec::new();
-        if let Some(detail) = local_hover(text, offset) {
+        let (local_detail, local_doc) = local_hover(text, offset);
+        if let Some(detail) = local_detail {
             blocks.push(code_block(&detail));
+            if let Some(doc) = local_doc {
+                blocks.push(doc);
+            }
         } else if let Some(d) = declarations(text).iter().find(|d| d.name == word) {
             blocks.push(code_block(&d.detail));
+            if let Some(doc) = &d.doc {
+                blocks.push(doc.clone());
+            }
         } else if let Some(h) = self.host.iter().find(|h| h.name == word) {
             blocks.push(code_block(&h.signature()));
             if let Some(doc) = &h.doc {
@@ -1079,8 +1152,11 @@ impl Server {
             }
         } else if let Some(path) = uri_to_path(&uri) {
             let mut visited = Vec::new();
-            if let Some(detail) = self.hover_in_imports(&path, text, &word, &mut visited) {
+            if let Some((detail, doc)) = self.hover_in_imports(&path, text, &word, &mut visited) {
                 blocks.push(code_block(&detail));
+                if let Some(doc) = doc {
+                    blocks.push(doc);
+                }
             }
         }
         if let Some(doc) = builtin_doc(&word) {
@@ -1201,7 +1277,7 @@ impl Server {
         from_text: &str,
         word: &str,
         visited: &mut Vec<PathBuf>,
-    ) -> Option<String> {
+    ) -> Option<(String, Option<String>)> {
         for module in imports_of(from_text) {
             for path in module_candidates(from_file, &module) {
                 if visited.contains(&path) {
@@ -1218,10 +1294,10 @@ impl Server {
                     continue;
                 };
                 if let Some(d) = declarations(&text).iter().find(|d| d.name == word) {
-                    return Some(d.detail.clone());
+                    return Some((d.detail.clone(), d.doc.clone()));
                 }
-                if let Some(detail) = self.hover_in_imports(&path, &text, word, visited) {
-                    return Some(detail);
+                if let Some(found) = self.hover_in_imports(&path, &text, word, visited) {
+                    return Some(found);
                 }
             }
         }
@@ -1256,7 +1332,7 @@ impl Server {
 
         if is_member_context(text, offset) {
             for (name, doc) in METHODS {
-                items.push(item(name, 2, doc));
+                items.push(item_with_doc(name, 2, doc, Some(doc)));
             }
             return arr(items);
         }
@@ -1277,13 +1353,14 @@ impl Server {
                     3,
                     doc,
                     &format!("{name}<${{1:Type}}>(${{2}})"),
+                    Some(doc),
                 ));
             } else {
-                items.push(item(name, 3, doc));
+                items.push(item_with_doc(name, 3, doc, Some(doc)));
             }
         }
         for h in &self.host {
-            items.push(item(&h.name, 3, &h.signature()));
+            items.push(item_with_doc(&h.name, 3, &h.signature(), h.doc.as_deref()));
         }
         let builtin_names: Vec<&str> = KEYWORDS
             .iter()
@@ -1293,18 +1370,38 @@ impl Server {
             .chain(BUILTIN_FUNCTIONS.iter().map(|(n, _)| *n))
             .collect();
         let mut offered: Vec<String> = builtin_names.iter().map(|s| s.to_string()).collect();
+        // Top-level declarations of this file, for signature + doc
+        // details on completion items (locals keep the generic detail).
+        let own_decls: HashMap<String, (String, Option<String>)> = declarations(text)
+            .into_iter()
+            .map(|d| (d.name, (d.detail, d.doc)))
+            .collect();
         for (name, kind) in scan_names(text) {
             if !offered.contains(&name) {
-                items.push(item(&name, kind, "declared in this file"));
+                match own_decls.get(&name) {
+                    Some((detail, doc)) => {
+                        items.push(item_with_doc(&name, kind, detail, doc.as_deref()));
+                    }
+                    None => items.push(item(&name, kind, "declared in this file")),
+                }
                 offered.push(name);
             }
         }
         // Top-level names from imported modules (transitively — the same
         // modules go-to-definition walks), so `import script;` makes
         // `blur_me` & friends completable here.
-        for (name, kind, module) in self.imported_decls(&uri, text) {
+        for (name, kind, module, detail, doc) in self.imported_decls(&uri, text) {
             if !offered.contains(&name) {
-                items.push(item(&name, kind, &format!("imported from `{module}`")));
+                let detail = if detail.trim().is_empty() {
+                    format!("imported from `{module}`")
+                } else {
+                    format!("{detail} (imported from `{module}`)")
+                };
+                let doc = match &doc {
+                    Some(d) => format!("{d}\n\nImported from `{module}`."),
+                    None => format!("Imported from `{module}`."),
+                };
+                items.push(item_with_doc(&name, kind, &detail, Some(&doc)));
                 offered.push(name);
             }
         }
@@ -1312,10 +1409,14 @@ impl Server {
     }
 
     /// Every top-level declaration reachable through `import`s from the
-    /// document at `uri`, as (name, symbol kind, module) triples in
-    /// resolution order, duplicates removed.
-    fn imported_decls(&self, uri: &str, text: &str) -> Vec<(String, i64, String)> {
-        let mut out: Vec<(String, i64, String)> = Vec::new();
+    /// document at `uri`, as (name, completion kind, module, signature,
+    /// doc comment) tuples in resolution order, duplicates removed.
+    fn imported_decls(
+        &self,
+        uri: &str,
+        text: &str,
+    ) -> Vec<(String, i64, String, String, Option<String>)> {
+        let mut out: Vec<(String, i64, String, String, Option<String>)> = Vec::new();
         let Some(path) = uri_to_path(uri) else {
             return out;
         };
@@ -1329,7 +1430,7 @@ impl Server {
         from_file: &Path,
         from_text: &str,
         visited: &mut Vec<PathBuf>,
-        out: &mut Vec<(String, i64, String)>,
+        out: &mut Vec<(String, i64, String, String, Option<String>)>,
     ) {
         for module in imports_of(from_text) {
             for path in module_candidates(from_file, &module) {
@@ -1347,8 +1448,17 @@ impl Server {
                     continue;
                 };
                 for d in declarations(&text) {
-                    if !out.iter().any(|(n, _, _)| *n == d.name) {
-                        out.push((d.name, d.kind, module.clone()));
+                    // SymbolKind -> CompletionItemKind.
+                    let kind = match d.kind {
+                        12 => 3,  // function
+                        13 => 6,  // variable
+                        14 => 21, // constant
+                        23 => 22, // struct
+                        10 => 13, // enum
+                        other => other,
+                    };
+                    if !out.iter().any(|(n, _, _, _, _)| *n == d.name) {
+                        out.push((d.name, kind, module.clone(), d.detail, d.doc));
                     }
                 }
                 self.imported_decls_into(&path, &text, visited, out);
@@ -1365,9 +1475,11 @@ fn local_definition(text: &str, offset: usize) -> Option<(usize, usize)> {
 }
 
 /// Hover detail for a local/parameter binding at `offset` (its
-/// declaration text, e.g. `count: int` or `let total: int`).
-fn local_hover(text: &str, offset: usize) -> Option<String> {
-    run_search(text, offset).hover
+/// declaration text, e.g. `count: int` or `let total: int`), plus the
+/// doc comment attached to that declaration, if any.
+fn local_hover(text: &str, offset: usize) -> (Option<String>, Option<String>) {
+    let search = run_search(text, offset);
+    (search.hover, search.hover_doc)
 }
 
 /// What a `Type::Variant` / `value.field` cursor is pointing at.
@@ -1505,6 +1617,7 @@ fn run_search(text: &str, offset: usize) -> DefSearch<'_> {
             scopes: vec![HashMap::new()],
             found: None,
             hover: None,
+            hover_doc: None,
         };
     }
     let Ok(program) = Parser::new(tokens).parse_program() else {
@@ -1514,14 +1627,20 @@ fn run_search(text: &str, offset: usize) -> DefSearch<'_> {
             scopes: vec![HashMap::new()],
             found: None,
             hover: None,
+            hover_doc: None,
         };
     };
-    let root: HashMap<String, (usize, usize, String)> = declarations(text)
+    let root: HashMap<String, (usize, usize, String, Option<String>)> = declarations(text)
         .iter()
         .map(|d| {
             (
                 d.name.clone(),
-                (d.name_start, d.name_end, d.detail.clone()),
+                (
+                    d.name_start,
+                    d.name_end,
+                    d.detail.clone(),
+                    d.doc.clone(),
+                ),
             )
         })
         .collect();
@@ -1531,6 +1650,7 @@ fn run_search(text: &str, offset: usize) -> DefSearch<'_> {
         scopes: vec![root],
         found: None,
         hover: None,
+        hover_doc: None,
     };
     search.visit_stmts(&program.items);
     search
@@ -1539,10 +1659,11 @@ fn run_search(text: &str, offset: usize) -> DefSearch<'_> {
 struct DefSearch<'a> {
     text: &'a str,
     target: usize,
-    /// Scopes mapping names to (name span, hover detail).
-    scopes: Vec<HashMap<String, (usize, usize, String)>>,
+    /// Scopes mapping names to (name span, hover detail, doc comment).
+    scopes: Vec<HashMap<String, (usize, usize, String, Option<String>)>>,
     found: Option<(usize, usize)>,
     hover: Option<String>,
+    hover_doc: Option<String>,
 }
 
 impl DefSearch<'_> {
@@ -1550,13 +1671,23 @@ impl DefSearch<'_> {
         start <= self.target && self.target < end
     }
 
-    fn lookup(&self, name: &str) -> Option<(usize, usize, String)> {
+    fn lookup(&self, name: &str) -> Option<(usize, usize, String, Option<String>)> {
         self.scopes.iter().rev().find_map(|s| s.get(name).cloned())
     }
 
     fn bind(&mut self, name: &str, span: (usize, usize), detail: String) {
+        self.bind_doc(name, span, detail, None);
+    }
+
+    fn bind_doc(
+        &mut self,
+        name: &str,
+        span: (usize, usize),
+        detail: String,
+        doc: Option<String>,
+    ) {
         if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name.to_string(), (span.0, span.1, detail));
+            scope.insert(name.to_string(), (span.0, span.1, detail, doc));
         }
     }
 
@@ -1599,21 +1730,24 @@ impl DefSearch<'_> {
                     .unwrap_or_default()
                     .trim()
                     .to_string();
+                let doc = doc_comment_before(self.text, stmt.span.start);
                 if self.found.is_none() {
                     for name in &names {
                         if self.contains(name.span.start, name.span.end) {
                             self.found = Some((name.span.start, name.span.end));
                             self.hover = Some(detail.clone());
+                            self.hover_doc = doc.clone();
                             return;
                         }
                     }
                 }
                 for name in names {
                     if name.name != "_" {
-                        self.bind(
+                        self.bind_doc(
                             &name.name,
                             (name.span.start, name.span.end),
                             detail.clone(),
+                            doc.clone(),
                         );
                     }
                 }
@@ -1621,7 +1755,10 @@ impl DefSearch<'_> {
             StmtKind::Fn(f) => {
                 if self.contains(f.name.span.start, f.name.span.end) {
                     self.found = Some((f.name.span.start, f.name.span.end));
-                    self.hover = self.lookup(&f.name.name).map(|(_, _, d)| d);
+                    if let Some((_, _, detail, doc)) = self.lookup(&f.name.name) {
+                        self.hover = Some(detail);
+                        self.hover_doc = doc;
+                    }
                     return;
                 }
                 self.scopes.push(HashMap::new());
@@ -1683,9 +1820,11 @@ impl DefSearch<'_> {
             StmtKind::Expr(e) => self.visit_expr(e),
             StmtKind::Js(j) => {
                 let detail = format!("@js {}(..)", j.name.name);
+                let doc = doc_comment_before(self.text, stmt.span.start);
                 if self.contains(j.name.span.start, j.name.span.end) {
                     self.found = Some((j.name.span.start, j.name.span.end));
                     self.hover = Some(detail);
+                    self.hover_doc = doc;
                     return;
                 }
                 self.scopes.push(HashMap::new());
@@ -1699,10 +1838,11 @@ impl DefSearch<'_> {
                     self.bind(&p.name.name, (p.name.span.start, p.name.span.end), pdetail);
                 }
                 self.scopes.pop();
-                self.bind(
+                self.bind_doc(
                     &j.name.name,
                     (j.name.span.start, j.name.span.end),
                     detail,
+                    doc,
                 );
             }
             StmtKind::Object(_) | StmtKind::Enum(_) | StmtKind::Import(_) => {}
@@ -1793,9 +1933,10 @@ impl DefSearch<'_> {
         match &e.kind {
             ExprKind::Ident(name) => {
                 if self.contains(e.span.start, e.span.end) {
-                    if let Some((start, end, detail)) = self.lookup(name) {
+                    if let Some((start, end, detail, doc)) = self.lookup(name) {
                         self.found = Some((start, end));
                         self.hover = Some(detail);
+                        self.hover_doc = doc;
                     }
                 }
             }
@@ -1987,12 +2128,36 @@ fn item(label: &str, kind: i64, detail: &str) -> Value {
     ])
 }
 
-fn snippet(label: &str, kind: i64, detail: &str, insert: &str) -> Value {
-    Value::json_object([
-        ("label", s(label)),
-        ("kind", i(kind)),
-        ("detail", s(detail)),
-        ("insertText", s(insert)),
-        ("insertTextFormat", i(2)),
-    ])
+/// A completion item with an LSP `documentation` field (markdown), so
+/// editors render the doc text in the completion side-pane.
+fn item_with_doc(label: &str, kind: i64, detail: &str, doc: Option<&str>) -> Value {
+    let mut pairs: Vec<(String, Value)> = vec![
+        ("label".to_string(), s(label)),
+        ("kind".to_string(), i(kind)),
+        ("detail".to_string(), s(detail)),
+    ];
+    if let Some(doc) = doc.map(str::trim).filter(|d| !d.is_empty()) {
+        pairs.push((
+            "documentation".to_string(),
+            Value::json_object([("kind", s("markdown")), ("value", s(doc))]),
+        ));
+    }
+    Value::json_object(pairs)
+}
+
+fn snippet(label: &str, kind: i64, detail: &str, insert: &str, doc: Option<&str>) -> Value {
+    let mut pairs: Vec<(String, Value)> = vec![
+        ("label".to_string(), s(label)),
+        ("kind".to_string(), i(kind)),
+        ("detail".to_string(), s(detail)),
+        ("insertText".to_string(), s(insert)),
+        ("insertTextFormat".to_string(), i(2)),
+    ];
+    if let Some(doc) = doc.map(str::trim).filter(|d| !d.is_empty()) {
+        pairs.push((
+            "documentation".to_string(),
+            Value::json_object([("kind", s("markdown")), ("value", s(doc))]),
+        ));
+    }
+    Value::json_object(pairs)
 }

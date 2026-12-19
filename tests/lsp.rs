@@ -722,6 +722,121 @@ fn hover_follows_imports() {
 }
 
 #[test]
+fn doc_comments_show_on_hover_and_completion() {
+    let mut server = Server::new();
+    let src = "/// Doubles a number.\n/// Second line of docs.\nfn twice(x: int): int { return x * 2; }\n\n/// Detached (blank line below).\n\nfn other(): int { return 1; }\n/** Block docs here. */\nfn blocked(): int { return 2; }\nlet y: int = twice(2);\n";
+    open(&mut server, URI, src);
+
+    // Hover on the use of `twice` (line 9): signature + both doc lines.
+    let col = src.lines().nth(9).unwrap().find("twice").unwrap() as i64 + 1;
+    let reply = request(
+        &mut server,
+        80,
+        "textDocument/hover",
+        doc_pos(URI, 9, col),
+    );
+    let md = text_of(at(&reply, "result.contents.value"));
+    assert!(md.contains("fn twice(x: int): int"), "{md}");
+    assert!(md.contains("Doubles a number."), "{md}");
+    assert!(md.contains("Second line of docs."), "{md}");
+
+    // Hover on `blocked`: the /** */ form attaches too.
+    let col = src.find("blocked()").unwrap();
+    let line = src[..col].matches('\n').count() as i64;
+    let _ = line;
+    // (use the call-less declaration name directly)
+    let decl_line = src.lines().position(|l| l.contains("fn blocked")).unwrap() as i64;
+    let reply = request(
+        &mut server,
+        81,
+        "textDocument/hover",
+        doc_pos(URI, decl_line, 4),
+    );
+    let md = text_of(at(&reply, "result.contents.value"));
+    assert!(md.contains("Block docs here."), "{md}");
+
+    // Completion: signature in `detail`, doc in `documentation`.
+    let reply = request(
+        &mut server,
+        82,
+        "textDocument/completion",
+        doc_pos(URI, 9, 0),
+    );
+    let items = match at(&reply, "result") {
+        Value::Vec(v) => v.clone(),
+        other => panic!("{other:?}"),
+    };
+    let twice = items
+        .iter()
+        .find(|i| i.get("label").and_then(|v| v.as_str()) == Some("twice"))
+        .expect("twice must be offered");
+    assert!(
+        text_of(at(twice, "detail")).contains("fn twice(x: int): int"),
+        "{twice:?}"
+    );
+    let doc = text_of(at(twice, "documentation.value"));
+    assert!(doc.contains("Doubles a number."), "{doc}");
+
+    // `other`'s comment is separated by a blank line: no documentation.
+    let other_item = items
+        .iter()
+        .find(|i| i.get("label").and_then(|v| v.as_str()) == Some("other"))
+        .expect("other must be offered");
+    assert!(other_item.get("documentation").is_none(), "{other_item:?}");
+}
+
+#[test]
+fn doc_comments_follow_imports_in_hover_and_completion() {
+    let dir = std::env::temp_dir().join(format!("ntek-lsp-docimp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("helper.ntek"),
+        "/// Greets by name.\nfn greet(name: str): str { return name; }\n",
+    )
+    .unwrap();
+    let uri = format!(
+        "file://{}",
+        dir.join("main.ntek").to_string_lossy().replace('\\', "/")
+    );
+    let src = "import helper;\nlet g: str = greet(\"x\");\n";
+    let mut server = Server::new();
+    open(&mut server, &uri, src);
+
+    let col = src.lines().nth(1).unwrap().find("greet").unwrap() as i64 + 1;
+    let reply = request(
+        &mut server,
+        83,
+        "textDocument/hover",
+        doc_pos(&uri, 1, col),
+    );
+    let md = text_of(at(&reply, "result.contents.value"));
+    assert!(md.contains("fn greet(name: str): str"), "{md}");
+    assert!(md.contains("Greets by name."), "{md}");
+
+    let reply = request(
+        &mut server,
+        84,
+        "textDocument/completion",
+        doc_pos(&uri, 1, 0),
+    );
+    let items = match at(&reply, "result") {
+        Value::Vec(v) => v.clone(),
+        other => panic!("{other:?}"),
+    };
+    let greet = items
+        .iter()
+        .find(|i| i.get("label").and_then(|v| v.as_str()) == Some("greet"))
+        .expect("greet must be offered");
+    let detail = text_of(at(greet, "detail"));
+    assert!(detail.contains("fn greet(name: str): str"), "{detail}");
+    assert!(detail.contains("imported from `helper`"), "{detail}");
+    let doc = text_of(at(greet, "documentation.value"));
+    assert!(doc.contains("Greets by name."), "{doc}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn formatting_reindents_the_document() {
     let mut server = Server::new();
     open(

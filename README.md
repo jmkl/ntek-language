@@ -237,6 +237,19 @@ arrays and `decode<tuple<int, str>>(json)` reads them back. There is no
 empty tuple — use `void` / `option` for "no value". Tuples are not a match
 pattern (yet): destructure with `let` or access with `.0` / `[0]`.
 
+## Doc comments
+
+```ntek
+/// Computes the area of a circle.
+/// Radius must be non-negative.
+fn area(r: float): float { return 3.14159 * r * r; }
+```
+
+`///` lines (and `/** ... */` blocks) directly above a declaration are its
+documentation: the LSP shows them on hover and in completion, under the
+signature. A blank line breaks the attachment; `////` is an ordinary
+comment. Doc comments are editor-only — the runtime ignores them.
+
 ## Modules
 
 ```ntek
