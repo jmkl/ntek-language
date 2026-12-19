@@ -396,27 +396,62 @@ fn js_balance_diagnostics(text: &str) -> Vec<Value> {
         };
         // The body starts after `@js` + signature + the opening `{`.
         let body_start = t.span.start + "@js".len() + signature.len() + 1;
-        let Some((offset, message)) = check_js_balance(body) else {
-            continue;
-        };
-        let abs = (body_start + offset).min(text.len());
-        let end = text[abs..]
-            .chars()
-            .next()
-            .map(|c| abs + c.len_utf8())
-            .unwrap_or(abs);
-        out.push(Value::json_object([
-            ("range", range(text, abs, end)),
-            ("severity", i(1)),
-            ("source", s("ntek")),
-            ("code", s("js error")),
-            ("message", s(&message)),
-        ]));
+        for (offset, message) in js_body_problems(body).into_iter().take(20) {
+            let abs = (body_start + offset).min(text.len());
+            let end = text[abs..]
+                .chars()
+                .next()
+                .map(|c| abs + c.len_utf8())
+                .unwrap_or(abs);
+            out.push(Value::json_object([
+                ("range", range(text, abs, end)),
+                ("severity", i(1)),
+                ("source", s("ntek")),
+                ("code", s("js error")),
+                ("message", s(&message)),
+            ]));
+        }
     }
     out
 }
 
+/// Problems in a JS body as (byte offset, message): the full oxc parse
+/// when the `js-check` feature is on, else the built-in balance scan.
+fn js_body_problems(body: &str) -> Vec<(usize, String)> {
+    #[cfg(feature = "js-check")]
+    {
+        js_syntax_errors(body)
+    }
+    #[cfg(not(feature = "js-check"))]
+    {
+        check_js_balance(body).into_iter().collect()
+    }
+}
+
+/// Every syntax error oxc reports for the body.
+#[cfg(feature = "js-check")]
+fn js_syntax_errors(body: &str) -> Vec<(usize, String)> {
+    use oxc_allocator::Allocator;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, body, SourceType::mjs()).parse();
+    parsed
+        .diagnostics
+        .iter()
+        .map(|e| {
+            let offset = e
+                .labels
+                .first()
+                .map(|label| label.offset() as usize)
+                .unwrap_or(0);
+            (offset, e.message.to_string())
+        })
+        .collect()
+}
+
 /// First bracket/string problem in a JS body: (byte offset, message).
+#[cfg(not(feature = "js-check"))]
 fn check_js_balance(body: &str) -> Option<(usize, String)> {
     #[derive(Debug)]
     enum Frame {
@@ -559,6 +594,7 @@ fn check_js_balance(body: &str) -> Option<(usize, String)> {
 }
 
 /// Can a `/` here start a regex literal (rather than divide)?
+#[cfg(not(feature = "js-check"))]
 fn regex_can_start(prev: Option<u8>) -> bool {
     match prev {
         None => true,

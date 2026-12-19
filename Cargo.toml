@@ -35,12 +35,20 @@ derive = ["dep:ntek-derive"]
 # for TUI scripts and games. On by default (the desktop app needs it for
 # its menus); the interpreter core itself stays dependency-free.
 terminal = ["dep:crossterm"]
+# Deep syntax checking of `@js` bodies in the LSP via oxc. Off by default:
+# only the ntek-lsp build needs it, and it pulls oxc's parser in. Without
+# it the LSP still runs its built-in bracket/string balance check.
+js-check = ["dep:oxc_parser", "dep:oxc_allocator", "dep:oxc_span"]
 
 # Zero runtime dependencies on purpose: the interpreter core stays tiny and
 # auditable. The optional derive macro crate is proc-macro-only.
 [dependencies]
 ntek-derive = { path = "crates/ntek-derive", optional = true }
 crossterm = { version = "0.29", optional = true }
+# LSP-only, behind `js-check` (see the feature above).
+oxc_parser = { version = "0.163", optional = true }
+oxc_allocator = { version = "0.163", optional = true }
+oxc_span = { version = "0.163", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

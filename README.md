@@ -303,17 +303,28 @@ JSON-shaped `T`: primitives, `vec<..>`, `option<..>`, schemas, `json`.
 
 ## Editor support
 
-**Language server** (`ntek-lsp`, LSP over stdio, no extra dependencies):
+**Language server** (`ntek-lsp`, LSP over stdio):
 
 ```sh
-cargo install --path . --bin ntek-lsp     # or: cargo build --release
+cargo install --path . --bin ntek-lsp                     # balance-checked @js
+cargo install --path . --bin ntek-lsp --features js-check # + full oxc parse of @js
 ```
 
-- diagnostics for lex, parse and type errors, with exact ranges
-- hover (signatures, built-in docs), go to definition and outline for
-  top-level `fn` / `json` / `let` / `const`
-- completion: keywords, types, built-ins, names declared in the file, and the
-  json / vec methods after a `.`
+- diagnostics for lex, parse and type errors, with exact ranges; `@js`
+  bodies get a bracket/string balance check (or full oxc syntax checking
+  with `--features js-check`, which is LSP-only: normal ntek builds never
+  compile oxc)
+- hover and go to definition for locals, parameters, top-level
+  `fn` / `json` / `let` / `const` / `@js` / `@global`, schema fields, enum
+  variants, and names from imported modules
+- `///` doc comments (and `/** ... */` blocks) shown on hover and in
+  completion
+- completion: keywords, types, built-in and host functions with signatures,
+  names declared in the file, imported names, and the json / vec methods
+  after a `.`
+- document symbols (outline) and full-document formatting honoring the
+  editor's tab size
+- import-aware diagnostics: `import a::b;` is resolved next to the file
 
 The editor cannot see the functions your app registers, so declare them in the
 client's `initializationOptions` or they show up as "unknown function":
@@ -336,9 +347,8 @@ Highlighting: the tree-sitter grammar lives in `../tree-sitter-ntek`
 (see its `SYMBOLS.md` for the full list of keywords, operators and built-ins).
 The same logic is available as a library: `ntek::lsp::Server::handle`.
 
-Current limits: the whole file is re-checked on every change (full sync),
-only the first error is shown, and hover / go-to-definition cover top-level
-names only (no locals, fields or methods).
+Current limits: the whole file is re-checked on every change (full sync);
+there are no code actions, rename or references requests yet.
 
 ## Type inference
 
