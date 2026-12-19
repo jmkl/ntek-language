@@ -31,20 +31,20 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::builtin_docs::{BUILTIN_FUNCTIONS, METHODS};
-use crate::ast::{
+use ntek::builtin_docs::{BUILTIN_FUNCTIONS, METHODS};
+use ntek::ast::{
     ArmBody, Block, ElseBranch, Expr, ExprKind, IfCond, IfStmt, LambdaBody, MatchArm, Pat,
     PatKind, Pattern, Stmt, StmtKind, TemplatePiece,
 };
-use crate::check::resolve_type;
-use crate::engine::Engine;
-use crate::format::format_source_with_indent;
-use crate::host_io::{IoOptions, register_io_fns};
-use crate::lexer::Lexer;
-use crate::parser::Parser;
-use crate::token::{Token, TokenKind};
-use crate::types::Type;
-use crate::value::Value;
+use ntek::check::resolve_type;
+use ntek::engine::Engine;
+use ntek::format::format_source_with_indent;
+use ntek::host_io::{IoOptions, register_io_fns};
+use ntek::lexer::Lexer;
+use ntek::parser::Parser;
+use ntek::token::{Token, TokenKind};
+use ntek::types::Type;
+use ntek::value::Value;
 
 const KEYWORDS: &[&str] = &[
     "let", "const", "fn", "return", "try", "if", "else", "for", "in", "while", "json", "true",
@@ -396,7 +396,7 @@ fn js_balance_diagnostics(text: &str) -> Vec<Value> {
         };
         // The body starts after `@js` + signature + the opening `{`.
         let body_start = t.span.start + "@js".len() + signature.len() + 1;
-        for (offset, message) in js_body_problems(body).into_iter().take(20) {
+        for (offset, message) in js_syntax_errors(body).into_iter().take(20) {
             let abs = (body_start + offset).min(text.len());
             let end = text[abs..]
                 .chars()
@@ -415,21 +415,7 @@ fn js_balance_diagnostics(text: &str) -> Vec<Value> {
     out
 }
 
-/// Problems in a JS body as (byte offset, message): the full oxc parse
-/// when the `js-check` feature is on, else the built-in balance scan.
-fn js_body_problems(body: &str) -> Vec<(usize, String)> {
-    #[cfg(feature = "js-check")]
-    {
-        js_syntax_errors(body)
-    }
-    #[cfg(not(feature = "js-check"))]
-    {
-        check_js_balance(body).into_iter().collect()
-    }
-}
-
-/// Every syntax error oxc reports for the body.
-#[cfg(feature = "js-check")]
+/// Every syntax error oxc reports for a JS body, as (byte offset, message).
 fn js_syntax_errors(body: &str) -> Vec<(usize, String)> {
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
@@ -448,158 +434,6 @@ fn js_syntax_errors(body: &str) -> Vec<(usize, String)> {
             (offset, e.message.to_string())
         })
         .collect()
-}
-
-/// First bracket/string problem in a JS body: (byte offset, message).
-#[cfg(not(feature = "js-check"))]
-fn check_js_balance(body: &str) -> Option<(usize, String)> {
-    #[derive(Debug)]
-    enum Frame {
-        /// An opened bracket: expected closer, offset of the opener.
-        Block(char, usize),
-        /// Inside a template literal's text.
-        Template(usize),
-        /// Inside `${ ... }` of a template.
-        Interp,
-    }
-    let bytes = body.as_bytes();
-    let mut stack: Vec<Frame> = Vec::new();
-    let mut i = 0;
-    // Last significant code char, to tell regex literals from division.
-    let mut prev: Option<u8> = None;
-    while i < bytes.len() {
-        let c = bytes[i];
-        match stack.last() {
-            Some(Frame::Template(_)) => match c {
-                b'\\' => i += 2,
-                b'`' => {
-                    stack.pop();
-                    i += 1;
-                }
-                b'$' if bytes.get(i + 1) == Some(&b'{') => {
-                    stack.push(Frame::Interp);
-                    i += 2;
-                }
-                _ => i += 1,
-            },
-            _ => match c {
-                b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                    i = body[i..].find('\n').map(|n| i + n + 1).unwrap_or(bytes.len());
-                }
-                b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                    i = body[i + 2..]
-                        .find("*/")
-                        .map(|n| i + 2 + n + 2)
-                        .unwrap_or(bytes.len());
-                }
-                b'/' if regex_can_start(prev) => {
-                    // Regex literal: skip to the closing unescaped `/`.
-                    i += 1;
-                    while i < bytes.len() {
-                        match bytes[i] {
-                            b'\\' => i += 2,
-                            b'/' => {
-                                i += 1;
-                                break;
-                            }
-                            b'\n' => break, // not a regex after all
-                            _ => i += 1,
-                        }
-                    }
-                }
-                b'\'' | b'"' => {
-                    let quote = c;
-                    i += 1;
-                    while i < bytes.len() && bytes[i] != quote && bytes[i] != b'\n' {
-                        i += if bytes[i] == b'\\' { 2 } else { 1 };
-                    }
-                    i += 1;
-                }
-                b'`' => {
-                    stack.push(Frame::Template(i));
-                    i += 1;
-                }
-                b'(' => {
-                    stack.push(Frame::Block(')', i));
-                    i += 1;
-                }
-                b'[' => {
-                    stack.push(Frame::Block(']', i));
-                    i += 1;
-                }
-                b'{' => {
-                    stack.push(Frame::Block('}', i));
-                    i += 1;
-                }
-                b')' | b']' | b'}' => {
-                    match stack.pop() {
-                        Some(Frame::Block(expected, _)) if expected as u8 == c => {}
-                        Some(Frame::Interp) if c == b'}' => {}
-                        Some(Frame::Block(expected, open)) => {
-                            return Some((
-                                i,
-                                format!(
-                                    "mismatched `{}` in @js body: expected `{expected}` for the `{}` at byte {open}",
-                                    c as char,
-                                    body.as_bytes()[open] as char
-                                ),
-                            ));
-                        }
-                        Some(Frame::Template(open)) => {
-                            return Some((
-                                i,
-                                format!(
-                                    "unclosed template literal in @js body (opened at byte {open})"
-                                ),
-                            ));
-                        }
-                        Some(Frame::Interp) => {
-                            return Some((
-                                i,
-                                "unexpected `}` in @js body (no `${` opened it)".to_string(),
-                            ));
-                        }
-                        None => {
-                            return Some((
-                                i,
-                                format!(
-                                    "unexpected `{}` in @js body: no bracket was opened \
-                                     (the block ends at the first `}}@`)",
-                                    c as char
-                                ),
-                            ));
-                        }
-                    }
-                    i += 1;
-                }
-                _ => i += 1,
-            },
-        }
-        prev = Some(c);
-    }
-    match stack.pop() {
-        Some(Frame::Block(expected, open)) => Some((
-            open,
-            format!(
-                "unclosed `{}` in @js body: `{expected}` missing (the block ends at the first `}}@`)",
-                body.as_bytes()[open] as char
-            ),
-        )),
-        Some(Frame::Template(open)) => Some((
-            open,
-            format!("unclosed template literal in @js body (opened at byte {open})"),
-        )),
-        _ => None,
-    }
-}
-
-/// Can a `/` here start a regex literal (rather than divide)?
-#[cfg(not(feature = "js-check"))]
-fn regex_can_start(prev: Option<u8>) -> bool {
-    match prev {
-        None => true,
-        Some(c) => b"(,=:[!&|?{};+-*%<>~^".contains(&c),
-    }
 }
 
 /// Every name introduced anywhere in the file (for completion).
@@ -740,7 +574,7 @@ fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
 fn parse_type_str(src: &str) -> Option<Type> {
     let tokens = Lexer::new(src).tokenize().ok()?;
     let te = Parser::new(tokens).parse_type().ok()?;
-    resolve_type(&te, &crate::check::TypeInfo::default()).ok()
+    resolve_type(&te, &ntek::check::TypeInfo::default()).ok()
 }
 
 fn builtin_doc(name: &str) -> Option<&'static str> {
@@ -798,8 +632,7 @@ fn standard_host_decls() -> Vec<HostDecl> {
             ..Default::default()
         },
     );
-    #[cfg(feature = "terminal")]
-    crate::host_term::register_terminal_fns(&mut engine);
+    ntek::host_term::register_terminal_fns(&mut engine);
     engine
         .host_signatures()
         .into_iter()
@@ -1068,7 +901,7 @@ impl Server {
         out
     }
 
-    fn one_diagnostic(e: &crate::error::Error, text: &str) -> Value {
+    fn one_diagnostic(e: &ntek::error::Error, text: &str) -> Value {
         if e.module.is_some() {
             // The error is in an imported file: show it on the first line.
             let module = e.module.as_ref().map(|m| m.0.clone()).unwrap_or_default();
@@ -1126,7 +959,7 @@ impl Server {
     }
 
     /// Full-document formatting as a single whole-document edit (the
-    /// formatter is token-based; see `crate::format`). The editor's
+    /// formatter is token-based; see `ntek::format`). The editor's
     /// `FormattingOptions.tabSize` is honored; unparseable or
     /// already-formatted documents produce no edits.
     fn formatting(&self, params: &Value) -> Value {
@@ -1139,7 +972,7 @@ impl Server {
         let tab_size = get(params, "options")
             .and_then(|o| get_int(o, "tabSize"))
             .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(crate::format::DEFAULT_INDENT_WIDTH);
+            .unwrap_or(ntek::format::DEFAULT_INDENT_WIDTH);
         let Ok(formatted) = format_source_with_indent(text, tab_size) else {
             return Value::Null;
         };
@@ -2106,7 +1939,7 @@ fn module_path(from_file: &Path, module: &str) -> PathBuf {
 /// engine's disk loader).
 fn module_candidates(from_file: &Path, module: &str) -> Vec<PathBuf> {
     let mut out = vec![module_path(from_file, module)];
-    if let Some(global) = crate::engine::global_module_dir() {
+    if let Some(global) = ntek::engine::global_module_dir() {
         let mut p = global;
         for part in module.split("::") {
             p.push(part);

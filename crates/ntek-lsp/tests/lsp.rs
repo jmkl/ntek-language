@@ -1,6 +1,6 @@
 use ntek::Value;
 use ntek::json;
-use ntek::lsp::{Server, offset_to_position, position_to_offset};
+use ntek_lsp::{Server, offset_to_position, position_to_offset};
 
 fn msg(text: &str) -> Value {
     json::parse(text).expect("test message must be valid JSON")
@@ -81,6 +81,20 @@ fn doc_pos(uri: &str, line: i64, character: i64) -> Value {
 }
 
 const URI: &str = "file:///test.ntek";
+
+/// First `name[.exe]` on PATH, if any.
+fn find_on_path(name: &str) -> Option<std::path::PathBuf> {
+    let exe = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    std::env::var_os("PATH")?
+        .to_string_lossy()
+        .split(if cfg!(windows) { ';' } else { ':' })
+        .map(|dir| std::path::Path::new(dir).join(&exe))
+        .find(|candidate| candidate.is_file())
+}
 
 #[test]
 fn initialize_advertises_capabilities() {
@@ -235,11 +249,17 @@ fn hosts_manifest_static_and_command_declarations_apply() {
     );
 
     // Command-generated declarations: `ntek dump-hosts` prints the IO set.
+    // The ntek binary belongs to the ntek package, not this one: use it from
+    // PATH, and skip this half of the test when it is not installed.
+    let Some(ntek_bin) = find_on_path("ntek") else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
     std::fs::write(
         dir.join("ntek-lsp.json"),
         format!(
             r#"{{"hostFunctionsCommand":[{:?},"dump-hosts"]}}"#,
-            env!("CARGO_BIN_EXE_ntek")
+            ntek_bin.to_string_lossy()
         ),
     )
     .unwrap();
@@ -853,15 +873,12 @@ fn unbalanced_js_bodies_are_reported() {
     let out = open(&mut server, URI, "@js e(){ if (x) { y(); }@\n");
     assert!(matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if !v.is_empty()));
 
-    // Only the full oxc parse catches non-bracket syntax errors.
-    #[cfg(feature = "js-check")]
-    {
-        let out = open(&mut server, URI, "@js g(){ let x = ; }@\n");
-        assert!(
-            matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if !v.is_empty()),
-            "oxc must report the missing initializer"
-        );
-    }
+    // The full oxc parse catches non-bracket syntax errors.
+    let out = open(&mut server, URI, "@js g(){ let x = ; }@\n");
+    assert!(
+        matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if !v.is_empty()),
+        "oxc must report the missing initializer"
+    );
 
     // Braces inside strings, comments, template literals and regex
     // literals do not count.

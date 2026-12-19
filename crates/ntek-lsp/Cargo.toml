@@ -1,0 +1,25 @@
+[package]
+name = "ntek-lsp"
+version = "0.0.1"
+edition = "2024"
+description = "Language server for ntek (LSP over stdio)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "ntek_lsp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ntek-lsp"
+path = "src/main.rs"
+
+[dependencies]
+ntek = { path = "../..", features = ["terminal"] }
+# Full syntax checking of @js bodies: the bodies are raw JavaScript the
+# ntek parser never inspects.
+oxc_parser = "0.163"
+oxc_allocator = "0.163"
+oxc_span = "0.163"
+
+[lints.rust]
+unsafe_code = "forbid"

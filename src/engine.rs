@@ -51,7 +51,7 @@ const MAX_MODULES: usize = 256;
 /// Windows and `$XDG_CONFIG_HOME/ntek` (or `~/.config/ntek`) elsewhere.
 /// Engines snapshot this at construction (see
 /// [`Engine::set_module_fallback_dirs`]); the LSP reads it fresh.
-pub(crate) fn global_module_dir() -> Option<PathBuf> {
+pub fn global_module_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("NTEK_MODULE_DIR") {
         if !dir.is_empty() {
             return Some(PathBuf::from(dir));

@@ -2,7 +2,7 @@
 
 use std::io::{self, BufRead, Write};
 
-use ntek::lsp::Server;
+use ntek_lsp::Server;
 use ntek::{Value, json};
 
 fn main() {

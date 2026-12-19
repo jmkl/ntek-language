@@ -89,7 +89,7 @@ fn run(): result<str, str> {
                     depth[o] = z1;
                     // Normal z-component after the same rotations
                     // picks the shade ramp index.
-                    let ny1: float = nys[idx] * ca - nzs[idx] * sa;
+                    let ny1 = nys[idx] * ca - nzs[idx] * sa;
                     let nz1: float = nys[idx] * sa + nzs[idx] * ca;
                     let si: int = int((nz1 + 1.0) * 5.5);
                     let si2: int = si < 0 ? 0 : si > 10 ? 10 : si;

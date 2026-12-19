@@ -303,17 +303,16 @@ JSON-shaped `T`: primitives, `vec<..>`, `option<..>`, schemas, `json`.
 
 ## Editor support
 
-**Language server** (`ntek-lsp`, LSP over stdio):
+**Language server** (`ntek-lsp`, its own crate at `crates/ntek-lsp`, LSP
+over stdio):
 
 ```sh
-cargo install --path . --bin ntek-lsp                     # balance-checked @js
-cargo install --path . --bin ntek-lsp --features js-check # + full oxc parse of @js
+cargo install --path crates/ntek-lsp
 ```
 
 - diagnostics for lex, parse and type errors, with exact ranges; `@js`
-  bodies get a bracket/string balance check (or full oxc syntax checking
-  with `--features js-check`, which is LSP-only: normal ntek builds never
-  compile oxc)
+  bodies are fully syntax-checked with oxc (the LSP crate's dependency —
+  the ntek library itself has no oxc)
 - hover and go to definition for locals, parameters, top-level
   `fn` / `json` / `let` / `const` / `@js` / `@global`, schema fields, enum
   variants, and names from imported modules
@@ -345,7 +344,7 @@ vim.lsp.start({
 
 Highlighting: the tree-sitter grammar lives in `../tree-sitter-ntek`
 (see its `SYMBOLS.md` for the full list of keywords, operators and built-ins).
-The same logic is available as a library: `ntek::lsp::Server::handle`.
+The same logic is available as a library: `ntek_lsp::Server::handle`.
 
 Current limits: the whole file is re-checked on every change (full sync);
 there are no code actions, rename or references requests yet.

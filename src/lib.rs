@@ -32,7 +32,6 @@ pub mod interp;
 pub mod json;
 pub mod lexer;
 pub mod limits;
-pub mod lsp;
 pub mod parser;
 pub mod span;
 pub mod stdlib;

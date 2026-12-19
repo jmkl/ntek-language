@@ -221,9 +221,7 @@ version = "0.0.1"
 dependencies = [
  "crossterm",
  "ntek-derive",
- "oxc_allocator",
- "oxc_parser",
- "oxc_span",
+ "ntek-lsp",
 ]
 
 [[package]]
@@ -233,6 +231,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "ntek-lsp"
+version = "0.0.1"
+dependencies = [
+ "ntek",
+ "oxc_allocator",
+ "oxc_parser",
+ "oxc_span",
 ]
 
 [[package]]
