@@ -912,6 +912,17 @@ impl<'a> Interpreter<'a> {
             Value::Null if info.null_as_none.contains(&key) => return Ok(Value::Option(None)),
             other => other,
         };
+        // An option entering dynamic json is stored as the JSON it
+        // stands for (see `TypeInfo::option_to_json`).
+        let value = if info.option_to_json.contains(&key) {
+            match value {
+                Value::Option(Some(inner)) => *inner,
+                Value::Option(None) => Value::Null,
+                other => other,
+            }
+        } else {
+            value
+        };
         if info.wrap_some.contains(&key) {
             if is_container(&value) {
                 self.check_depth(&value, expr.span)?;
@@ -1951,6 +1962,29 @@ impl<'a> Interpreter<'a> {
             }
             return stdlib::call_method(name, &recv, &values, e.span, &limits)
                 .map_err(EvalError::from);
+        }
+        // `unwrap_or(fallback)` on an option or result: the inner value,
+        // or the fallback when it is `none` / `err`. The fallback was
+        // evaluated with the arguments, like any argument.
+        if name == "unwrap_or" {
+            let recv = if is_place(target) {
+                self.place_ref(target)?.clone()
+            } else {
+                self.eval_expr(target)?
+            };
+            let fallback = values.into_iter().next().unwrap_or(Value::Void);
+            return match recv {
+                Value::Option(Some(v)) | Value::Result(Ok(v)) => Ok(*v),
+                Value::Option(None) | Value::Result(Err(_)) => Ok(fallback),
+                other => Err(Error::runtime(
+                    format!(
+                        "`unwrap_or` expects an option or result, got `{}`",
+                        other.type_of()
+                    ),
+                    Some(e.span),
+                )
+                .into()),
+            };
         }
         match name {
             // Chainable higher-order methods: the free map/filter/fold/

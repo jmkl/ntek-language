@@ -348,6 +348,13 @@ accepts any value, and a typed schema instance MAY be stored in a
 `as_float`, `as_str`, `as_bool`, and `as_vec` (the `as_*` methods
 return `option<T>`). Mutating methods require a mutable binding.
 
+An `option<T>` value stored in a `json` slot takes its JSON form:
+`some(v)` is stored as `v` and `none` as `null`, so dynamic data never
+hides an option wrapper (`d.a.as_str()` on `{ a: some("x") }` gives
+`some("x")`, and `{ a: none }` reads back as `null`). A typed
+`option<T>` slot (a variable, parameter, function return or schema
+field declared `option<..>`) keeps the real option value.
+
 ### 6.6 Enums
 
 Enums are declared at the top level:
@@ -784,6 +791,11 @@ inferred from the argument alone; using them without such a slot is a
 type error. Against a `json` slot they build the corresponding dynamic
 value.
 
+`option<T>` and `result<T, E>` values have one method:
+`unwrap_or(fallback)` yields the inner value for `some(v)` / `ok(v)`,
+and `fallback` (which MUST be a `T`) for `none` / `err(e)`. The
+fallback is evaluated eagerly, like any argument.
+
 The prefix `try` expression converts a _raised_ error into a value:
 `try expr` evaluates `expr` and yields `result<T, str>` — `ok(value)`
 on success, `err(message)` when evaluation raises. It composes with
@@ -814,9 +826,9 @@ let apply: fn(fn(int) -> int, int) -> int = |f, x| f(x);
 Parameter types may be omitted when an expected function type is known
 (an annotated slot, a parameter of fn type, or a higher-order builtin);
 otherwise every parameter MUST be annotated. The return type is the
-expected type's when known, else inferred from an expression body;
-block bodies (`|x: int| { ... }`) without an expected type return
-`void`. Variables visible at the creation point are captured **by
+expected type's when known, else inferred from an expression body, or
+from the first `return expr;` of a block body (`|x: int| { ... }`); a
+block that returns no value is `void`. Variables visible at the creation point are captured **by
 value** as a snapshot: later mutation outside does not leak in, and
 mutation inside does not leak out. Inside a lambda, `return` and `?`
 refer to the lambda, and `break`/`continue` refer only to loops within

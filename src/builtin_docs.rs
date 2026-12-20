@@ -190,6 +190,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("as_bool", "`as_bool(): option<bool>`"),
     ("as_vec", "`as_vec(): option<vec<json>>`"),
     ("is_null", "`is_null(): bool`"),
+    (
+        "unwrap_or",
+        "`unwrap_or(fallback)` the inner value of an `option`/`result`, or `fallback` when it is `none`/`err`.",
+    ),
     ("to_upper", "`to_upper(): str`"),
     ("to_lower", "`to_lower(): str`"),
     ("trim", "`trim(): str` removes whitespace at both ends."),

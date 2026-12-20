@@ -43,6 +43,21 @@ print(show());
 A dynamic object gains fields by assignment (`d.email = "...";`, or
 `d["email"]`), and nested assignment works when the parents exist.
 
+Options stored in a plain `json` value take their JSON form: `some(x)`
+is stored as `x` and `none` as `null`, so dynamic data behaves like the
+JSON it prints as:
+
+```ntek
+let o: option<int> = some(5);
+let missing: option<int> = null;
+let d: json = { a: o, b: missing };
+print(d.a.as_int());   // some(5)
+print(d.b);            // null
+```
+
+A typed `option<...>` slot (a variable, parameter, or schema field)
+keeps the real option instead.
+
 ## json methods
 
 | Method | Gives |

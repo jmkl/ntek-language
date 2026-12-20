@@ -280,6 +280,8 @@ fn is_generic_lt(prev: &Option<Prev>) -> bool {
                     "vec"
                         | "option"
                         | "result"
+                        | "tuple"
+                        | "task"
                         | "decode"
                         | "deserialize"
                         | "int"
@@ -818,6 +820,23 @@ mod tests {
         assert_eq!(
             format_source_with_indent(src, 2).unwrap(),
             "@js f() {\n  a();\n}@\n"
+        );
+    }
+
+    #[test]
+    fn nested_generic_types_format_tight() {
+        // `tuple` and `task` are generic type names like `vec`: no space
+        // before `<` and no space between closing `>`s.
+        let src = "let a: vec<tuple <str, str, int> > = [];\n\
+                   let b: vec<vec<vec<str>>> = [];\n\
+                   let c: option<tuple <str, str> > = null;\n\
+                   let d: task<tuple <int, str> > = spawn(|| (1, \"x\"));\n";
+        assert_eq!(
+            fmt(src),
+            "let a: vec<tuple<str, str, int>> = [];\n\
+             let b: vec<vec<vec<str>>> = [];\n\
+             let c: option<tuple<str, str>> = null;\n\
+             let d: task<tuple<int, str>> = spawn(|| (1, \"x\"));\n"
         );
     }
 

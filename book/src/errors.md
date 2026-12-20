@@ -57,6 +57,22 @@ print(show());
 
 This prints an `ok(...)` value holding 500.
 
+## unwrap_or: value or default
+
+`unwrap_or(fallback)` gives the value inside an `option` or `result`,
+or the fallback when it is empty:
+
+```ntek
+let o: option<int> = null;
+let v: int = o.unwrap_or(0);        // 0
+
+let r: result<int, str> = err("boom");
+let w: int = r.unwrap_or(-1);       // -1
+```
+
+The fallback must have the same type as the inner value, and it is
+evaluated like any argument, even when it is not needed.
+
 ## try: catching raised errors
 
 Some failures are raised as errors instead of returned — dividing

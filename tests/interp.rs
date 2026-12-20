@@ -177,6 +177,85 @@ fn same_scope_let_shadowing_rebinds_the_name() {
 }
 
 #[test]
+fn unwrap_or_takes_the_inner_value_or_a_fallback() {
+    let out = lines(
+        r#"
+        let o: option<int> = some(5);
+        let n: option<int> = null;
+        print("{} {}", o.unwrap_or(0), n.unwrap_or(0));
+
+        let r: result<int, str> = ok(7);
+        let bad: result<int, str> = err("boom");
+        print("{} {}", r.unwrap_or(0), bad.unwrap_or(0));
+
+        print([1, 2].get(5).unwrap_or(-1));
+
+        let t: task<int> = spawn(|| { let x: int = 1 / 0; return x; });
+        print(t.join().unwrap_or(-1));
+
+        let d: json = { a: 1 };
+        print(d.get("a").unwrap_or(null).as_int());
+        print(d.get("z").unwrap_or(null).is_null());
+        "#,
+    );
+    assert_eq!(out, ["5 0", "7 0", "-1", "-1", "some(1)", "true"]);
+
+    // The fallback must match the inner type.
+    let err = run(r#"let o: option<int> = some(1); o.unwrap_or("x");"#).unwrap_err();
+    assert!(err.message.contains("fallback"), "{err}");
+}
+
+#[test]
+fn options_entering_dynamic_json_become_json_values() {
+    let out = lines(
+        r#"
+        let o: option<int> = some(5);
+        let missing: option<int> = null;
+
+        let d: json = { a: o, b: missing };
+        print(d.a);              // 5
+        print(d.b);              // null
+        print(d.a == 5);         // true
+        print(d.a.as_int());     // some(5)
+
+        let v: vec<json> = [o, missing];
+        print(v);
+        print(v[0].as_int());
+
+        let bare: json = o;
+        print(bare);
+
+        let obj: json = {};
+        obj.x = o;
+        print(obj.x);
+
+        let nested: json = { a: { b: o } };
+        print(nested.a.b);
+
+        // A typed `option<T>` slot keeps the real option.
+        json D = { a: option<int> };
+        let typed: D = { a: null };
+        print(typed.a);
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "5",
+            "null",
+            "true",
+            "some(5)",
+            "[5, null]",
+            "some(5)",
+            "5",
+            "5",
+            "5",
+            "none",
+        ]
+    );
+}
+
+#[test]
 fn vectors() {
     let out = lines(
         r#"

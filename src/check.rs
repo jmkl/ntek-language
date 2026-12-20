@@ -102,6 +102,11 @@ pub struct TypeInfo {
     /// bare for host/builtin functions) — the name the captured
     /// `Value::Deferred` carries to the host.
     pub defer_names: HashMap<ExprKey, String>,
+    /// Expressions of type `option<T>` that flow into a dynamic `json`
+    /// slot: at runtime they are stored in their JSON form
+    /// (`some(v)` -> `v`, `none` -> `null`), so dynamic data never
+    /// hides an option wrapper.
+    pub option_to_json: HashSet<ExprKey>,
 }
 
 pub fn check(program: &Program, host: &HostRegistry) -> Result<TypeInfo> {
@@ -124,6 +129,7 @@ pub fn check_all(program: &Program, host: &HostRegistry) -> (TypeInfo, Vec<Error
         scopes: vec![HashMap::new()],
         ret: None,
         loop_depth: 0,
+        lambda_rets: Vec::new(),
         errors: Vec::new(),
     };
     c.info.host_types = host.type_names().cloned().collect();
@@ -267,6 +273,10 @@ struct Checker<'a> {
     ret: Option<Type>,
     /// Nesting depth of loops currently being checked (`break`/`continue`).
     loop_depth: usize,
+    /// One slot per enclosing block lambda checked without an expected
+    /// return type: `check_return` records the first `return` expression's
+    /// type there, and that becomes the lambda's return type.
+    lambda_rets: Vec<Option<Type>>,
     /// Collected errors (one per broken declaration; see [`check_all`]).
     errors: Vec<Error>,
 }
@@ -928,8 +938,19 @@ impl<'a> Checker<'a> {
 
     fn check_return(&mut self, span: Span, value: Option<&Expr>) -> Result<()> {
         match (self.ret.clone(), value) {
-            // Script-level `return` hands a value back to the host.
-            (None, Some(e)) => self.check_expr(e, None).map(|_| ()),
+            // Script-level `return` hands a value back to the host; inside
+            // a block lambda with no expected type it also decides that
+            // lambda's return type (and constrains later returns).
+            (None, Some(e)) => {
+                let t = self.check_expr(e, None)?;
+                if let Some(slot) = self.lambda_rets.last_mut() {
+                    if slot.is_none() && t != Type::Void {
+                        *slot = Some(t.clone());
+                        self.ret = Some(t);
+                    }
+                }
+                Ok(())
+            }
             (None, None) => Ok(()),
             (Some(Type::Void), Some(_)) => {
                 Err(terr("cannot return a value from a `void` function", span))
@@ -1027,38 +1048,29 @@ impl<'a> Checker<'a> {
                         Err(err) => Err(err),
                     }
                 }
-                LambdaBody::Block(b) => {
-                    // With no expected type, infer the return type
-                    // from the first direct `return expr;` when it
-                    // type-checks against the parameter scope alone
-                    // (the common `|| { return f(x); }` shape used by
-                    // `spawn`); otherwise fall back to `json` so the
-                    // block still checks.
-                    let ret = match ret_hint {
-                        Some(r) => r.clone(),
-                        None => {
-                            let first_return = b.stmts.iter().find_map(|s| match &s.kind {
-                                StmtKind::Return(Some(e)) => Some(e),
-                                _ => None,
-                            });
-                            match first_return {
-                                Some(e) => {
-                                    self.ret = Some(Type::Json);
-                                    match self.check_expr(e, None) {
-                                        Ok(t) if t != Type::Void => t,
-                                        _ => Type::Json,
-                                    }
-                                }
-                                None => Type::Void,
-                            }
+                LambdaBody::Block(b) => match ret_hint {
+                    Some(r) => {
+                        self.ret = Some(r.clone());
+                        match self.check_block(b) {
+                            Ok(()) => Ok(r.clone()),
+                            Err(err) => Err(err),
                         }
-                    };
-                    self.ret = Some(ret.clone());
-                    match self.check_block(b) {
-                        Ok(()) => Ok(ret),
-                        Err(err) => Err(err),
                     }
-                }
+                    None => {
+                        // No expected type: `check_return` records the
+                        // first `return expr;` type while the block
+                        // checks (so it may use the block's own locals),
+                        // and that becomes the lambda's return type.
+                        self.ret = None;
+                        self.lambda_rets.push(None);
+                        let checked = self.check_block(b);
+                        let inferred = self.lambda_rets.pop().flatten().unwrap_or(Type::Void);
+                        match checked {
+                            Ok(()) => Ok(inferred),
+                            Err(err) => Err(err),
+                        }
+                    }
+                },
             };
         }
         self.scopes.pop();
@@ -1187,6 +1199,12 @@ impl<'a> Checker<'a> {
         }
         if *target == Type::Float && *got == Type::Int {
             self.info.float_coercions.insert(expr_key(e));
+        }
+        // Into dynamic json, an option is stored as the JSON it stands
+        // for: `some(v)` loses its wrapper, `none` becomes `null`.
+        // (A typed `option<T>` slot keeps the real option.)
+        if *target == Type::Json && matches!(got, Type::Option(_)) {
+            self.info.option_to_json.insert(expr_key(e));
         }
         Ok(())
     }
@@ -1777,6 +1795,9 @@ impl<'a> Checker<'a> {
             if t == Type::Void {
                 return Err(terr("a field cannot hold `void`", f.value.span));
             }
+            // Same conversion a json-typed slot applies (options stored
+            // as their JSON form).
+            self.coerce(&f.value, &t, &json, "field value")?;
         }
         Ok(Type::Json)
     }
@@ -2674,6 +2695,16 @@ impl<'a> Checker<'a> {
             Type::Task(inner) if name == "join" => {
                 expect_arity(e, name, args.len(), 0)?;
                 Ok(Type::Result(inner.clone(), Box::new(Type::Str)))
+            }
+            Type::Option(inner) if name == "unwrap_or" => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.check_expr_to(&args[0], inner, "fallback")?;
+                Ok((**inner).clone())
+            }
+            Type::Result(ok, _) if name == "unwrap_or" => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.check_expr_to(&args[0], ok, "fallback")?;
+                Ok((**ok).clone())
             }
             Type::Json => self.check_json_method(e, target, name, args),
             _ => Err(terr(format!("type `{tt}` has no method `{name}`"), e.span)),

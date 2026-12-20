@@ -128,7 +128,9 @@ use `as_int()`, `as_float()`, `as_str()`, `as_bool()`, `as_vec()` (all return
 Reading a missing key with `d.k` / `d["k"]` is a runtime error; use `has` /
 `get` for optional keys. A typed `json Person = {..}` instance can be stored in
 a `json` (it keeps working as a plain object); to go the other way use
-`decode<T>(..)`.
+`decode<T>(..)`. An `option<T>` stored in a `json` slot takes its JSON form
+(`some(v)` -> `v`, `none` -> `null`), so dynamic data never hides an option
+wrapper; typed `option<..>` slots keep the real option.
 
 From Rust: `Value::from_json(text)`, `value.to_json()`,
 `Value::json_object([("k", Value::Int(1))])`, serde_json-style accessors
@@ -502,8 +504,8 @@ not panics.
 - `json Name = {..};` schemas, object literals checked against them, dynamic
   `json` objects (new fields may be added by assignment).
 - `vec<T>` with indexing, `push`, `len`; `option<T>` / `result<T, E>` values
-  (created by host functions for now: the spec has no `some(..)` constructor; `null` becomes `none` where an
-  `option<T>` is expected).
+  (`some(..)`/`ok(..)`/`err(..)` constructors, `unwrap_or(fallback)`; `null`
+  becomes `none` where an `option<T>` is expected).
 - Built-ins: `print("{} {}", a, b)` and `format(..)` (placeholders checked at compile time), `typeof(x)`, `int(x)`, `float(x)`, and the type names
   `int` / `float` / `bool` / `str` as values (`typeof(x) == int`).
 - Runtime errors (never panics): division by zero, integer overflow, index out
