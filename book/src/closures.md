@@ -12,12 +12,12 @@ print("{}", inc(41));
 Prints `42`.
 
 Four built-in helpers work on a list plus a small function like
-that:
+that (as free functions, or as methods on the list):
 
-- `map(list, f)` — apply `f` to every item, collect the results
-- `filter(list, f)` — keep only items where `f` says true
-- `fold(list, start, f)` — combine all items into one value
-- `sort_by(list, f)` — sort by the value `f` returns per item
+- `map(list, f)` / `list.map(f)` — apply `f` to every item, collect the results
+- `filter(list, f)` / `list.filter(f)` — keep only items where `f` says true
+- `fold(list, start, f)` / `list.fold(start, f)` — combine all items into one value
+- `sort_by(list, f)` / `list.sort_by(f)` — sort by the value `f` returns per item
 
 ```ntek
 let nums: vec<int> = [1, 2, 3, 4];

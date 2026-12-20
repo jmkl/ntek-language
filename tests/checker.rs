@@ -62,7 +62,8 @@ fn immutability() {
 #[test]
 fn names_and_scopes() {
     expect("print(\"{}\", nope);", "undefined variable");
-    expect("let a: int = 1; let a: int = 2;", "already declared");
+    // Same-scope redeclaration is Rust-style shadowing, not an error.
+    ok("let a: int = 1; let a: int = 2; print(\"{}\", a);");
     ok("let a: int = 1; { let a: int = 2; }");
     expect(
         "fn f() { let inner: int = 1; } print(\"{}\", inner);",

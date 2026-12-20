@@ -107,6 +107,57 @@ fn defer_flows_like_json_in_data_positions() {
 }
 
 #[test]
+fn defer_of_imported_fn_carries_canonical_name() {
+    fn loader(name: &str, _importer: &str) -> Result<String, String> {
+        match name {
+            "math" => Ok("fn double(x: int): int { return x * 2; }".to_string()),
+            "inner" => Ok(
+                "fn helper(x: int): int { return x + 1; }\n\
+                 fn make(): json { return { a: defer helper(4) }; }"
+                    .to_string(),
+            ),
+            other => Err(format!("no module `{other}`")),
+        }
+    }
+    // Qualified defer from the main script: alias resolves to the
+    // target module's canonical prefix.
+    let (v, _) = run_with(
+        r#"import math; return defer math::double(3);"#,
+        |engine| {
+            engine.set_module_loader(loader);
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        v,
+        Value::Deferred {
+            name: "math::double".to_string(),
+            args: vec![Value::Int(3)],
+        }
+    );
+    // Bare defer inside an imported module: the captured name is
+    // qualified with that module, so a host dispatching by name
+    // (`defines_fn`/`call_fn`) finds the function.
+    let (v, _) = run_with(
+        r#"import inner; return inner::make();"#,
+        |engine| {
+            engine.set_module_loader(loader);
+        },
+    )
+    .unwrap();
+    let Value::Object(obj) = &v else {
+        panic!("expected object, got {v:?}");
+    };
+    assert_eq!(
+        obj.fields.get("a"),
+        Some(&Value::Deferred {
+            name: "inner::helper".to_string(),
+            args: vec![Value::Int(4)],
+        })
+    );
+}
+
+#[test]
 fn deferred_calls_do_not_serialize_to_json() {
     let err = run(r#"fn f(): int { return 1; } return serialize(defer f());"#).unwrap_err();
     assert!(

@@ -674,12 +674,9 @@ impl<'a> Interpreter<'a> {
                 } else {
                     format!("{prefix}::{}", id.name)
                 };
-                if !self.env.declare(&key, value, mutable) {
-                    return Err(Error::runtime(
-                        format!("`{}` is already declared in this scope", id.name),
-                        Some(id.span),
-                    ).into());
-                }
+                // A redeclaration shadows the earlier binding (the
+                // checker allows Rust-style `let` shadowing).
+                self.env.declare(&key, value, mutable);
                 Ok(())
             }
             BindPat::Tuple(pats) => {
@@ -1167,7 +1164,13 @@ impl<'a> Interpreter<'a> {
                     argv.push(self.eval_expr(a)?);
                 }
                 Ok(Value::Deferred {
-                    name: name.name.clone(),
+                    name: self
+                        .script()
+                        .info
+                        .defer_names
+                        .get(&expr_key(e))
+                        .cloned()
+                        .unwrap_or_else(|| name.name.clone()),
                     args: argv,
                 })
             }
@@ -1950,6 +1953,25 @@ impl<'a> Interpreter<'a> {
                 .map_err(EvalError::from);
         }
         match name {
+            // Chainable higher-order methods: the free map/filter/fold/
+            // sort_by with the receiver as first argument.
+            "map" | "filter" | "fold" | "sort_by" => {
+                let recv = if is_place(target) {
+                    self.place_ref(target)?.clone()
+                } else {
+                    self.eval_expr(target)?
+                };
+                if !matches!(recv, Value::Vec(_)) {
+                    return Err(Error::runtime(
+                        format!("`{name}` expects a vector, got `{}`", recv.type_of()),
+                        Some(e.span),
+                    )
+                    .into());
+                }
+                let mut all = vec![recv];
+                all.extend(values);
+                return self.eval_higher_order(name, all, e.span);
+            }
             // Methods that change the receiver (see `stdlib::mutate`).
             "push" | "pop" | "insert" | "remove" | "reverse" | "sort" | "extend" | "clear" => {
                 for v in &values {

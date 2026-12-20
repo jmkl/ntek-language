@@ -19,6 +19,33 @@ Prints `Ada is 37, max is 100`.
 Shortcuts for changing a number: `+=`, `-=`, `*=`, `/=`. For
 example `x += 5` means `x = x + 5`.
 
+## Reusing a name (shadowing)
+
+A new `let` can reuse an existing name, even in the same block. The
+newest declaration wins from that line on, with its own type and
+mutability — handy for transforming data step by step:
+
+```ntek
+let data: vec<int> = [0, 1, 2, 3];
+let data: vec<str> = map(data, |x| format("number{}", x));
+print(data);
+```
+
+Prints `["number0", "number1", "number2", "number3"]`.
+
+It is a *new variable*, not an assignment: an older value that
+something already captured stays as it was.
+
+```ntek
+let n = 1;
+let f = || n;
+let n = 2;
+print("{} {}", f(), n);
+```
+
+Prints `1 2` — the closure kept the `n` from when it was made.
+Assignments after a `let` go to the newest one.
+
 Inside `{...}` in a string, ntek fills in the variable's value — see
 the Strings chapter for more on that.
 

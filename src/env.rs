@@ -71,17 +71,13 @@ impl Env {
         }
     }
 
-    /// Declare in the innermost scope. Returns `false` on a duplicate in that
-    /// same scope (shadowing outer scopes is allowed).
-    pub fn declare(&mut self, name: &str, value: Value, mutable: bool) -> bool {
-        let Some(scope) = self.scopes.last_mut() else {
-            return false;
-        };
-        if scope.contains_key(name) {
-            return false;
+    /// Declare in the innermost scope. A duplicate name in the same
+    /// scope shadows the earlier binding (Rust-style `let` shadowing);
+    /// the newest binding wins from here on.
+    pub fn declare(&mut self, name: &str, value: Value, mutable: bool) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), Binding { value, mutable });
         }
-        scope.insert(name.to_string(), Binding { value, mutable });
-        true
     }
 
     /// Declare in the global scope (`scopes[0]`) regardless of the current

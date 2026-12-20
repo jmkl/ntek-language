@@ -19,7 +19,8 @@ and every statement ends with `;`.
 There are only a few basic types: `int`, `float`, `bool` (true/false),
 `str` (text), `void` (nothing), `vec<...>` (a list), `option<...>`
 (a value that might be missing), `result<...>` (success or error),
-and `json` (flexible data). The other chapters explain each one.
+`task<...>` (a running thread), and `json` (flexible data). The other
+chapters explain each one.
 
 ## Making a script executable
 

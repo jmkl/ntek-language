@@ -47,3 +47,28 @@ print("{}", fact(5));
 ```
 
 Prints `120`.
+
+## Documenting a function
+
+Lines starting with `///` directly above a declaration document it.
+Several in a row are one doc comment, line by line — just keep
+stacking them:
+
+```ntek
+/// Adds up a list of numbers.
+/// An empty list adds to zero.
+fn total(xs: vec<int>): int {
+    let sum = 0;
+    for x in xs {
+        sum += x;
+    }
+    return sum;
+}
+```
+
+The same works with a `/** ... */` block. A blank line ends the
+comment, so write it directly above the `fn`. Doc comments are for
+people and editors only: the language server shows them on hover and
+in completion, and the program itself ignores them. `////` (four
+slashes) is an ordinary comment.
+

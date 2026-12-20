@@ -17,9 +17,10 @@ objects and vectors, or hand to the host.
 
 ## The rules
 
-- **Syntax**: `defer name(args)` — the callee is a plain function name
-  and the arguments are positional. Named arguments (`defer f(x: 1)`)
-  are rejected.
+- **Syntax**: `defer name(args)` or `defer mod::name(args)` with the
+  module prefix used for qualified imports (see the modules chapter).
+  The callee is a function name and the arguments are positional.
+  Named arguments (`defer f(x: 1)`) are rejected.
 - **Type-checked like a normal call**: the name must resolve to a
   script function, a builtin, or a host function, and the arguments
   must match its signature. A typo or a wrong argument type is a
@@ -74,3 +75,8 @@ match value {
 whole keymap on this: a binding like `action: defer local_func(10,
 "something")` is captured at config load and invoked when the key is
 pressed.
+
+The captured `name` is the *resolved* name: a script function in an
+imported module arrives module-qualified (`apps::photoshop::color_knob`),
+even when the script wrote it bare, so `defines_fn` / `call_fn` match it
+directly. Host and builtin functions keep their written name.

@@ -137,6 +137,46 @@ fn block_scoping_and_shadowing() {
 }
 
 #[test]
+fn same_scope_let_shadowing_rebinds_the_name() {
+    // Rust-style rebinding for data-transform pipelines.
+    let out = lines(
+        r#"
+        let data: vec<int> = [0, 1, 2, 3];
+        let data: vec<str> = map(data, |x| format("number{}", x));
+        print(data);
+
+        // A closure keeps the value from its creation time: the later
+        // `let` is a new binding, not a mutation of the captured one.
+        let n = 1;
+        let f = || n;
+        let n = 2;
+        print("{} {}", f(), n);
+
+        // Assignment after shadowing hits the newest binding.
+        let v = 1;
+        let v = 2;
+        v += 1;
+        print(v);
+
+        // The newest declaration also decides mutability.
+        const C = 1;
+        let C = 2;
+        C += 1;
+        print(C);
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            r#"["number0", "number1", "number2", "number3"]"#,
+            "1 2",
+            "3",
+            "3",
+        ]
+    );
+}
+
+#[test]
 fn vectors() {
     let out = lines(
         r#"

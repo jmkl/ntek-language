@@ -157,6 +157,22 @@ pub const METHODS: &[(&str, &str)] = &[
     ),
     ("join", "`join(sep: str): str` joins the items of a vec; `task.join(): result<T, str>` waits for a spawned thread."),
     (
+        "map",
+        "`map(|x| f(x)): vec<U>` applies a lambda to every item, returning a new vec (same as `map(v, f)`).",
+    ),
+    (
+        "filter",
+        "`filter(|x| pred(x)): vec<T>` keeps the items where the predicate returns `true` (same as `filter(v, f)`).",
+    ),
+    (
+        "fold",
+        "`fold(init, |acc, x| f(acc, x)): U` reduces a vec to one value, left to right (same as `fold(v, init, f)`).",
+    ),
+    (
+        "sort_by",
+        "`sort_by(|x| key(x)): vec<T>` returns the vec sorted ascending by the lambda's key (same as `sort_by(v, f)`).",
+    ),
+    (
         "keys",
         "`keys(): vec<str>` the keys of a json object (sorted).",
     ),

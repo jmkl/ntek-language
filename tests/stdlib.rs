@@ -83,6 +83,16 @@ fn vec_methods() {
         fl.sort();
         print("{}", fl);
         print("{}", [1, 2, 3].join(", "));
+
+        // Higher-order methods chain; the free-function forms agree.
+        let a: vec<str> = ["some", "other", "something"];
+        print("{}", a.filter(|x| x.contains("some")));
+        print("{}", a.map(|x| x.len()));
+        print("{}", a.map(|x| x.len()).fold(0, |acc, n| acc + n));
+        print("{}", a.sort_by(|x| -x.len()));
+        print("{}", filter(a, |x| x.contains("some")));
+        // They never change the receiver.
+        print("{}", a);
         "####,
     );
     assert_eq!(
@@ -105,6 +115,12 @@ fn vec_methods() {
             "0 true",
             "[1.0, 2.5]",
             "1, 2, 3",
+            r#"["some", "something"]"#,
+            "[4, 5, 9]",
+            "18",
+            r#"["something", "other", "some"]"#,
+            r#"["some", "something"]"#,
+            r#"["some", "other", "something"]"#,
         ]
     );
 }

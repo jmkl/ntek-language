@@ -250,6 +250,11 @@ let length: int = numbers.len();
 - `contains(x)`, `index_of(x)`, `first()`, `last()`, and `get(index)`
   query the vector; `slice(start, end)` returns a sub-vector with
   clamped indexes, and `join(sep)` joins the elements into a string.
+- The higher-order helpers of Section 10.6 are also methods:
+  `v.map(f)`, `v.filter(f)`, `v.fold(init, f)` and `v.sort_by(f)`
+  (exactly the free `map(v, f)` / `filter(v, f)` / `fold(v, init, f)`
+  / `sort_by(v, f)` forms; they return a new value and never
+  change the receiver).
 
 Methods that change a vector require a mutable (`let`) place; calling
 them on a `const` binding is a type error. Values are copied on
@@ -1042,7 +1047,12 @@ declared by user code.
 
 - Variables declared inside a block are scoped to that block.
 - Function parameters are scoped to the function body.
-- Inner scopes MAY shadow outer variables.
+- Inner scopes MAY shadow outer variables, and a `let`/`const` MAY
+  shadow an earlier declaration of the same name in the same scope
+  (Rust-style rebinding). The newest declaration wins from that
+  point on: lookups, assignment and mutability checks use it, while
+  anything that already copied the old value (a closure's capture,
+  a stored `@global`) keeps it (values are copied, never aliased).
 - A variable MUST be declared before it is referenced.
 - Duplicate declarations in the same scope MUST produce a compile-time
   error.

@@ -417,11 +417,13 @@ pub enum ExprKind {
     /// `try expr` — evaluate, converting a raised error into `err(message)`.
     Try(Box<Expr>),
     /// `defer name(args)` — capture a call as data (`Value::Deferred`)
-    /// without executing it: the callee must be a plain function name
-    /// (script-defined, builtin, or host), arguments are positional and
-    /// evaluated when the `defer` expression itself is evaluated. The
-    /// expression's type is `json`; the host decides when (or whether)
-    /// to run the captured call.
+    /// without executing it: the callee is a plain or qualified
+    /// (`mod::name(args)`) function name (script-defined, builtin, or
+    /// host), arguments are positional and evaluated when the `defer`
+    /// expression itself is evaluated. The expression's type is
+    /// `json`; the host decides when (or whether) to run the captured
+    /// call. The captured name is the checker's resolved canonical
+    /// (module-qualified) key for script functions.
     Defer {
         name: Ident,
         args: Vec<Expr>,

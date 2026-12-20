@@ -429,6 +429,8 @@ functions or host functions; `int float str print typeof` cannot.
 | `first()` `last()` `get(i)`              | `option<T>`                                     |
 | `slice(start, end)`                      | `vec<T>` (clamped)                              |
 | `join(sep)`                              | `str`                                           |
+| `map(f)` `filter(f)` `fold(init, f)`     | higher-order helpers, chainable (same as the    |
+| `sort_by(f)`                             | free `map(v, f)` / `filter(v, f)` / ... forms)   |
 
 **`json`:** `len keys values has get remove push is_null as_int as_float as_str
 as_bool as_vec` (see above). Methods that change a value need a `let` variable
@@ -486,7 +488,8 @@ not panics.
 
 - Static types, checked before anything runs. The only implicit conversion is
   `int -> float` (not inside generics). A `json` slot accepts any value.
-- `let` / `const`, block scopes with shadowing, `if` / `else if` / `else`,
+- `let` / `const`, block scopes with shadowing (including same-scope
+  `let` rebinding, Rust-style), `if` / `else if` / `else`,
   `if let` with `some` / `ok` / `err` / `none`, `while`, ternary,
   short-circuit `&&` / `||`.
 - `enum` declarations, `match` (statement and expression) with exhaustiveness

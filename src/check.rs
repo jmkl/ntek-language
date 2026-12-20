@@ -97,6 +97,11 @@ pub struct TypeInfo {
     /// `Path` expressions resolved to a non-enum item's canonical
     /// key (a module's `let`/`const`/`@global` value).
     pub item_paths: HashMap<ExprKey, String>,
+    /// `defer` expressions mapped to the callee's resolved
+    /// canonical name (module-qualified for script functions,
+    /// bare for host/builtin functions) — the name the captured
+    /// `Value::Deferred` carries to the host.
+    pub defer_names: HashMap<ExprKey, String>,
 }
 
 pub fn check(program: &Program, host: &HostRegistry) -> Result<TypeInfo> {
@@ -654,6 +659,10 @@ impl<'a> Checker<'a> {
         self.loop_depth = 0;
     }
 
+    /// Declare a binding in the innermost scope. A later declaration of
+    /// the same name shadows the earlier one (Rust-style `let`
+    /// shadowing): from here on the name resolves to the new binding,
+    /// with its new type, and the old one becomes unreachable.
     fn declare(&mut self, ident: &Ident, ty: Type, mutable: bool) -> Result<()> {
         // Directly at the top level (global scope innermost) the
         // binding is stored under its canonical module key; locals
@@ -664,12 +673,6 @@ impl<'a> Checker<'a> {
             ident.name.clone()
         };
         if let Some(scope) = self.scopes.last_mut() {
-            if scope.contains_key(&key) {
-                return Err(terr(
-                    format!("`{}` is already declared in this scope", ident.name),
-                    ident.span,
-                ));
-            }
             scope.insert(key, VarInfo { ty, mutable });
         }
         Ok(())
@@ -902,6 +905,18 @@ impl<'a> Checker<'a> {
                         ));
                     }
                 };
+                // Loop variables bind together, so they must be
+                // distinct (shadowing applies to separate `let`s,
+                // not to the two names of one `for`).
+                if vars.len() == 2 && vars[0].name == vars[1].name {
+                    return Err(terr(
+                        format!(
+                            "loop variable `{}` is already declared by this `for`",
+                            vars[1].name
+                        ),
+                        vars[1].span,
+                    ));
+                }
                 self.loop_depth += 1;
                 let r = self.check_block_bindings(body, bindings, false);
                 self.loop_depth -= 1;
@@ -1452,6 +1467,8 @@ impl<'a> Checker<'a> {
                 // yields the captured-call data (`json`), not the callee's
                 // return type.
                 self.check_named_call(e, &name.name, args)?;
+                let resolved = self.defer_canonical(name);
+                self.info.defer_names.insert(expr_key(e), resolved);
                 Ok(Type::Json)
             }
             ExprKind::Index { target, index } => {
@@ -1546,6 +1563,27 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+    }
+
+    /// The canonical name a `defer` callee resolves to: the full
+    /// module-qualified key for script functions (so the captured
+    /// data is unambiguous across modules — a bare name inside an
+    /// imported module becomes `apps::photoshop::color_knob`),
+    /// the written name for host/builtin/prelude callees.
+    fn defer_canonical(&self, name: &Ident) -> String {
+        if let Some((first, rest)) = name.name.split_once("::") {
+            if first == "thread" {
+                return name.name.clone();
+            }
+            if let Some(m) = self.info.modules.get(name.span.file as usize) {
+                if let Some(prefix) = m.bindings.get(first) {
+                    return format!("{prefix}::{rest}");
+                }
+            }
+            return name.name.clone();
+        }
+        self.fn_key(&name.name, name.span)
+            .unwrap_or_else(|| name.name.clone())
     }
 
     /// A non-call path expression: an enum variant
@@ -2690,6 +2728,47 @@ impl<'a> Checker<'a> {
                 expect_arity(e, name, args.len(), 1)?;
                 self.check_expr_to(&args[0], &Type::Str, "separator")?;
                 Ok(Type::Str)
+            }
+            // ---- higher-order methods (the free map/filter/fold/sort_by
+            // as chainable methods; they never change the receiver)
+            "map" => {
+                expect_arity(e, name, args.len(), 1)?;
+                let sig = self.check_lambda_arg(&args[0], &[elem.clone()], None, name)?;
+                let Type::Function(_, ret) = sig else { unreachable!() };
+                Ok(Type::Vec(ret))
+            }
+            "filter" => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.check_lambda_arg(&args[0], &[elem.clone()], Some(&Type::Bool), name)?;
+                Ok(vec_ty)
+            }
+            "fold" => {
+                expect_arity(e, name, args.len(), 2)?;
+                let init = self.check_expr(&args[0], None)?;
+                self.check_lambda_arg(
+                    &args[1],
+                    &[init.clone(), elem.clone()],
+                    Some(&init),
+                    name,
+                )?;
+                Ok(init)
+            }
+            "sort_by" => {
+                expect_arity(e, name, args.len(), 1)?;
+                let sig = self.check_lambda_arg(&args[0], &[elem.clone()], None, name)?;
+                let Type::Function(_, key) = &sig else { unreachable!() };
+                if !matches!(
+                    &**key,
+                    Type::Int | Type::Float | Type::Str | Type::Bool | Type::Json
+                ) {
+                    return Err(terr(
+                        format!(
+                            "`sort_by` keys must be `int`, `float`, `str` or `bool`, found `{key}`"
+                        ),
+                        args[0].span,
+                    ));
+                }
+                Ok(vec_ty)
             }
             // ---- methods that change the vec
             "push" => {
