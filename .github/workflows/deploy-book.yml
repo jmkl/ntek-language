@@ -1,0 +1,59 @@
+# Build the mdBook in book/ and publish it to GitHub Pages.
+#
+# One-time setup: repository Settings -> Pages -> Build and deployment
+# -> Source: "GitHub Actions". No gh-pages branch is used.
+name: Deploy book
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "book/**"
+      - ".github/workflows/deploy-book.yml"
+  workflow_dispatch:
+
+# Allow writing to Pages, nothing else.
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deployment at a time; queued runs are not cancelled mid-publish.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # mdBook ships prebuilt binaries; installing from crates.io is
+      # the slow path, so cache it.
+      - name: Cache mdBook
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/mdbook
+          key: mdbook-${{ runner.os }}-${{ hashFiles('.github/workflows/deploy-book.yml') }}
+
+      - name: Install mdBook
+        run: command -v mdbook >/dev/null || cargo install mdbook --locked
+
+      - name: Build the book
+        run: mdbook build book
+
+      # Pages serves the artifact root, so the book output is the site.
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: book/book
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
