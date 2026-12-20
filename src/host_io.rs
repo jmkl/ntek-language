@@ -603,7 +603,7 @@ fn parse_iso_ms(text: &str) -> Option<i64> {
 /// `read_lines`, `list_dir`, `file_exists`, `is_dir`, `make_dir`,
 /// `remove_file`, `remove_dir`, `move_path`, `copy_file`, `copy_dir`,
 /// `file_info`, `touch`, `temp_dir`, `temp_file`, `which`, `env`, `cwd`,
-/// `args`, `read_stdin`, `read_line`, `eprint`, `now_ms`, `sleep_ms`,
+/// `args`, `read_stdin`, `read_line`, `eprint`, `now_ms`,
 /// the lexical `path_*` helpers, `glob`, `now_iso`/`format_iso`/
 /// `parse_iso`, plus `exit`/`exec`/`exec_with` when allowed.
 /// (No `set_env`: mutating the process environment is not offered.)
@@ -855,9 +855,8 @@ pub fn register_io_fns(engine: &mut Engine, options: IoOptions) -> &mut Engine {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0)
     });
-    engine.register_fn("sleep_ms", |ms: i64| {
-        std::thread::sleep(std::time::Duration::from_millis(ms.max(0) as u64));
-    });
+    // `sleep_ms` is a core builtin (interruptible by abort/limits);
+    // it is deliberately not registered here to avoid a duplicate.
 
     // Pure lexical path helpers (no filesystem access; `/` output).
     engine.register_fn("path_join", |parts: Vec<String>| -> String {
@@ -912,7 +911,6 @@ pub fn register_io_fns(engine: &mut Engine, options: IoOptions) -> &mut Engine {
         ("read_line", "Read one line from standard input."),
         ("eprint", "Write a line to stderr."),
         ("now_ms", "Current time as epoch milliseconds."),
-        ("sleep_ms", "Sleep for n milliseconds."),
         ("path_join", "Join path parts with `/`."),
         ("path_dirname", "The directory part of a path."),
         ("path_basename", "The file name part of a path."),

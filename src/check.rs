@@ -33,7 +33,7 @@ pub fn expr_key(e: &Expr) -> ExprKey {
 /// host function of the same name).
 pub const SOFT_BUILTINS: &[&str] = &[
     "abs", "min", "max", "floor", "ceil", "round", "sqrt", "pow", "sin", "cos", "atan2", "rand",
-    "rand_int", "map", "filter", "fold", "sort_by",
+    "rand_int", "map", "filter", "fold", "sort_by", "spawn", "sleep_ms",
 ];
 
 const BUILTIN_FNS: &[&str] = &[
@@ -85,6 +85,18 @@ pub struct TypeInfo {
     pub global_types: HashMap<String, Type>,
     /// Names declared with `@js name(...) { ... }@`.
     pub js_names: HashSet<String>,
+    /// Per-file module bindings (from the program), indexed by
+    /// file id — used to resolve qualified paths and type names.
+    /// All declaration maps above are keyed by canonical
+    /// module-qualified names (`""` prefix for the root script).
+    pub modules: Vec<ModuleInfo>,
+    /// `Path` expressions resolved to an enum's canonical name,
+    /// keyed by source span (the interpreter only needs the
+    /// canonical enum identity for the value it builds).
+    pub paths: HashMap<ExprKey, String>,
+    /// `Path` expressions resolved to a non-enum item's canonical
+    /// key (a module's `let`/`const`/`@global` value).
+    pub item_paths: HashMap<ExprKey, String>,
 }
 
 pub fn check(program: &Program, host: &HostRegistry) -> Result<TypeInfo> {
@@ -110,6 +122,11 @@ pub fn check_all(program: &Program, host: &HostRegistry) -> (TypeInfo, Vec<Error
         errors: Vec::new(),
     };
     c.info.host_types = host.type_names().cloned().collect();
+    c.info.modules = if program.modules.is_empty() {
+        vec![ModuleInfo::default()]
+    } else {
+        program.modules.clone()
+    };
     c.collect_enums(program);
     c.collect_objects(program);
     c.collect_functions(program);
@@ -130,12 +147,11 @@ pub fn check_all(program: &Program, host: &HostRegistry) -> (TypeInfo, Vec<Error
                     // Bind the name(s) anyway (as dynamic json) so later
                     // uses don't cascade "unknown variable" errors.
                     for name in v.names() {
-                        c.scopes[0]
-                            .entry(name.name.clone())
-                            .or_insert(VarInfo {
-                                ty: Type::Json,
-                                mutable: v.mutable,
-                            });
+                        let key = c.own_key(name.span, &name.name);
+                        c.scopes[0].entry(key).or_insert(VarInfo {
+                            ty: Type::Json,
+                            mutable: v.mutable,
+                        });
                     }
                 }
             }
@@ -151,22 +167,64 @@ pub fn check_all(program: &Program, host: &HostRegistry) -> (TypeInfo, Vec<Error
     (c.info, errors)
 }
 
+/// Canonical candidate keys for a bare item name referenced from
+/// file `file`: the file's own module key first, then a selective
+/// import, then (root script only) the bare name.
+fn item_candidates(modules: &[ModuleInfo], file: u16, name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(m) = modules.get(file as usize) {
+        if !m.prefix.is_empty() {
+            out.push(format!("{}::{name}", m.prefix));
+        }
+        if let Some(sel) = m.selective.get(name) {
+            out.push(sel.clone());
+        }
+        if m.prefix.is_empty() {
+            out.push(name.to_string());
+        }
+    } else if file == 0 {
+        out.push(name.to_string());
+    }
+    out
+}
+
+/// Canonical key for a qualified path string (`mod::Item`,
+/// `mod::sub::Item`) referenced from file `file`, if its first
+/// segment is a module binding of that file.
+fn qualified_key(modules: &[ModuleInfo], file: u16, path: &str) -> Option<String> {
+    let (first, rest) = path.split_once("::")?;
+    let m = modules.get(file as usize)?;
+    let prefix = m.bindings.get(first)?;
+    Some(format!("{prefix}::{rest}"))
+}
+
 /// Resolve a syntactic type to a semantic one.
 pub fn resolve_type(te: &TypeExpr, info: &TypeInfo) -> Result<Type> {
     match &te.kind {
         TypeExprKind::Named(name) => {
             if let Some(prim) = Type::from_primitive_name(name) {
-                Ok(prim)
-            } else if info.enums.contains_key(name) {
-                Ok(Type::Enum(name.clone()))
-            } else if info.objects.contains_key(name) {
-                Ok(Type::Object(name.clone()))
-            } else if info.host_types.contains(name) {
+                return Ok(prim);
+            }
+            let keys: Vec<String> = if name.contains("::") {
+                qualified_key(&info.modules, te.span.file, name).into_iter().collect()
+            } else {
+                item_candidates(&info.modules, te.span.file, name)
+            };
+            for key in &keys {
+                if info.enums.contains_key(key) {
+                    return Ok(Type::Enum(key.clone()));
+                }
+                if info.objects.contains_key(key) {
+                    return Ok(Type::Object(key.clone()));
+                }
+            }
+            if !name.contains("::") && info.host_types.contains(name) {
                 Ok(Type::Host(name.clone()))
             } else {
                 Err(Error::type_error(format!("unknown type `{name}`"), te.span))
             }
         }
+        TypeExprKind::Task(inner) => Ok(Type::Task(Box::new(resolve_type(inner, info)?))),
         TypeExprKind::Vec(inner) => Ok(Type::Vec(Box::new(resolve_type(inner, info)?))),
         TypeExprKind::Option(inner) => Ok(Type::Option(Box::new(resolve_type(inner, info)?))),
         TypeExprKind::Result(ok, err) => Ok(Type::Result(
@@ -219,8 +277,10 @@ impl<'a> Checker<'a> {
         for stmt in &program.items {
             if let StmtKind::Enum(en) = &stmt.kind {
                 let name = &en.name.name;
-                if Type::from_primitive_name(name).is_some()
-                    || matches!(name.as_str(), "vec" | "option" | "result")
+                let key = self.own_key(en.name.span, name);
+                if key == *name
+                    && (Type::from_primitive_name(name).is_some()
+                        || matches!(name.as_str(), "vec" | "option" | "result" | "task"))
                 {
                     self.errors.push(terr(
                         format!("`{name}` is a reserved type name"),
@@ -228,7 +288,7 @@ impl<'a> Checker<'a> {
                     ));
                     continue;
                 }
-                if self.info.enums.contains_key(name) {
+                if self.info.enums.contains_key(&key) {
                     self.errors.push(terr(
                         format!("type `{name}` is already declared"),
                         en.name.span,
@@ -236,9 +296,9 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 self.info.enums.insert(
-                    name.clone(),
+                    key.clone(),
                     EnumSchema {
-                        name: name.clone(),
+                        name: key,
                         variants: en.variants.iter().map(|v| v.name.clone()).collect(),
                     },
                 );
@@ -251,8 +311,10 @@ impl<'a> Checker<'a> {
         for stmt in &program.items {
             if let StmtKind::Object(o) = &stmt.kind {
                 let name = &o.name.name;
-                if Type::from_primitive_name(name).is_some()
-                    || matches!(name.as_str(), "vec" | "option" | "result")
+                let key = self.own_key(o.name.span, name);
+                if key == *name
+                    && (Type::from_primitive_name(name).is_some()
+                        || matches!(name.as_str(), "vec" | "option" | "result" | "task"))
                 {
                     self.errors.push(terr(
                         format!("`{name}` is a reserved type name"),
@@ -260,7 +322,7 @@ impl<'a> Checker<'a> {
                     ));
                     continue;
                 }
-                if self.info.objects.contains_key(name) || self.info.enums.contains_key(name) {
+                if self.info.objects.contains_key(&key) || self.info.enums.contains_key(&key) {
                     self.errors.push(terr(
                         format!("type `{name}` is already declared"),
                         o.name.span,
@@ -268,9 +330,9 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 self.info.objects.insert(
-                    name.clone(),
+                    key.clone(),
                     ObjectSchema {
-                        name: name.clone(),
+                        name: key,
                         fields: Vec::new(),
                     },
                 );
@@ -297,7 +359,8 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                if let Some(schema) = self.info.objects.get_mut(&o.name.name) {
+                let key = self.own_key(o.name.span, &o.name.name);
+                if let Some(schema) = self.info.objects.get_mut(&key) {
                     schema.fields = fields;
                 }
             }
@@ -310,14 +373,17 @@ impl<'a> Checker<'a> {
                 continue;
             };
             let name = &f.name.name;
-            if BUILTIN_FNS.contains(&name.as_str()) || self.host.get(name).is_some() {
+            let key = self.own_key(f.name.span, name);
+            if key == *name
+                && (BUILTIN_FNS.contains(&name.as_str()) || self.host.get(name).is_some())
+            {
                 self.errors.push(terr(
                     format!("`{name}` conflicts with a built-in or host function"),
                     f.name.span,
                 ));
                 continue;
             }
-            if self.info.functions.contains_key(name) {
+            if self.info.functions.contains_key(&key) {
                 self.errors.push(terr(
                     format!("function `{name}` is already declared"),
                     f.name.span,
@@ -367,9 +433,9 @@ impl<'a> Checker<'a> {
                 None => Type::Void,
             };
             self.info.functions.insert(
-                name.clone(),
+                key.clone(),
                 FnSig {
-                    name: name.clone(),
+                    name: key,
                     params,
                     ret,
                 },
@@ -388,14 +454,17 @@ impl<'a> Checker<'a> {
                 continue;
             };
             let name = &j.name.name;
-            if BUILTIN_FNS.contains(&name.as_str()) || self.host.get(name).is_some() {
+            let key = self.own_key(j.name.span, name);
+            if key == *name
+                && (BUILTIN_FNS.contains(&name.as_str()) || self.host.get(name).is_some())
+            {
                 self.errors.push(terr(
                     format!("`{name}` conflicts with a built-in or host function"),
                     j.name.span,
                 ));
                 continue;
             }
-            if self.info.functions.contains_key(name) {
+            if self.info.functions.contains_key(&key) {
                 self.errors.push(terr(
                     format!("function `{name}` is already declared"),
                     j.name.span,
@@ -424,16 +493,16 @@ impl<'a> Checker<'a> {
                 });
             }
             let param_tys: Vec<Type> = params.iter().map(|p| p.ty.clone()).collect();
-            self.info.js_names.insert(name.clone());
+            self.info.js_names.insert(key.clone());
             self.info.functions.insert(
-                name.clone(),
+                key.clone(),
                 FnSig {
-                    name: name.clone(),
+                    name: key.clone(),
                     params,
                     ret: Type::Js,
                 },
             );
-            self.scopes[0].entry(name.clone()).or_insert(VarInfo {
+            self.scopes[0].entry(key).or_insert(VarInfo {
                 ty: Type::Function(param_tys, Box::new(Type::Js)),
                 mutable: false,
             });
@@ -453,7 +522,8 @@ impl<'a> Checker<'a> {
     // ---- pass 3: bodies -----------------------------------------------------
 
     fn check_fn(&mut self, f: &FnDecl) -> Result<()> {
-        let Some(sig) = self.info.functions.get(&f.name.name).cloned() else {
+        let key = self.own_key(f.name.span, &f.name.name);
+        let Some(sig) = self.info.functions.get(&key).cloned() else {
             return Err(terr("internal error: missing signature", f.name.span));
         };
 
@@ -499,6 +569,83 @@ impl<'a> Checker<'a> {
         self.scopes.iter().rev().find_map(|s| s.get(name))
     }
 
+    /// Canonical key of a declaration named `name` made in the file
+    /// that `span` belongs to (bare for the root script).
+    fn own_key(&self, span: Span, name: &str) -> String {
+        match self.info.modules.get(span.file as usize) {
+            Some(m) if !m.prefix.is_empty() => format!("{}::{name}", m.prefix),
+            _ => name.to_string(),
+        }
+    }
+
+    /// Candidate canonical keys for a bare item referenced at
+    /// `span` (see [`item_candidates`]).
+    fn candidates(&self, name: &str, span: Span) -> Vec<String> {
+        item_candidates(&self.info.modules, span.file, name)
+    }
+
+    /// Variable lookup honouring namespaces: locals (scopes above
+    /// the global one) win by bare name; otherwise the referencing
+    /// file's own-module and selective-import keys are tried in the
+    /// global scope.
+    fn lookup_at(&self, name: &str, span: Span) -> Option<&VarInfo> {
+        for s in self.scopes.iter().skip(1).rev() {
+            if let Some(v) = s.get(name) {
+                return Some(v);
+            }
+        }
+        if let Some(global) = self.scopes.first() {
+            for key in self.candidates(name, span) {
+                if let Some(v) = global.get(&key) {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    /// The canonical key under which a script function `name`
+    /// referenced at `span` is registered, if any.
+    fn fn_key(&self, name: &str, span: Span) -> Option<String> {
+        self.candidates(name, span)
+            .into_iter()
+            .find(|k| self.info.functions.contains_key(k))
+    }
+
+    /// Resolve a qualified path's module prefix: segments
+    /// `[alias, rest..]` where `alias` is a module binding of the
+    /// referencing file. Returns `(target prefix, rest segments)`.
+    fn path_module<'b>(
+        &self,
+        segments: &'b [Ident],
+        span: Span,
+    ) -> Option<(String, &'b [Ident])> {
+        let m = self.info.modules.get(span.file as usize)?;
+        let prefix = m.bindings.get(&segments[0].name)?;
+        Some((prefix.clone(), &segments[1..]))
+    }
+
+    /// Canonical key of the enum named by path segments ending in
+    /// the enum name (`Color`, or `mod::Color` with the variant
+    /// still to come as the following segment).
+    fn enum_key_for_path(&self, segments: &[Ident], span: Span) -> Option<String> {
+        if segments.len() == 1 {
+            return self
+                .candidates(&segments[0].name, span)
+                .into_iter()
+                .find(|k| self.info.enums.contains_key(k));
+        }
+        if segments.len() == 2 {
+            if let Some((prefix, _)) = self.path_module(segments, span) {
+                let key = format!("{}::{}", prefix, segments[1].name);
+                if self.info.enums.contains_key(&key) {
+                    return Some(key);
+                }
+            }
+        }
+        None
+    }
+
     /// Undo per-item checking state after an error, keeping the global
     /// scope (top-level bindings declared so far) intact.
     fn reset_item_state(&mut self) {
@@ -508,14 +655,22 @@ impl<'a> Checker<'a> {
     }
 
     fn declare(&mut self, ident: &Ident, ty: Type, mutable: bool) -> Result<()> {
+        // Directly at the top level (global scope innermost) the
+        // binding is stored under its canonical module key; locals
+        // keep their bare names.
+        let key = if self.scopes.len() == 1 {
+            self.own_key(ident.span, &ident.name)
+        } else {
+            ident.name.clone()
+        };
         if let Some(scope) = self.scopes.last_mut() {
-            if scope.contains_key(&ident.name) {
+            if scope.contains_key(&key) {
                 return Err(terr(
                     format!("`{}` is already declared in this scope", ident.name),
                     ident.span,
                 ));
             }
-            scope.insert(ident.name.clone(), VarInfo { ty, mutable });
+            scope.insert(key, VarInfo { ty, mutable });
         }
         Ok(())
     }
@@ -645,9 +800,8 @@ impl<'a> Checker<'a> {
                 };
                 if v.global {
                     let name = &v.names()[0];
-                    self.info
-                        .global_types
-                        .insert(name.name.clone(), ty.clone());
+                    let key = self.own_key(name.span, &name.name);
+                    self.info.global_types.insert(key, ty.clone());
                 }
                 self.bind_pattern(&v.pattern, &ty, v.mutable, stmt.span)
             }
@@ -660,6 +814,10 @@ impl<'a> Checker<'a> {
                 en.name.span,
             )),
             StmtKind::Import(path) => Err(terr(
+                "`import` is resolved before checking; it must appear at the top level of a script",
+                path.first().map(|p| p.span).unwrap_or(stmt.span),
+            )),
+            StmtKind::ImportSelective { path, .. } => Err(terr(
                 "`import` is resolved before checking; it must appear at the top level of a script",
                 path.first().map(|p| p.span).unwrap_or(stmt.span),
             )),
@@ -855,7 +1013,31 @@ impl<'a> Checker<'a> {
                     }
                 }
                 LambdaBody::Block(b) => {
-                    let ret = ret_hint.cloned().unwrap_or(Type::Void);
+                    // With no expected type, infer the return type
+                    // from the first direct `return expr;` when it
+                    // type-checks against the parameter scope alone
+                    // (the common `|| { return f(x); }` shape used by
+                    // `spawn`); otherwise fall back to `json` so the
+                    // block still checks.
+                    let ret = match ret_hint {
+                        Some(r) => r.clone(),
+                        None => {
+                            let first_return = b.stmts.iter().find_map(|s| match &s.kind {
+                                StmtKind::Return(Some(e)) => Some(e),
+                                _ => None,
+                            });
+                            match first_return {
+                                Some(e) => {
+                                    self.ret = Some(Type::Json);
+                                    match self.check_expr(e, None) {
+                                        Ok(t) if t != Type::Void => t,
+                                        _ => Type::Json,
+                                    }
+                                }
+                                None => Type::Void,
+                            }
+                        }
+                    };
                     self.ret = Some(ret.clone());
                     match self.check_block(b) {
                         Ok(()) => Ok(ret),
@@ -1169,19 +1351,7 @@ impl<'a> Checker<'a> {
                 };
                 self.check_lambda(e, params, body, pt, rh)
             }
-            ExprKind::Path { enum_name, variant } => match self.info.enums.get(&enum_name.name) {
-                Some(en) if en.variants.iter().any(|v| *v == variant.name) => {
-                    Ok(Type::Enum(enum_name.name.clone()))
-                }
-                Some(en) => Err(terr(
-                    format!("enum `{}` has no variant `{}`", en.name, variant.name),
-                    variant.span,
-                )),
-                None => Err(terr(
-                    format!("unknown enum `{}`", enum_name.name),
-                    enum_name.span,
-                )),
-            },
+            ExprKind::Path { segments } => self.check_path_expr(e, segments),
             ExprKind::Match { scrutinee, arms } => {
                 self.check_match(e.span, scrutinee, arms, true, expected)
             }
@@ -1211,6 +1381,7 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Ident(name) => self.check_named_call(e, name, args),
+                ExprKind::Path { segments } => self.check_path_call(e, segments, args),
                 ExprKind::Field { target, name } => {
                     self.check_method_call(e, target, &name.name, args)
                 }
@@ -1258,7 +1429,7 @@ impl<'a> Checker<'a> {
             ExprKind::Defer { name, args } => {
                 // `defer` captures a call *by name*; a variable of that
                 // name would not survive the round trip through data.
-                if self.lookup(&name.name).is_some() {
+                if !name.name.contains("::") && self.lookup_at(&name.name, name.span).is_some() {
                     return Err(terr(
                         format!(
                             "`defer` captures a call by name, but `{}` is a variable here",
@@ -1377,8 +1548,67 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// A non-call path expression: an enum variant
+    /// (`Color::Red`, `mod::Color::Red`) or a module item used as a
+    /// value (`mod::BASE`, a closure-valued `let`).
+    fn check_path_expr(&mut self, e: &Expr, segments: &[Ident]) -> Result<Type> {
+        let last = &segments[segments.len() - 1];
+        // Enum variant: the segments before the last name the enum.
+        if let Some(enum_key) = self.enum_key_for_path(&segments[..segments.len() - 1], e.span)
+        {
+            let en = &self.info.enums[&enum_key];
+            if en.variants.iter().any(|v| *v == last.name) {
+                self.info.paths.insert(expr_key(e), enum_key.clone());
+                return Ok(Type::Enum(enum_key));
+            }
+            return Err(terr(
+                format!("enum `{enum_key}` has no variant `{}`", last.name),
+                last.span,
+            ));
+        }
+        // Module item as a value: `mod::name`.
+        if segments.len() == 2 {
+            if let Some((prefix, _)) = self.path_module(segments, e.span) {
+                let key = format!("{}::{}", prefix, segments[1].name);
+                if self.info.functions.contains_key(&key) {
+                    return Err(terr(
+                        format!(
+                            "`{}` is a function; call it as `{}::{}(...)`",
+                            segments[1].name, segments[0].name, segments[1].name
+                        ),
+                        e.span,
+                    ));
+                }
+                if let Some(global) = self.scopes.first() {
+                    if let Some(v) = global.get(&key) {
+                        let ty = v.ty.clone();
+                        self.info.item_paths.insert(expr_key(e), key);
+                        return Ok(ty);
+                    }
+                }
+                return Err(terr(
+                    format!("module `{}` has no item `{}`", segments[0].name, segments[1].name),
+                    e.span,
+                ));
+            }
+        }
+        if segments[0].name == "thread" {
+            return Err(terr(
+                format!(
+                    "`thread::{}` is a function; call it as `thread::{}(...)`",
+                    last.name, last.name
+                ),
+                e.span,
+            ));
+        }
+        Err(terr(
+            format!("unknown enum `{}`", segments[0].name),
+            segments[0].span,
+        ))
+    }
+
     fn check_ident(&self, e: &Expr, name: &str) -> Result<Type> {
-        if let Some(v) = self.lookup(name) {
+        if let Some(v) = self.lookup_at(name, e.span) {
             return Ok(v.ty.clone());
         }
         // `null` is the json null value.
@@ -1389,7 +1619,7 @@ impl<'a> Checker<'a> {
         if matches!(name, "int" | "float" | "bool" | "str") {
             return Ok(Type::Descriptor);
         }
-        if self.info.functions.contains_key(name)
+        if self.fn_key(name, e.span).is_some()
             || self.host.get(name).is_some()
             || BUILTIN_FNS.contains(&name)
         {
@@ -1548,7 +1778,7 @@ impl<'a> Checker<'a> {
         let Some(root) = place_root(target) else {
             return Err(terr("invalid assignment target", target.span));
         };
-        match self.lookup(root) {
+        match self.lookup_at(root, target.span) {
             Some(v) if v.mutable => Ok(()),
             Some(_) => Err(terr(
                 format!(
@@ -1562,8 +1792,185 @@ impl<'a> Checker<'a> {
 
     // ---- calls --------------------------------------------------------------
 
+    /// `spawn(closure)` / `thread::spawn(closure)`: the argument
+    /// must be a closure (a lambda or a function-valued variable);
+    /// yields `task<ret>`.
+    fn check_spawn(&mut self, e: &Expr, args: &[Expr]) -> Result<Type> {
+        expect_arity(e, "spawn", args.len(), 1)?;
+        let ty = self.check_expr(&args[0], None)?;
+        match ty {
+            Type::Function(params, ret) if params.is_empty() => Ok(Type::Task(ret)),
+            Type::Function(_, _) => Err(terr(
+                "`spawn` expects a closure that takes no arguments (bind values with a lambda: `spawn(|| f(x))`)",
+                args[0].span,
+            )),
+            other => Err(terr(
+                format!("`spawn` expects a closure, found `{other}`"),
+                args[0].span,
+            )),
+        }
+    }
+
+    /// `sleep_ms(ms)` / `thread::sleep_ms(ms)`: yields `void`.
+    fn check_sleep_ms(&mut self, e: &Expr, args: &[Expr]) -> Result<Type> {
+        expect_arity(e, "sleep_ms", args.len(), 1)?;
+        self.check_expr_to(&args[0], &Type::Int, "argument")?;
+        Ok(Type::Void)
+    }
+
+    /// Calls through a path: prelude `thread::spawn` /
+    /// `thread::sleep_ms`, or a qualified script function
+    /// `mod::f(...)`, or a function-valued module item.
+    fn check_path_call(
+        &mut self,
+        e: &Expr,
+        segments: &[Ident],
+        args: &[Expr],
+    ) -> Result<Type> {
+        if segments.len() == 2 && segments[0].name == "thread" {
+            return match segments[1].name.as_str() {
+                "spawn" => self.check_spawn(e, args),
+                "sleep_ms" => self.check_sleep_ms(e, args),
+                other => Err(terr(format!("unknown thread function `{other}`"), e.span)),
+            };
+        }
+        if segments.len() == 2 {
+            if let Some((prefix, _)) = self.path_module(segments, e.span) {
+                let key = format!("{}::{}", prefix, segments[1].name);
+                let display = format!("{}::{}", segments[0].name, segments[1].name);
+                if self.info.functions.contains_key(&key) {
+                    return self.check_script_call(e, &key, &display, args);
+                }
+                if let Some(global) = self.scopes.first() {
+                    if let Some(v) = global.get(&key) {
+                        let ty = v.ty.clone();
+                        return match ty {
+                            Type::Function(params, ret) => {
+                                if let Some(label) = first_label(args) {
+                                    return Err(terr(
+                                        format!(
+                                            "named arguments are not supported for function values (parameter `{}`)",
+                                            label.name
+                                        ),
+                                        label.span,
+                                    ));
+                                }
+                                expect_arity(e, &display, args.len(), params.len())?;
+                                for (arg, ty) in args.iter().zip(&params) {
+                                    self.check_expr_to(arg, ty, "argument")?;
+                                }
+                                Ok(*ret)
+                            }
+                            _ => Err(terr(format!("`{display}` is not a function"), e.span)),
+                        };
+                    }
+                }
+                return Err(terr(format!("unknown function `{display}`"), e.span));
+            }
+        }
+        Err(terr(
+            format!(
+                "unknown function `{}`",
+                segments.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::")
+            ),
+            e.span,
+        ))
+    }
+
+    /// Check a call against a registered script-function signature
+    /// (positional or named arguments), recording the named-arg
+    /// binding for the interpreter.
+    fn check_script_call(
+        &mut self,
+        e: &Expr,
+        key: &str,
+        display: &str,
+        args: &[Expr],
+    ) -> Result<Type> {
+        let sig = self.info.functions.get(key).cloned().expect("script sig");
+        if first_label(args).is_none() {
+            let required = sig.required_params();
+            if args.len() < required || args.len() > sig.params.len() {
+                let want = if required == sig.params.len() {
+                    format!("{required}")
+                } else {
+                    format!("{required} to {}", sig.params.len())
+                };
+                return Err(terr(
+                    format!("`{display}` expects {want} argument(s), got {}", args.len()),
+                    e.span,
+                ));
+            }
+            for (arg, p) in args.iter().zip(&sig.params) {
+                self.check_expr_to(arg, &p.ty, "argument")?;
+            }
+            return Ok(sig.ret);
+        }
+        let mut order: Vec<Option<usize>> = vec![None; sig.params.len()];
+        let mut bound = vec![false; sig.params.len()];
+        let mut next_pos = 0usize;
+        for (ai, arg) in args.iter().enumerate() {
+            let (label, value) = peel_named(arg);
+            let pi = match label {
+                Some(l) => match sig.params.iter().position(|p| p.name == l.name) {
+                    Some(pi) => pi,
+                    None => {
+                        return Err(terr(
+                            format!("`{display}` has no parameter `{}`", l.name),
+                            l.span,
+                        ))
+                    }
+                },
+                None => {
+                    while next_pos < sig.params.len() && bound[next_pos] {
+                        next_pos += 1;
+                    }
+                    if next_pos >= sig.params.len() {
+                        return Err(terr(
+                            format!("`{display}` expects at most {} argument(s), got {}", sig.params.len(), args.len()),
+                            e.span,
+                        ));
+                    }
+                    next_pos
+                }
+            };
+            if bound[pi] {
+                let sp = label.map(|l| l.span).unwrap_or(arg.span);
+                return Err(terr(
+                    format!("argument `{}` given twice in call to `{display}`", sig.params[pi].name),
+                    sp,
+                ));
+            }
+            bound[pi] = true;
+            order[pi] = Some(ai);
+            self.check_expr_to(value, &sig.params[pi].ty, "argument")?;
+        }
+        for (pi, p) in sig.params.iter().enumerate() {
+            if !bound[pi] && !p.has_default {
+                return Err(terr(
+                    format!("missing argument `{}` for `{display}`", p.name),
+                    e.span,
+                ));
+            }
+        }
+        self.info.call_orders.insert(expr_key(e), order);
+        Ok(sig.ret)
+    }
+
     fn check_named_call(&mut self, e: &Expr, name: &str, args: &[Expr]) -> Result<Type> {
-        if let Some(var_ty) = self.lookup(name).map(|v| v.ty.clone()) {
+        // Qualified deferred names (`defer mod::f(..)`) arrive here
+        // with the joined path as `name`.
+        if name.contains("::") {
+            let segments: Vec<Ident> = name
+                .split("::")
+                .map(|s| Ident {
+                    name: s.to_string(),
+                    span: e.span,
+                })
+                .collect();
+            return self.check_path_call(e, &segments, args);
+        }
+        if let Some(var_ty) = self.lookup_at(name, e.span).map(|v| v.ty.clone()) {
             return match var_ty {
                 Type::Function(params, ret) => {
                     if let Some(label) = first_label(args) {
@@ -1589,13 +1996,13 @@ impl<'a> Checker<'a> {
         }
 
         let overridden = SOFT_BUILTINS.contains(&name)
-            && (self.info.functions.contains_key(name) || self.host.get(name).is_some());
+            && (self.fn_key(name, e.span).is_some() || self.host.get(name).is_some());
 
         // Labels are supported only for script-defined functions
         // (handled further below); everywhere else they are an error
         // with the label's own span.
         if let Some(label) = first_label(args) {
-            let script_fn_ok = self.info.functions.contains_key(name)
+            let script_fn_ok = self.fn_key(name, e.span).is_some()
                 && !(SOFT_BUILTINS.contains(&name) && !overridden);
             if !script_fn_ok {
                 return Err(terr(
@@ -1699,7 +2106,7 @@ impl<'a> Checker<'a> {
             }
             "serialize" | "serialize_pretty" => {
                 expect_arity(e, name, args.len(), 1)?;
-                let bare_js = matches!(&args[0].kind, ExprKind::Ident(n) if self.info.js_names.contains(n));
+                let bare_js = matches!(&args[0].kind, ExprKind::Ident(n) if self.candidates(n, args[0].span).iter().any(|k| self.info.js_names.contains(k)));
                 let ty = self.check_expr(&args[0], Some(&Type::Json))?;
                 // A `json` slot accepts every non-void type (enums
                 // included); `js` values (and bare `@js` names) join
@@ -1750,10 +2157,19 @@ impl<'a> Checker<'a> {
                 }
                 return Ok(Type::Vec(Box::new(elem)));
             }
+            "spawn" if !overridden => {
+                return self.check_spawn(e, args);
+            }
+            "sleep_ms" if !overridden => {
+                return self.check_sleep_ms(e, args);
+            }
             _ => {}
         }
 
-        if let Some(sig) = self.info.functions.get(name).cloned() {
+        if let Some(sig) = self
+            .fn_key(name, e.span)
+            .and_then(|k| self.info.functions.get(&k).cloned())
+        {
             if first_label(args).is_none() {
                 let required = sig.required_params();
                 if args.len() < required || args.len() > sig.params.len() {
@@ -1992,25 +2408,48 @@ impl<'a> Checker<'a> {
                 binds.push((name.clone(), ty.clone()));
                 Ok(())
             }
-            PatKind::Variant { enum_name, variant } => match ty {
-                Type::Enum(en) if en == enum_name => {
-                    let known = self
-                        .info
-                        .enums
-                        .get(en)
-                        .map(|schema| schema.variants.iter().any(|v| v == variant))
-                        .unwrap_or(false);
-                    if known {
-                        Ok(())
-                    } else {
-                        Err(terr(
-                            format!("enum `{en}` has no variant `{variant}`"),
-                            pat.span,
-                        ))
+            PatKind::Variant { segments } => {
+                let variant = segments.last().map(|s| s.as_str()).unwrap_or("");
+                let shown = segments.join("::");
+                // Segments before the variant name the enum: bare
+                // (`Color`) or qualified (`mod::Color`).
+                let enum_segs: Vec<Ident> = segments[..segments.len().saturating_sub(1)]
+                    .iter()
+                    .map(|s| Ident {
+                        name: s.clone(),
+                        span: pat.span,
+                    })
+                    .collect();
+                let enum_key = if enum_segs.is_empty() {
+                    None
+                } else {
+                    self.enum_key_for_path(&enum_segs, pat.span)
+                };
+                match ty {
+                    Type::Enum(en) if Some(en) == enum_key.as_ref() => {
+                        let known = self
+                            .info
+                            .enums
+                            .get(en)
+                            .map(|schema| schema.variants.iter().any(|v| v == variant))
+                            .unwrap_or(false);
+                        if known {
+                            if let Some(key) = &enum_key {
+                                self.info
+                                    .paths
+                                    .insert((pat.span.start, pat.span.end), key.clone());
+                            }
+                            Ok(())
+                        } else {
+                            Err(terr(
+                                format!("enum `{en}` has no variant `{variant}`"),
+                                pat.span,
+                            ))
+                        }
                     }
+                    _ => Err(mismatch(&format!("`{shown}`"))),
                 }
-                _ => Err(mismatch(&format!("`{enum_name}::{variant}`"))),
-            },
+            }
             PatKind::Int(_) => {
                 if matches!(ty, Type::Int | Type::Json) {
                     Ok(())
@@ -2099,7 +2538,9 @@ impl<'a> Checker<'a> {
                 let covered: HashSet<&str> = pats
                     .iter()
                     .filter_map(|p| match &p.kind {
-                        PatKind::Variant { variant, .. } => Some(variant.as_str()),
+                        PatKind::Variant { segments } => {
+                            segments.last().map(|s| s.as_str())
+                        }
                         PatKind::Ident(name)
                             if self
                                 .info
@@ -2192,6 +2633,10 @@ impl<'a> Checker<'a> {
                 self.check_vec_method(e, target, name, &elem, args)
             }
             Type::Str => self.check_str_method(e, name, args),
+            Type::Task(inner) if name == "join" => {
+                expect_arity(e, name, args.len(), 0)?;
+                Ok(Type::Result(inner.clone(), Box::new(Type::Str)))
+            }
             Type::Json => self.check_json_method(e, target, name, args),
             _ => Err(terr(format!("type `{tt}` has no method `{name}`"), e.span)),
         }

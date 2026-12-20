@@ -264,15 +264,43 @@ print(greet(Person::Ann));
 ```
 
 An imported file may only contain `import`, `fn`, `json`, `enum`, `let` and
-`const`. Everything it declares joins one shared namespace (a name declared
-twice is an error that points at the second one), each file is loaded once,
-and imports are resolved from the directory of the file containing the
-`import` (a module's own imports look next to that module first). Errors
-inside a module are reported with that module's name and line.
+`const`. Each file is its own namespace: `import myutils;` binds the name
+`myutils`, and items are accessed qualified — `myutils::greet(...)`,
+`myutils::Person::Ann`, `let p: myutils::Point = ...`. Two modules may
+declare the same name; only collisions within one file are errors.
+`import myutils::{greet};` selectively brings named items into the
+importing file's unqualified scope. A module's own imports are not
+re-exported. Each file is loaded once, imports are resolved from the
+directory of the file containing the `import` (a module's own imports look
+next to that module first), and errors inside a module are reported with
+that module's name and line.
 
 From Rust: `engine.compile_file(path)` / `run_file(path)` read modules from
 disk; for scripts that do not come from files give the engine a loader:
 `engine.set_module_loader(|name, importer| Ok(source_of(name, importer)))`.
+
+## Threads
+
+`spawn(closure)` (or `thread::spawn(closure)`) runs a closure on a new
+thread and returns a `task<T>`; `task.join()` waits and returns
+`result<T, str>`. Spawn several first, then join them, to run in parallel:
+
+```ntek
+fn go(): result<str, str> {
+    let a = spawn(|| heavy(1));
+    let b = spawn(|| heavy(2));
+    return format("{} {}", a.join()?, b.join()?);
+}
+```
+
+Tasks are structured: the run joins every spawned thread before
+returning (an unjoined failure fails the run), concurrency is capped by
+`Limits.max_threads`, and all tasks share the run's step/time/output
+budgets. Closures capture by value, so tasks share no mutable script
+data — except the `@global` store, which a task flushes to when it
+finishes and `join()` refreshes in the parent. `sleep_ms(ms)` (core
+builtin, also `thread::sleep_ms(ms)`) sleeps interruptibly: host abort
+and the time limit cut it short.
 
 ## Serialize / deserialize
 
@@ -433,6 +461,7 @@ engine.set_limits(Limits { max_steps: Some(100_000), ..Limits::default() });
 | `max_output_bytes` (total `print`)                                     | 16 MiB     | 64 KiB        |
 | `max_source_len`                                                       | 4 MiB      | 256 KiB       |
 | `max_nesting` (parentheses, blocks, long operator / `.` / call chains) | 200        | 100           |
+| `max_threads` (concurrent spawned tasks per run)                        | 16         | 4             |
 
 CLI: `ntek run --untrusted script.ntek`, `--max-steps N`, `--timeout-ms N`,
 `--unlimited`.

@@ -17,7 +17,7 @@ fn load(name: &str, _importer: &str) -> Result<String, String> {
         "util::strings" => {
             "import math;\n\
              fn shout(s: str): str { return format(\"{s}!\"); }\n\
-             fn base(): int { return BASE; }\n"
+             fn base(): int { return math::BASE; }\n"
         }
         "cycle_a" => "import cycle_b;\nfn a() { }\n",
         "cycle_b" => "import cycle_a;\nfn b() { }\n",
@@ -42,14 +42,14 @@ fn modules_share_functions_types_enums_and_constants() {
         import math;
         import util::strings;
 
-        print("{}", double(21));
-        print(shout("hi"));
-        print("{}", BASE + 1);
-        let p: Point = { x: 1, y: 2 };
+        print("{}", math::double(21));
+        print(strings::shout("hi"));
+        print("{}", math::BASE + 1);
+        let p: math::Point = { x: 1, y: 2 };
         print("{} {}", p.x, p.y);
-        let op = Op::Sub;
-        match op { Op::Add => print("add"), Op::Sub => print("sub") }
-        print("{}", base());
+        let op = math::Op::Sub;
+        match op { math::Op::Add => print("add"), math::Op::Sub => print("sub") }
+        print("{}", strings::base());
         "#,
         |e| {
             e.set_module_loader(load);
@@ -103,10 +103,19 @@ fn errors_inside_a_module_name_the_module() {
     let shown = e.render("import broken;", "main.ntek");
     assert!(shown.starts_with("broken:1:"), "{shown}");
 
-    // a clash between two modules is reported where the second one defines it
-    let e = engine().compile("import math; import dup;").unwrap_err();
-    assert!(e.message.contains("`double` is already declared"), "{e}");
-    assert_eq!(e.module.as_ref().map(|m| m.0.as_str()), Some("dup"));
+    // Two modules may define the same name: qualified calls keep
+    // them apart, and the unqualified name is simply unknown.
+    let out = run_with(
+        r#"import math; import dup; print("{} {}", math::double(1), dup::double(2));"#,
+        |e| {
+            e.set_module_loader(load);
+        },
+    )
+    .unwrap()
+    .1;
+    assert_eq!(out, ["2 2"]);
+    let e = engine().compile("import math; double(1);").unwrap_err();
+    assert!(e.message.contains("unknown function `double`"), "{e}");
 }
 
 #[test]
@@ -126,7 +135,7 @@ fn import_works_with_files_next_to_the_script() {
     let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
     write(
         "main.ntek",
-        "import helper;\nimport lib::util;\nprint(\"{} {}\", twice(4), util_name());\n",
+        "import helper;\nimport lib::util;\nprint(\"{} {}\", helper::twice(4), util::util_name());\n",
     );
     write("helper.ntek", "fn twice(x: int): int { return x * 2; }\n");
     write(
@@ -169,12 +178,12 @@ fn nested_imports_resolve_next_to_the_importing_module() {
     std::fs::create_dir_all(dir.join("apps")).unwrap();
     std::fs::write(
         dir.join("main.ntek"),
-        "import apps::photoshop;\nprint(\"{}\", photoshop());\n",
+        "import apps::photoshop;\nprint(\"{}\", photoshop::photoshop());\n",
     )
     .unwrap();
     std::fs::write(
         dir.join("apps/photoshop.ntek"),
-        "import script;\nfn photoshop(): int { return script_val(); }\n",
+        "import script;\nfn photoshop(): int { return script::script_val(); }\n",
     )
     .unwrap();
     std::fs::write(
@@ -211,7 +220,7 @@ fn global_module_dir_is_the_fallback_after_the_script_dir() {
     write(
         &script_dir,
         "main.ntek",
-        "import globonly;\nimport shadow;\nprint(\"{} {}\", glob_val(), shadow_val());\n",
+        "import globonly;\nimport shadow;\nprint(\"{} {}\", globonly::glob_val(), shadow::shadow_val());\n",
     );
 
     let out = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -224,6 +233,55 @@ fn global_module_dir_is_the_fallback_after_the_script_dir() {
     assert_eq!(*out.lock().unwrap(), ["7 1"]);
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn selective_import_brings_bare_names() {
+    let out = run_with(
+        r#"
+        import math::{double, BASE};
+        import util::strings;
+
+        print("{}", double(21));
+        print("{}", BASE);
+        print(strings::base());
+        "#,
+        |e| {
+            e.set_module_loader(load);
+        },
+    )
+    .unwrap()
+    .1;
+    assert_eq!(out, ["42", "10", "10"]);
+
+    // The module alias itself is not bound by a selective import.
+    let e = engine().compile("import math::{double}; math::double(1);").unwrap_err();
+    assert!(e.message.contains("unknown function"), "{e}");
+}
+
+#[test]
+fn selective_import_errors_are_reported_at_the_import() {
+    // Unknown item in the target module.
+    let e = engine().compile("import math::{nope};").unwrap_err();
+    assert!(e.message.contains("module `math` has no item `nope`"), "{e}");
+    // A name the importing file declares itself cannot be shadowed.
+    let e = engine()
+        .compile("import math::{double}; fn double(x: int): int { return x; }")
+        .unwrap_err();
+    assert!(e.message.contains("already declared in this file"), "{e}");
+    // Duplicate module binding (both bind `strings`).
+    let e = engine()
+        .compile("import util::strings; import util::strings;")
+        .unwrap_err();
+    assert!(e.message.contains("already imported in this file"), "{e}");
+}
+
+#[test]
+fn transitive_imports_are_not_visible_to_the_importer() {
+    // util::strings imports math internally; main must not see BASE
+    // through it (it never imported math itself).
+    let e = engine().compile("import util::strings; print(BASE);").unwrap_err();
+    assert!(e.message.contains("undefined variable `BASE`"), "{e}");
 }
 
 #[test]

@@ -17,8 +17,8 @@ features implicitly.
 - [ ] User-defined operator overloading.
 - [ ] Classes/inheritance, interfaces/traits (presumably never;
       tracked so the decision stays explicit).
-- [ ] Async/await, concurrency, generators/coroutines (big semantics
-      change; only with a concrete embedding need).
+- [ ] Async/await and generators/coroutines (structured threads
+      landed; async still a big semantics change).
 - [ ] Host-defined types usable inside scripts (hosts currently expose
       values as `json`, primitives, and functions only).
 
@@ -51,6 +51,13 @@ features implicitly.
 
 ## Recently completed
 
+- [x] Namespaces: per-file modules, qualified access (`mod::item`,
+      `mod::Enum::Variant`, qualified types), selective imports
+      (`import m::{x};`) — breaking change from the flat shared
+      namespace (spec v0.3, §12)
+- [x] Structured threads: `spawn`/`thread::spawn`, `task<T>.join()`,
+      shared limits, `@global` flush-at-join; core interruptible
+      `sleep_ms`/`thread::sleep_ms` (spec §11.6)
 - [x] Host-defined opaque types (`register_host_type`, `Type::Host`,
       `Value::host`/downcast) - §15
 - [x] LSP: enum-variant + schema-field go-to-definition (incl.

@@ -53,6 +53,13 @@ impl Env {
         }
     }
 
+    /// True when execution is directly at the top level (the single
+    /// global scope is innermost): top-level declarations are stored
+    /// under their canonical module-qualified key there.
+    pub fn at_global(&self) -> bool {
+        self.scopes.len() == 1 && self.frame_starts.is_empty()
+    }
+
     pub fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
     }

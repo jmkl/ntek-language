@@ -38,6 +38,9 @@ pub struct Limits {
     pub max_source_len: usize,
     /// Nesting of the source (parentheses, blocks, long operator chains, ...).
     pub max_nesting: usize,
+    /// Maximum number of concurrently running spawned tasks
+    /// (`spawn` / `thread::spawn`) per run, across all nesting levels.
+    pub max_threads: usize,
 }
 
 impl Default for Limits {
@@ -54,6 +57,7 @@ impl Default for Limits {
             max_output_bytes: 16 * 1024 * 1024,
             max_source_len: 4 * 1024 * 1024,
             max_nesting: 200,
+            max_threads: 16,
         }
     }
 }
@@ -71,6 +75,7 @@ impl Limits {
             max_output_bytes: 64 * 1024,
             max_source_len: 256 * 1024,
             max_nesting: 100,
+            max_threads: 4,
         }
     }
 
@@ -84,6 +89,7 @@ impl Limits {
             max_collection_len: usize::MAX,
             max_output_bytes: usize::MAX,
             max_source_len: usize::MAX,
+            max_threads: usize::MAX,
             ..Self::default()
         }
     }

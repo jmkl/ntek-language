@@ -2,9 +2,28 @@
 
 use crate::span::Span;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Program {
     pub items: Vec<Stmt>,
+    /// Per-file module bindings, indexed by `Span::file`: entry 0 is
+    /// the root script (`prefix == ""`), imported modules follow in
+    /// load order. The checker and interpreter resolve qualified
+    /// paths (`mod::item`) through the bindings of the referencing
+    /// file.
+    pub modules: Vec<ModuleInfo>,
+}
+
+/// How one source file sees module namespaces: `prefix` is this
+/// file's own canonical module name (`""` for the root script,
+/// `"util::strings"` for a nested module), `bindings` maps the
+/// alias usable in this file (`strings`) to the target module's
+/// prefix, and `selective` maps a bare imported name to its
+/// canonical qualified key (`myutils::do_task`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModuleInfo {
+    pub prefix: String,
+    pub bindings: std::collections::HashMap<String, String>,
+    pub selective: std::collections::HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +79,12 @@ pub enum StmtKind {
     },
     /// `import a::b;` (top level only)
     Import(Vec<Ident>),
+    /// `import a::{x, y};` — selective import of named items from
+    /// module `a` into this file's unqualified scope (top level only)
+    ImportSelective {
+        path: Vec<Ident>,
+        names: Vec<Ident>,
+    },
     /// `@js name(params) { raw JS }@` (top level only)
     Js(JsDecl),
     Block(Block),
@@ -167,10 +192,10 @@ pub enum PatKind {
     /// A name: a bare enum variant if the matched value is an enum with that
     /// variant, otherwise a variable that binds the value.
     Ident(String),
-    /// `Color::Red`
+    /// `Color::Red` or `mod::Color::Red` (segments in source order;
+    /// the last segment is the variant)
     Variant {
-        enum_name: String,
-        variant: String,
+        segments: Vec<String>,
     },
     Int(i64),
     Str(String),
@@ -270,6 +295,8 @@ pub enum TypeExprKind {
     Vec(Box<TypeExpr>),
     Option(Box<TypeExpr>),
     Result(Box<TypeExpr>, Box<TypeExpr>),
+    /// `task<T>` — handle to a spawned thread's eventual `T`.
+    Task(Box<TypeExpr>),
     /// `tuple<int, str>` — one or more element types.
     Tuple(Vec<TypeExpr>),
     /// `fn(param, ...) -> ret` function type.
@@ -351,10 +378,10 @@ pub enum ExprKind {
     /// directly, plus `format("..{x}..")`/`print("..{x}..")` literals
     /// desugared into it by the parser.
     Template(Vec<TemplatePiece>),
-    /// `Color::Red`
+    /// `Color::Red`, `mod::item`, `mod::Color::Red`, or a prelude
+    /// path such as `thread::spawn` (segments in source order)
     Path {
-        enum_name: Ident,
-        variant: Ident,
+        segments: Vec<Ident>,
     },
     /// `match` used as an expression (all arms are expressions)
     Match {

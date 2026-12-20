@@ -518,7 +518,7 @@ fn patterns() {
     assert!(matches!(&k[9], PatKind::Or(alts) if alts.len() == 2));
     assert!(matches!(&k[10], PatKind::Ident(n) if n == "name"));
     assert!(
-        matches!(&k[11], PatKind::Variant { enum_name, variant } if enum_name == "Color" && variant == "Blue")
+        matches!(&k[11], PatKind::Variant { segments } if segments == &["Color".to_string(), "Blue".to_string()])
     );
 }
 

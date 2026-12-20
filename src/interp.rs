@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::ast::{
-    ArmBody, AssignOp, BinaryOp, BindPat, Block, ElseBranch, Expr, ExprKind, FnDecl, IfCond,
+    ArmBody, AssignOp, BinaryOp, BindPat, Block, ElseBranch, Expr, ExprKind, FnDecl, Ident, IfCond,
     IfStmt, JsDecl, LambdaBody, MatchArm, Pat, PatKind, Pattern, Stmt, StmtKind, TemplatePiece,
     UnaryOp,
 };
@@ -20,14 +20,14 @@ use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::host::HostRegistry;
 use crate::json;
-use crate::limits::Limits;
+use crate::limits::{Limits, RECOMMENDED_STACK_BYTES};
 use crate::stdlib;
 use std::time::Instant;
 
-use crate::Script;
+use crate::engine::ScriptInner;
 use crate::span::Span;
 use crate::types::Type;
-use crate::value::{Closure, JsValue, Object, Value};
+use crate::value::{Closure, JsValue, Object, TaskInner, Value};
 
 /// Control-flow signal from executing a statement.
 #[derive(Debug)]
@@ -82,57 +82,119 @@ type Binding = (String, Value, bool);
 /// interpreter's global scope at run start, written back at the end.
 pub(crate) type GlobalStore = Arc<Mutex<HashMap<String, (Value, Type)>>>;
 
+/// State shared by a run and every thread it spawns: the step and
+/// output budgets, the wall-clock start, cancellation, the
+/// `@global` store, and the owned script/host/print handles a
+/// worker thread needs to build its own interpreter.
+pub struct RunCtx {
+    steps: std::sync::atomic::AtomicU64,
+    output_bytes: std::sync::atomic::AtomicUsize,
+    started: Instant,
+    abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    globals: Option<GlobalStore>,
+    script: std::sync::Arc<ScriptInner>,
+    host: std::sync::Arc<HostRegistry>,
+    print: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+    active_threads: std::sync::atomic::AtomicUsize,
+}
+
 pub struct Interpreter<'a> {
     host: &'a HostRegistry,
-    print: &'a dyn Fn(&str),
-    script: &'a Script,
-    fns: HashMap<&'a str, &'a FnDecl>,
+    print: Arc<dyn Fn(&str) + Send + Sync>,
+    script_arc: Arc<ScriptInner>,
+    /// Script functions by canonical module-qualified key.
+    fns: HashMap<String, std::rc::Rc<FnDecl>>,
     env: Env,
     depth: usize,
     /// Return types of enclosing user-function calls (for `?`).
     fn_rets: Vec<Type>,
     limits: Limits,
-    steps: u64,
-    output_bytes: usize,
-    started: Option<Instant>,
-    abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    globals: Option<GlobalStore>,
+    ctx: Arc<RunCtx>,
+    /// Tasks spawned by this interpreter, joined implicitly when
+    /// the run (or the owning task) finishes.
+    tasks: Vec<Arc<TaskInner>>,
+}
+
+/// Canonical key of a declaration named `name` in file `file`
+/// (bare for the root script).
+fn own_key(script: &ScriptInner, file: u16, name: &str) -> String {
+    match script.program.modules.get(file as usize) {
+        Some(m) if !m.prefix.is_empty() => format!("{}::{name}", m.prefix),
+        _ => name.to_string(),
+    }
+}
+
+/// Candidate canonical keys for a bare item referenced from
+/// `span` (own module, selective import, then bare for the root
+/// script) — mirrors the checker's resolution.
+fn item_candidates(script: &ScriptInner, span: Span, name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(m) = script.program.modules.get(span.file as usize) {
+        if !m.prefix.is_empty() {
+            out.push(format!("{}::{name}", m.prefix));
+        }
+        if let Some(sel) = m.selective.get(name) {
+            out.push(sel.clone());
+        }
+        if m.prefix.is_empty() {
+            out.push(name.to_string());
+        }
+    } else if span.file == 0 {
+        out.push(name.to_string());
+    }
+    out
 }
 
 impl<'a> Interpreter<'a> {
     pub fn new(
         host: &'a HostRegistry,
-        print: &'a dyn Fn(&str),
-        script: &'a Script,
+        print: Arc<dyn Fn(&str) + Send + Sync>,
+        script: Arc<ScriptInner>,
         limits: Limits,
     ) -> Self {
         let mut fns = HashMap::new();
         for stmt in &script.program.items {
             if let StmtKind::Fn(f) = &stmt.kind {
-                fns.insert(f.name.name.as_str(), f);
+                fns.insert(
+                    own_key(&script, stmt.span.file, &f.name.name),
+                    std::rc::Rc::new(f.clone()),
+                );
             }
         }
+        // Owned handles for spawned worker threads (built here so
+        // `with_abort`/`with_globals` can swap fields before any
+        // thread clones the context).
+        let ctx = Arc::new(RunCtx {
+            steps: std::sync::atomic::AtomicU64::new(0),
+            output_bytes: std::sync::atomic::AtomicUsize::new(0),
+            started: Instant::now(),
+            abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            globals: None,
+            script: script.clone(),
+            host: Arc::new(host.clone()),
+            print: print.clone(),
+            active_threads: std::sync::atomic::AtomicUsize::new(0),
+        });
         Self {
             host,
             print,
-            script,
+            script_arc: script,
             fns,
             env: Env::new(),
             depth: 0,
             fn_rets: Vec::new(),
             limits,
-            steps: 0,
-            output_bytes: 0,
-            started: limits.max_duration.map(|_| Instant::now()),
-            abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            globals: None,
+            ctx,
+            tasks: Vec::new(),
         }
     }
 
     /// Share a host abort flag with this interpreter (see
     /// `Engine::abort_handle`); checked at every tick.
     pub fn with_abort(mut self, abort: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
-        self.abort = abort;
+        if let Some(ctx) = Arc::get_mut(&mut self.ctx) {
+            ctx.abort = abort;
+        }
         self
     }
 
@@ -140,26 +202,56 @@ impl<'a> Interpreter<'a> {
     /// (see `Engine::globals_handle`). Without it, `@global`
     /// declarations are seeded nowhere and read as undefined.
     pub fn with_globals(mut self, globals: GlobalStore) -> Self {
-        self.globals = Some(globals);
+        if let Some(ctx) = Arc::get_mut(&mut self.ctx) {
+            ctx.globals = Some(globals);
+        }
         self
+    }
+
+    fn script(&self) -> &ScriptInner {
+        &self.script_arc
+    }
+
+    /// Canonical script-function key for a bare name referenced at
+    /// `span`, if one is registered.
+    fn fn_key(&self, name: &str, span: Span) -> Option<String> {
+        item_candidates(self.script(), span, name)
+            .into_iter()
+            .find(|k| self.fns.contains_key(k))
+    }
+
+    /// The environment key a bare variable name at `span` resolves
+    /// to: the name itself when a local/main binding exists,
+    /// otherwise its canonical module key when present.
+    fn var_key(&self, name: &str, span: Span) -> String {
+        if self.env.get(name).is_some() {
+            return name.to_string();
+        }
+        for cand in item_candidates(self.script(), span, name) {
+            if self.env.get(&cand).is_some() {
+                return cand;
+            }
+        }
+        name.to_string()
     }
 
     /// Owned `(name, name span, initializer, declared type)` for every
     /// top-level `@global` declaration in the program (imported items
     /// are spliced into the program, so they are included).
     fn global_decls(&self) -> Vec<(String, Span, Expr, Option<Type>)> {
-        self.script
+        self.script()
             .program
             .items
             .iter()
             .filter_map(|stmt| match &stmt.kind {
                 StmtKind::Var(v) if v.global => {
                     let name = &v.names()[0];
+                    let key = own_key(self.script(), name.span.file, &name.name);
                     Some((
-                        name.name.clone(),
+                        key.clone(),
                         name.span,
                         v.init.clone(),
-                        self.script.info.global_types.get(&name.name).cloned(),
+                        self.script().info.global_types.get(&key).cloned(),
                     ))
                 }
                 _ => None,
@@ -172,7 +264,7 @@ impl<'a> Interpreter<'a> {
     /// (once) and is stored immediately; a stored value whose type no
     /// longer matches the declaration is a runtime error.
     fn seed_globals(&mut self) -> Result<()> {
-        let Some(store) = self.globals.clone() else {
+        let Some(store) = self.ctx.globals.clone() else {
             return Ok(());
         };
         for (name, span, init, expected) in self.global_decls() {
@@ -230,22 +322,22 @@ impl<'a> Interpreter<'a> {
     /// unbound `js` value (definition only). Calls resolve this
     /// binding like a closure variable.
     fn seed_js_names(&mut self) {
-        let decls: Vec<&JsDecl> = self
-            .script
+        let decls: Vec<(Span, JsDecl)> = self
+            .script()
             .program
             .items
             .iter()
             .filter_map(|stmt| match &stmt.kind {
-                StmtKind::Js(j) => Some(j),
+                StmtKind::Js(j) => Some((stmt.span, j.clone())),
                 _ => None,
             })
             .collect();
-        for decl in decls {
+        for (decl_span, decl) in decls {
             let params: Vec<(String, Type)> = decl
                 .params
                 .iter()
                 .map(|p| {
-                    let ty = resolve_type(&p.ty, &self.script.info).unwrap_or(Type::Json);
+                    let ty = resolve_type(&p.ty, &self.script().info).unwrap_or(Type::Json);
                     (p.name.name.clone(), ty)
                 })
                 .collect();
@@ -255,7 +347,8 @@ impl<'a> Interpreter<'a> {
                 body: decl.body.clone(),
                 args: None,
             });
-            self.env.declare_global(&decl.name.name, value, false);
+            let key = own_key(self.script(), decl_span.file, &decl.name.name);
+            self.env.declare_global(&key, value, false);
         }
     }
 
@@ -314,7 +407,8 @@ impl<'a> Interpreter<'a> {
     /// every exit path (success, error, abort) — mutations made before
     /// a failure persist, like assignments to Lua globals.
     fn flush_globals(&self) {
-        let Some(store) = &self.globals else {
+        let globals = self.ctx.globals.clone();
+        let Some(store) = &globals else {
             return;
         };
         let mut map = store.lock().expect("globals lock poisoned");
@@ -328,11 +422,38 @@ impl<'a> Interpreter<'a> {
 
     // ---- limits -------------------------------------------------------------------
 
+    /// Refresh this interpreter's `@global` bindings from the
+    /// engine store (after a `join()`, so a finished task's flushed
+    /// writes become visible here before our own flush overwrites
+    /// them with stale copies).
+    fn refresh_globals(&mut self) {
+        let Some(store) = self.ctx.globals.clone() else {
+            return;
+        };
+        for (name, _, _, _) in self.global_decls() {
+            let stored = {
+                let map = store.lock().expect("globals lock poisoned");
+                map.get(&name).cloned()
+            };
+            if let Some((value, _)) = stored {
+                if let Some(b) = self.env.get_binding_mut(&name) {
+                    b.value = value;
+                } else {
+                    self.env.declare_global(&name, value, true);
+                }
+            }
+        }
+    }
+
     /// Count one unit of work; fails when the step or time budget is spent.
     fn tick(&mut self, span: Span) -> Result<()> {
-        self.steps += 1;
+        let steps = self
+            .ctx
+            .steps
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
         if let Some(max) = self.limits.max_steps {
-            if self.steps > max {
+            if steps > max {
                 return Err(Error::runtime(
                     format!("step limit exceeded ({max} steps)"),
                     Some(span),
@@ -342,12 +463,12 @@ impl<'a> Interpreter<'a> {
         // Abort is sampled every 1024 steps (and on the first tick, so
         // even tiny scripts observe a sticky abort flag); the atomic
         // load stays off the per-step hot path.
-        if self.steps % 1024 == 0 || self.steps == 1 {
-            if self.abort.load(std::sync::atomic::Ordering::Relaxed) {
+        if steps % 1024 == 0 || steps == 1 {
+            if self.ctx.abort.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err(Error::runtime("cancelled by host", Some(span)));
             }
-            if let (Some(limit), Some(started)) = (self.limits.max_duration, self.started) {
-                if started.elapsed() > limit {
+            if let Some(limit) = self.limits.max_duration {
+                if self.ctx.started.elapsed() > limit {
                     return Err(Error::runtime(
                         format!("time limit exceeded ({} ms)", limit.as_millis()),
                         Some(span),
@@ -387,18 +508,65 @@ impl<'a> Interpreter<'a> {
     /// engine store around the run.
     pub fn run(&mut self) -> Result<Value> {
         let result = self.run_inner();
+        let tasks = self.finish_and_refresh();
         self.flush_globals();
+        match (result, tasks) {
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+            (Ok(v), Ok(())) => Ok(v),
+        }
+    }
+
+    /// Implicit join: wait for every task this interpreter spawned
+    /// (structured concurrency — no thread outlives its run). The
+    /// first failed unjoined task, if any, becomes the run's error.
+    fn finish_tasks(&mut self) -> Result<()> {
+        let tasks = std::mem::take(&mut self.tasks);
+        let mut first: Option<Error> = None;
+        for t in &tasks {
+            if t.is_joined() {
+                continue;
+            }
+            if let Err(msg) = t.result() {
+                if first.is_none() {
+                    first = Some(Error::runtime(
+                        format!("spawned task failed: {msg}"),
+                        Some(t.spawn_span),
+                    ));
+                }
+            }
+        }
+        match first {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Interpreter::finish_tasks`] plus a `@global` refresh, but
+    /// only when tasks actually ran — refreshing unconditionally
+    /// would overwrite this interpreter's own mutations with the
+    /// (stale) store snapshot.
+    fn finish_and_refresh(&mut self) -> Result<()> {
+        let had_tasks = !self.tasks.is_empty();
+        let result = self.finish_tasks();
+        if had_tasks {
+            self.refresh_globals();
+        }
         result
     }
 
     fn run_inner(&mut self) -> Result<Value> {
         self.seed_globals()?;
         self.seed_js_names();
-        let script = self.script;
+        let script = self.script_arc.clone();
         for stmt in &script.program.items {
             if matches!(
                 stmt.kind,
-                StmtKind::Fn(_) | StmtKind::Object(_) | StmtKind::Enum(_) | StmtKind::Import(_)
+                StmtKind::Fn(_)
+                    | StmtKind::Object(_)
+                    | StmtKind::Enum(_)
+                    | StmtKind::Import(_)
+                    | StmtKind::ImportSelective { .. }
             ) {
                 continue;
             }
@@ -419,11 +587,16 @@ impl<'a> Interpreter<'a> {
     /// do not run. `@global` declarations are seeded from the engine
     /// store instead, and written back when the call finishes.
     pub fn call_fn(&mut self, name: &str, args: Vec<Value>) -> Result<Value> {
-        let script = self.script;
-        let Some(decl) = self.fns.get(name).copied() else {
+        let script = self.script_arc.clone();
+        let Some((key, decl)) = self
+            .fns
+            .iter()
+            .find(|(k, _)| k.as_str() == name)
+            .map(|(k, d)| (k.clone(), d.clone()))
+        else {
             return Err(Error::runtime(format!("no function named `{name}`"), None));
         };
-        let Some(sig) = script.info.functions.get(name) else {
+        let Some(sig) = script.info.functions.get(&key) else {
             return Err(Error::runtime(format!("no signature for `{name}`"), None));
         };
         if args.len() < sig.required_params() || args.len() > sig.params.len() {
@@ -466,9 +639,14 @@ impl<'a> Interpreter<'a> {
                 let _ = flow_result(self.exec_stmt(stmt))?;
             }
         }
-        let result = runtime_value(self.call_user(decl, checked, None));
+        let result = runtime_value(self.call_user(&decl, checked, None));
+        let tasks = self.finish_and_refresh();
         self.flush_globals();
-        result
+        match (result, tasks) {
+            (Err(e), _) => Err(e),
+            (Ok(_), Err(e)) => Err(e),
+            (Ok(v), Ok(())) => Ok(v),
+        }
     }
 
     // ---- statements -----------------------------------------------------------
@@ -482,13 +660,21 @@ impl<'a> Interpreter<'a> {
         value: Value,
         mutable: bool,
         span: Span,
+        // Canonical module prefix for top-level declarations
+        // (`""` for locals and the root script).
+        prefix: &str,
     ) -> std::result::Result<(), EvalError> {
         match pat {
             BindPat::Name(id) => {
                 if id.name == "_" {
                     return Ok(());
                 }
-                if !self.env.declare(&id.name, value, mutable) {
+                let key = if prefix.is_empty() {
+                    id.name.clone()
+                } else {
+                    format!("{prefix}::{}", id.name)
+                };
+                if !self.env.declare(&key, value, mutable) {
                     return Err(Error::runtime(
                         format!("`{}` is already declared in this scope", id.name),
                         Some(id.span),
@@ -517,7 +703,7 @@ impl<'a> Interpreter<'a> {
                     ).into());
                 }
                 for (p, item) in pats.iter().zip(items) {
-                    self.bind_pat(p, item, mutable, span)?;
+                    self.bind_pat(p, item, mutable, span, prefix)?;
                 }
                 Ok(())
             }
@@ -529,7 +715,17 @@ impl<'a> Interpreter<'a> {
         match &stmt.kind {
             StmtKind::Var(v) => {
                 let value = self.eval_expr(&v.init)?;
-                self.bind_pat(&v.pattern, value, v.mutable, stmt.span)?;
+                let prefix = if self.env.at_global() {
+                    self.script()
+                        .program
+                        .modules
+                        .get(stmt.span.file as usize)
+                        .map(|m| m.prefix.clone())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                self.bind_pat(&v.pattern, value, v.mutable, stmt.span, &prefix)?;
                 Ok(Flow::Normal)
             }
             // Declarations are hoisted / compile-time only.
@@ -537,6 +733,7 @@ impl<'a> Interpreter<'a> {
             | StmtKind::Fn(_)
             | StmtKind::Enum(_)
             | StmtKind::Import(_)
+            | StmtKind::ImportSelective { .. }
             | StmtKind::Js(_) => Ok(Flow::Normal),
             StmtKind::Match { scrutinee, arms } => self.exec_match(scrutinee, arms, stmt.span),
             StmtKind::Expr(e) => {
@@ -594,7 +791,7 @@ impl<'a> Interpreter<'a> {
                 // The collection is evaluated once; the loop sees a snapshot.
                 let value = self.eval_expr(iter)?;
                 let indexed = self
-                    .script
+                    .script()
                     .info
                     .foreach_indexed
                     .contains(&(stmt.span.start, stmt.span.end));
@@ -711,7 +908,7 @@ impl<'a> Interpreter<'a> {
     /// Evaluate, applying the checker's recorded `int -> float` conversion.
     fn eval_expr(&mut self, expr: &Expr) -> std::result::Result<Value, EvalError> {
         let value = self.eval_inner(expr)?;
-        let info = &self.script.info;
+        let info = &self.script().info;
         let key = expr_key(expr);
         let value = match value {
             Value::Int(n) if info.float_coercions.contains(&key) => Value::Float(n as f64),
@@ -761,7 +958,8 @@ impl<'a> Interpreter<'a> {
             ExprKind::Str(s) => Ok(Value::Str(s.clone())),
             ExprKind::Bool(b) => Ok(Value::Bool(*b)),
             ExprKind::Ident(name) => {
-                if let Some(v) = self.env.get(name) {
+                let key = self.var_key(name, e.span);
+                if let Some(v) = self.env.get(&key) {
                     return Ok(v.clone());
                 }
                 match name.as_str() {
@@ -806,7 +1004,7 @@ impl<'a> Interpreter<'a> {
                     let v = self.eval_expr(&f.value)?;
                     map.insert(f.name.name.clone(), v);
                 }
-                let type_name = self.script.info.object_types.get(&expr_key(e)).cloned();
+                let type_name = self.script().info.object_types.get(&expr_key(e)).cloned();
                 let nested = map.values().any(is_container);
                 let result = Value::Object(Object {
                     type_name,
@@ -885,8 +1083,23 @@ impl<'a> Interpreter<'a> {
                     self.eval_expr(otherwise)
                 }
             }
-            ExprKind::Path { enum_name, variant } => {
-                Ok(Value::Enum(enum_name.name.clone(), variant.name.clone()))
+            ExprKind::Path { segments } => {
+                let variant = segments.last().map(|s| s.name.clone()).unwrap_or_default();
+                if let Some(enum_key) = self.script().info.paths.get(&expr_key(e)) {
+                    return Ok(Value::Enum(enum_key.clone(), variant));
+                }
+                if let Some(key) = self.script().info.item_paths.get(&expr_key(e)) {
+                    let key = key.clone();
+                    return match self.env.get(&key) {
+                        Some(v) => Ok(v.clone()),
+                        None => Err(Error::runtime(
+                            format!("undefined variable `{key}`"),
+                            Some(e.span),
+                        )
+                        .into()),
+                    };
+                }
+                Err(Error::runtime("unresolved path", Some(e.span)).into())
             }
             ExprKind::Match { scrutinee, arms } => self.eval_match(scrutinee, arms, e.span),
             ExprKind::Template(pieces) => {
@@ -904,7 +1117,7 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Str(out))
             }
             ExprKind::Decode { from_text, arg, .. } => {
-                let script = self.script;
+                let script = self.script_arc.clone();
                 let Some(ty) = script.info.decode_types.get(&expr_key(e)) else {
                     return Err(Error::runtime(
                         "internal error: missing decode type",
@@ -932,6 +1145,7 @@ impl<'a> Interpreter<'a> {
             }
             ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Ident(name) => self.eval_named_call(e, name, args),
+                ExprKind::Path { segments } => self.eval_path_call(e, segments, args),
                 ExprKind::Field { target, name } => {
                     self.eval_method_call(e, target, &name.name, args)
                 }
@@ -977,7 +1191,7 @@ impl<'a> Interpreter<'a> {
             },
             ExprKind::Lambda { params, body } => {
                 let sig = self
-                    .script
+                    .script()
                     .info
                     .fn_types
                     .get(&expr_key(e))
@@ -1075,12 +1289,15 @@ impl<'a> Interpreter<'a> {
     /// the containers along the way.
     fn place_ref(&mut self, expr: &Expr) -> std::result::Result<&Value, EvalError> {
         match &expr.kind {
-            ExprKind::Ident(name) => self.env.get(name).ok_or_else(|| {
-                EvalError::Runtime(Error::runtime(
-                    format!("undefined variable `{name}`"),
-                    Some(expr.span),
-                ))
-            }),
+            ExprKind::Ident(name) => {
+                let key = self.var_key(name, expr.span);
+                self.env.get(&key).ok_or_else(|| {
+                    EvalError::Runtime(Error::runtime(
+                        format!("undefined variable `{name}`"),
+                        Some(expr.span),
+                    ))
+                })
+            }
             ExprKind::Field { target, name } => {
                 let base = self.place_ref(target)?;
                 field_ref(base, &name.name, expr.span).map_err(EvalError::from)
@@ -1104,7 +1321,7 @@ impl<'a> Interpreter<'a> {
     ) -> std::result::Result<&mut Value, EvalError> {
         let max_len = self.limits.max_collection_len;
         match &expr.kind {
-            ExprKind::Ident(name) => match self.env.get_binding_mut(name) {
+            ExprKind::Ident(name) => match self.env.get_binding_mut(&self.var_key(name, expr.span)) {
                 Some(b) if b.mutable => Ok(&mut b.value),
                 Some(_) => Err(Error::runtime(
                     format!("cannot modify constant `{name}`"),
@@ -1177,6 +1394,266 @@ impl<'a> Interpreter<'a> {
 
     // ---- calls ---------------------------------------------------------------------
 
+    /// `thread::spawn(closure)` / `thread::sleep_ms(ms)` and
+    /// qualified module calls `mod::f(args)`.
+    fn eval_path_call(
+        &mut self,
+        e: &Expr,
+        segments: &[Ident],
+        args: &[Expr],
+    ) -> std::result::Result<Value, EvalError> {
+        let mut values = Vec::with_capacity(args.len());
+        for a in args {
+            values.push(self.eval_expr(a)?);
+        }
+        if segments.len() == 2 && segments[0].name == "thread" {
+            return match segments[1].name.as_str() {
+                "spawn" => self.spawn_task(values, e.span),
+                "sleep_ms" => self.sleep_ms(&values, e.span),
+                other => Err(Error::runtime(
+                    format!("unknown thread function `{other}`"),
+                    Some(e.span),
+                )
+                .into()),
+            };
+        }
+        if segments.len() == 2 {
+            let module = self.script().program.modules.get(e.span.file as usize);
+            if let Some(prefix) = module.and_then(|m| m.bindings.get(&segments[0].name)) {
+                let key = format!("{}::{}", prefix, segments[1].name);
+                if let Some(f) = self.env.get(&key).cloned() {
+                    match f {
+                        Value::Function(_) | Value::Js(_) => {
+                            return self.call_fn_value(&f, values, e.span)
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(decl) = self.fns.get(&key).cloned() {
+                    let aligned = match self.script().info.call_orders.get(&expr_key(e)) {
+                        Some(order) => order
+                            .iter()
+                            .map(|slot| slot.map(|ai| values[ai].clone()))
+                            .collect::<Vec<_>>(),
+                        None => values.into_iter().map(Some).collect(),
+                    };
+                    return self.call_user_aligned(&decl, aligned, Some(e.span));
+                }
+            }
+        }
+        Err(Error::runtime(
+            format!(
+                "unknown function `{}`",
+                segments.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::")
+            ),
+            Some(e.span),
+        )
+        .into())
+    }
+
+    /// `spawn(closure)`: run the closure on a new thread and return
+    /// its `task` handle. The closure's captured snapshot is the
+    /// task's whole world — no script data is shared by reference.
+    fn spawn_task(
+        &mut self,
+        values: Vec<Value>,
+        span: Span,
+    ) -> std::result::Result<Value, EvalError> {
+        match values.into_iter().next() {
+            Some(Value::Function(closure)) => self.spawn_closure(closure, span),
+            _ => Err(Error::runtime("`spawn` expects a closure", Some(span)).into()),
+        }
+    }
+
+    fn spawn_closure(
+        &mut self,
+        closure: Arc<Closure>,
+        span: Span,
+    ) -> std::result::Result<Value, EvalError> {
+        let max = self.limits.max_threads;
+        let prev = self
+            .ctx
+            .active_threads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if prev >= max {
+            self.ctx
+                .active_threads
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(Error::runtime(
+                format!("thread limit exceeded ({max} concurrent tasks)"),
+                Some(span),
+            )
+            .into());
+        }
+        let inner = Arc::new(TaskInner::new(closure.ret.clone(), span));
+        self.tasks.push(inner.clone());
+        let ctx = self.ctx.clone();
+        let limits = self.limits;
+        let host = ctx.host.clone();
+        let script = ctx.script.clone();
+        let print = ctx.print.clone();
+        let task_inner = inner.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ntek-task".to_string())
+            .stack_size(RECOMMENDED_STACK_BYTES)
+            .spawn(move || {
+                let mut child = Interpreter::new(&host, print.clone(), script, limits);
+                child.ctx = ctx.clone();
+                let body_result = child.call_closure_task(&closure, Vec::new(), span);
+                let sub = child.finish_and_refresh();
+                child.flush_globals();
+                let result = match (body_result, sub) {
+                    (Ok(v), Ok(())) => Ok(v),
+                    (Ok(_), Err(e)) => Err(e.message),
+                    (Err(EvalError::EarlyReturn(v)), Ok(())) => Ok(v),
+                    (Err(EvalError::EarlyReturn(_)), Err(e)) => Err(e.message),
+                    (Err(EvalError::Runtime(e)), _) => Err(e.message),
+                };
+                task_inner.complete(result);
+                ctx.active_threads
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            });
+        if let Err(e) = spawned {
+            self.ctx
+                .active_threads
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            inner.complete(Err(format!("failed to spawn thread: {e}")));
+            return Err(Error::runtime(
+                format!("failed to spawn thread: {e}"),
+                Some(span),
+            )
+            .into());
+        }
+        Ok(Value::Task(inner))
+    }
+
+    /// Seed `@global` bindings from the store snapshot only (no
+    /// initializer evaluation — a worker thread must not run
+    /// top-level initializers). Missing names are filled by the
+    /// closure's captured snapshot in `call_closure_task`.
+    fn seed_globals_snapshot(&mut self) {
+        let Some(store) = self.ctx.globals.clone() else {
+            return;
+        };
+        for (name, _, _, expected) in self.global_decls() {
+            let stored = {
+                let map = store.lock().expect("globals lock poisoned");
+                map.get(&name).cloned()
+            };
+            if let Some((value, _)) = stored {
+                if self.env.get(&name).is_some() {
+                    continue; // a captured (fresher) binding wins
+                }
+                let value = match (&expected, &value) {
+                    (Some(Type::Float), Value::Int(n)) => Value::Float(*n as f64),
+                    _ => value,
+                };
+                self.env.declare_global(&name, value, true);
+            }
+        }
+    }
+
+    /// Execute a spawned closure on this (dedicated worker)
+    /// interpreter without the environment swap `call_closure`
+    /// performs for ordinary calls, so `@global` mutations persist
+    /// in `env` for `flush_globals` to write back.
+    fn call_closure_task(
+        &mut self,
+        closure: &Closure,
+        args: Vec<Value>,
+        span: Span,
+    ) -> std::result::Result<Value, EvalError> {
+        if args.len() != closure.params.len() {
+            return Err(Error::runtime(
+                format!(
+                    "function expects {} argument(s), got {}",
+                    closure.params.len(),
+                    args.len()
+                ),
+                Some(span),
+            )
+            .into());
+        }
+        if self.depth >= self.limits.max_call_depth {
+            return Err(Error::runtime(
+                format!(
+                    "call stack overflow (more than {} nested calls)",
+                    self.limits.max_call_depth
+                ),
+                Some(span),
+            )
+            .into());
+        }
+        for (name, value, mutable) in &closure.captured {
+            self.env.declare(name, value.clone(), *mutable);
+        }
+        // Fill any `@global` the capture missed (e.g. declared in
+        // another module) from the engine store snapshot.
+        self.seed_globals_snapshot();
+        self.env.enter_frame();
+        for ((name, _), v) in closure.params.iter().zip(args) {
+            self.env.declare(name, v, true);
+        }
+        self.depth += 1;
+        self.fn_rets.push(closure.ret.clone());
+        let result = match &closure.body {
+            LambdaBody::Expr(inner) => self.eval_expr(inner),
+            LambdaBody::Block(block) => match self.exec_block(block) {
+                Ok(Flow::Return(v)) => Ok(v),
+                Ok(_) => Ok(Value::Void),
+                Err(e) => Err(e),
+            },
+        };
+        self.fn_rets.pop();
+        self.depth -= 1;
+        self.env.exit_frame();
+        match result {
+            Err(EvalError::EarlyReturn(v)) => Ok(v),
+            other => other,
+        }
+    }
+
+    /// `sleep_ms(ms)`: sleep in short slices so host cancellation
+    /// (`abort`) and the wall-clock limit interrupt promptly.
+    /// Negative values clamp to zero, like the IO host function
+    /// this replaces.
+    fn sleep_ms(
+        &self,
+        values: &[Value],
+        span: Span,
+    ) -> std::result::Result<Value, EvalError> {
+        let ms = match values.first() {
+            Some(Value::Int(n)) => *n,
+            _ => {
+                return Err(Error::runtime(
+                    "`sleep_ms` expects an int millisecond count",
+                    Some(span),
+                )
+                .into())
+            }
+        };
+        let mut remaining = std::time::Duration::from_millis(ms.max(0) as u64);
+        let slice = std::time::Duration::from_millis(10);
+        while remaining > std::time::Duration::ZERO {
+            if self.ctx.abort.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Error::runtime("cancelled by host", Some(span)).into());
+            }
+            if let Some(limit) = self.limits.max_duration {
+                if self.ctx.started.elapsed() > limit {
+                    return Err(Error::runtime(
+                        format!("time limit exceeded ({} ms)", limit.as_millis()),
+                        Some(span),
+                    )
+                    .into());
+                }
+            }
+            let step = remaining.min(slice);
+            std::thread::sleep(step);
+            remaining -= step;
+        }
+        Ok(Value::Void)
+    }
+
     fn eval_named_call(&mut self, e: &Expr, name: &str, args: &[Expr]) -> std::result::Result<Value, EvalError> {
         let mut values = Vec::with_capacity(args.len());
         for a in args {
@@ -1184,11 +1661,12 @@ impl<'a> Interpreter<'a> {
         }
 
         let overridden = SOFT_BUILTINS.contains(&name)
-            && (self.fns.contains_key(name) || self.host.get(name).is_some());
+            && (self.fn_key(name, e.span).is_some() || self.host.get(name).is_some());
 
         // A closure stored in a variable shadows functions/host fns of
         // the same name in call position (lexical binding wins).
-        if let Some(f) = self.env.get(name).cloned() {
+        let var_key = self.var_key(name, e.span);
+        if let Some(f) = self.env.get(&var_key).cloned() {
             match f {
                 Value::Function(_) => return self.call_fn_value(&f, values, e.span),
                 Value::Js(def) => return self.bind_js_call(&def, values, e.span),
@@ -1203,6 +1681,12 @@ impl<'a> Interpreter<'a> {
             }
             "map" | "filter" | "fold" | "sort_by" if !overridden => {
                 return self.eval_higher_order(name, values, e.span);
+            }
+            "spawn" if !overridden => {
+                return self.spawn_task(values, e.span);
+            }
+            "sleep_ms" if !overridden => {
+                return self.sleep_ms(&values, e.span);
             }
             "rand" if !overridden => {
                 return Ok(Value::Float(stdlib::rand_float()));
@@ -1238,8 +1722,13 @@ impl<'a> Interpreter<'a> {
                     Value::Str(text) => text,
                     other => other.to_string(),
                 };
-                self.output_bytes = self.output_bytes.saturating_add(line.len() + 1);
-                if self.output_bytes > self.limits.max_output_bytes {
+                let printed = self
+                    .ctx
+                    .output_bytes
+                    .fetch_add(line.len() + 1, std::sync::atomic::Ordering::Relaxed)
+                    + line.len()
+                    + 1;
+                if printed > self.limits.max_output_bytes {
                     return Err(Error::runtime(
                         format!(
                             "script printed more than {} bytes",
@@ -1301,19 +1790,22 @@ impl<'a> Interpreter<'a> {
             _ => {}
         }
 
-        if let Some(decl) = self.fns.get(name).copied() {
+        if let Some(decl) = self
+            .fn_key(name, e.span)
+            .and_then(|k| self.fns.get(&k).cloned())
+        {
             // Named-argument calls carry a checker-recorded binding
             // (parameter index -> source argument index); reorder the
             // source-order values into parameter order, leaving
             // unbound slots for default filling in run_fn_inner.
-            let aligned = match self.script.info.call_orders.get(&expr_key(e)) {
+            let aligned = match self.script().info.call_orders.get(&expr_key(e)) {
                 Some(order) => order
                     .iter()
                     .map(|slot| slot.map(|ai| values[ai].clone()))
                     .collect::<Vec<_>>(),
                 None => values.into_iter().map(Some).collect(),
             };
-            return self.call_user_aligned(decl, aligned, Some(e.span));
+            return self.call_user_aligned(&decl, aligned, Some(e.span));
         }
         let host: &'a HostRegistry = self.host;
         if let Some(f) = host.get(name) {
@@ -1388,7 +1880,7 @@ impl<'a> Interpreter<'a> {
             (PatKind::Wildcard, _) => true,
             (PatKind::Ident(name), v) => {
                 if self
-                    .script
+                    .script()
                     .info
                     .variant_patterns
                     .contains(&(pat.span.start, pat.span.end))
@@ -1399,8 +1891,16 @@ impl<'a> Interpreter<'a> {
                     true
                 }
             }
-            (PatKind::Variant { enum_name, variant }, Value::Enum(en, vn)) => {
-                en == enum_name && vn == variant
+            (PatKind::Variant { segments }, Value::Enum(en, vn)) => {
+                let variant = segments.last().map(|s| s.as_str()).unwrap_or("");
+                let canonical = self
+                    .script()
+                    .info
+                    .paths
+                    .get(&(pat.span.start, pat.span.end))
+                    .cloned()
+                    .unwrap_or_else(|| segments.join("::"));
+                en == &canonical && vn == variant
             }
             (PatKind::Int(a), Value::Int(b)) => a == b,
             (PatKind::Str(a), Value::Str(b)) => a == b,
@@ -1426,6 +1926,29 @@ impl<'a> Interpreter<'a> {
             values.push(self.eval_expr(a)?);
         }
         let limits = self.limits;
+        // `task.join()` waits for the worker and yields its
+        // `result<T, str>`; anything the task flushed to `@global`
+        // becomes visible here (see `refresh_globals`).
+        if name == "join" {
+            // `vec.join(sep)` shares the name: evaluate the
+            // receiver once, dispatch on what it actually is.
+            let recv = if is_place(target) {
+                self.place_ref(target)?.clone()
+            } else {
+                self.eval_expr(target)?
+            };
+            if let Value::Task(t) = recv {
+                let result = t.result();
+                t.mark_joined();
+                self.refresh_globals();
+                return Ok(Value::Result(match result {
+                    Ok(v) => Ok(Box::new(v)),
+                    Err(msg) => Err(Box::new(Value::Str(msg))),
+                }));
+            }
+            return stdlib::call_method(name, &recv, &values, e.span, &limits)
+                .map_err(EvalError::from);
+        }
         match name {
             // Methods that change the receiver (see `stdlib::mutate`).
             "push" | "pop" | "insert" | "remove" | "reverse" | "sort" | "extend" | "clear" => {
@@ -1615,7 +2138,7 @@ impl<'a> Interpreter<'a> {
     }
 
     fn call_user(&mut self, decl: &FnDecl, args: Vec<Value>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
-        self.call_user_aligned(decl, args.into_iter().map(Some).collect(), span)
+        self.call_user_aligned(&decl, args.into_iter().map(Some).collect(), span)
     }
 
     fn call_user_aligned(&mut self, decl: &FnDecl, args: Vec<Option<Value>>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
@@ -1642,11 +2165,12 @@ impl<'a> Interpreter<'a> {
     }
 
     fn run_fn(&mut self, decl: &FnDecl, args: Vec<Option<Value>>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
+        let key = own_key(self.script(), decl.name.span.file, &decl.name.name);
         let ret = self
-            .script
+            .script()
             .info
             .functions
-            .get(decl.name.name.as_str())
+            .get(&key)
             .map(|sig| sig.ret.clone());
         let pushed = ret.is_some();
         if let Some(ret) = ret {

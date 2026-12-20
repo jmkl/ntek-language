@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::ast::{Program, Stmt, StmtKind};
+use crate::ast::{ModuleInfo, Program, Stmt, StmtKind};
 use crate::check::{self, TypeInfo};
 use crate::error::{Error, ErrorKind, Result};
 use std::sync::Arc;
@@ -16,23 +16,55 @@ use crate::parser::Parser;
 use crate::types::Type;
 use crate::value::Value;
 
-/// A parsed and type-checked program, ready to execute.
+/// A parsed and type-checked program, ready to execute. The
+/// program lives behind an `Arc` so spawned worker threads can own
+/// a share of it (`Interpreter` borrows the inner data).
 #[derive(Debug)]
 pub struct Script {
+    pub(crate) inner: Arc<ScriptInner>,
+}
+
+/// The compiled program and its type information.
+#[derive(Debug)]
+pub struct ScriptInner {
     pub(crate) program: Program,
     pub(crate) info: TypeInfo,
 }
 
+impl std::ops::Deref for Script {
+    type Target = ScriptInner;
+
+    fn deref(&self) -> &ScriptInner {
+        &self.inner
+    }
+}
+
 impl Script {
+    pub(crate) fn new(program: Program, info: TypeInfo) -> Self {
+        Self {
+            inner: Arc::new(ScriptInner { program, info }),
+        }
+    }
+
     /// Whether this script defines a user function with this name — the
-    /// same table [`Interpreter`] resolves calls against. Host functions
-    /// are *not* script-defined; they live in the [`Engine`]'s registry
-    /// (see [`Engine::call_host_fn`]).
+    /// same table [`Interpreter`] resolves calls against. The name is
+    /// matched against canonical keys: bare for root-script functions,
+    /// module-qualified (`myutils::do_task`) for imported ones. Host
+    /// functions are *not* script-defined; they live in the
+    /// [`Engine`]'s registry (see [`Engine::call_host_fn`]).
     pub fn defines_fn(&self, name: &str) -> bool {
-        self.program
-            .items
-            .iter()
-            .any(|stmt| matches!(&stmt.kind, StmtKind::Fn(f) if f.name.name == name))
+        self.program.items.iter().any(|stmt| {
+            matches!(&stmt.kind, StmtKind::Fn(f)
+                if canonical_name(&self.program, stmt.span.file, &f.name.name) == name)
+        })
+    }
+}
+
+/// Canonical module-qualified key of a declaration in file `file`.
+fn canonical_name(program: &Program, file: u16, name: &str) -> String {
+    match program.modules.get(file as usize) {
+        Some(m) if !m.prefix.is_empty() => format!("{}::{name}", m.prefix),
+        _ => name.to_string(),
     }
 }
 
@@ -414,7 +446,7 @@ impl Engine {
         let (program, info, errors) = self.prepare(files, loader)?;
         match errors.into_iter().next() {
             Some(e) => Err(e),
-            None => Ok(Script { program, info }),
+            None => Ok(Script::new(program, info)),
         }
     }
 
@@ -433,8 +465,18 @@ impl Engine {
 
         let mut loaded: HashMap<String, u16> = HashMap::new();
         let mut stack: Vec<String> = Vec::new();
-        let items = self.expand_imports(program, 0, files, &mut loaded, &mut stack, "", loader)?;
-        let program = Program { items };
+        let mut modules: Vec<ModuleInfo> = vec![ModuleInfo::default()];
+        let items = self.expand_imports(
+            program,
+            0,
+            files,
+            &mut loaded,
+            &mut stack,
+            "",
+            loader,
+            &mut modules,
+        )?;
+        let program = Program { items, modules };
 
         let (info, errors) = check::check_all(&program, &self.host);
         Ok((program, info, errors))
@@ -455,9 +497,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Replace every `import` by the items of the module it names. Imported
-    /// items come first (each module once, its own imports before it), then
-    /// the importing file's items. Modules may only contain declarations.
+    /// Replace every `import` by the items of the module it names,
+    /// recording per-file module bindings as it goes: entry
+    /// `modules[file_id]` gains an alias per plain import and a
+    /// selective entry per `import a::{x};`. Imported items come
+    /// first (each module once, its own imports before it), then the
+    /// importing file's items. Modules may only contain declarations.
+    #[allow(clippy::too_many_arguments)]
     fn expand_imports(
         &self,
         program: Program,
@@ -467,9 +513,14 @@ impl Engine {
         stack: &mut Vec<String>,
         importer: &str,
         loader: Option<&(dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync)>,
+        modules: &mut Vec<ModuleInfo>,
     ) -> Result<Vec<Stmt>> {
         let mut imported: Vec<Stmt> = Vec::new();
         let mut own: Vec<Stmt> = Vec::new();
+        // Names this file declares itself, for selective-import
+        // collision errors at the import site.
+        let own_names: std::collections::HashSet<String> =
+            decl_names(&program.items).into_iter().collect();
 
         for stmt in program.items {
             let span = stmt.span;
@@ -480,54 +531,65 @@ impl Engine {
                         .map(|p| p.name.as_str())
                         .collect::<Vec<_>>()
                         .join("::");
-                    if stack.contains(&name) {
+                    let alias = path.last().map(|p| p.name.clone()).unwrap_or_default();
+                    if alias == "thread" {
                         return Err(Error::parse(
-                            format!("import cycle: {} -> {name}", stack.join(" -> ")),
+                            "`thread` is a built-in module name and cannot be imported",
                             span,
                         ));
                     }
-                    if loaded.contains_key(&name) {
-                        continue;
+                    {
+                        let info = &mut modules[file_id as usize];
+                        if info.bindings.contains_key(&alias) {
+                            return Err(Error::parse(
+                                format!("module binding `{alias}` is already imported in this file"),
+                                span,
+                            ));
+                        }
+                        info.bindings.insert(alias, name.clone());
                     }
-                    let Some(load) = loader else {
-                        return Err(Error::parse(
-                            format!(
-                                "cannot import `{name}`: no module loader is set (use Engine::compile_file or Engine::set_module_loader)"
-                            ),
-                            span,
-                        ));
-                    };
-                    let source = load(&name, importer).map_err(|msg| {
-                        Error::parse(format!("cannot import `{name}`: {msg}"), span)
-                    })?;
-                    self.check_source_len(&source).map_err(|mut e| {
-                        e.message = format!("module `{name}`: {}", e.message);
-                        e.span = Some(span);
-                        e
-                    })?;
-                    if files.len() >= MAX_MODULES {
-                        return Err(Error::parse(
-                            format!("more than {MAX_MODULES} modules imported"),
-                            span,
-                        ));
+                    let items = self.load_module(
+                        &name, importer, span, files, loaded, stack, loader, modules,
+                    )?;
+                    imported.extend(items);
+                }
+                StmtKind::ImportSelective { path, names } => {
+                    let name = path
+                        .iter()
+                        .map(|p| p.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    let (items, target_names) = self.load_module_names(
+                        &name, importer, span, files, loaded, stack, loader, modules,
+                    )?;
+                    for item in &names {
+                        if !target_names.contains(&item.name) {
+                            return Err(Error::parse(
+                                format!("module `{name}` has no item `{}`", item.name),
+                                item.span,
+                            ));
+                        }
+                        if own_names.contains(&item.name) {
+                            return Err(Error::parse(
+                                format!(
+                                    "`{}` is already declared in this file and cannot be selectively imported",
+                                    item.name
+                                ),
+                                item.span,
+                            ));
+                        }
+                        let info = &mut modules[file_id as usize];
+                        if info.selective.contains_key(&item.name)
+                            || info.bindings.contains_key(&item.name)
+                        {
+                            return Err(Error::parse(
+                                format!("`{}` is already imported in this file", item.name),
+                                item.span,
+                            ));
+                        }
+                        info.selective
+                            .insert(item.name.clone(), format!("{}::{}", name, item.name));
                     }
-
-                    let id = files.len() as u16;
-                    files.push((name.clone(), source.clone()));
-                    loaded.insert(name.clone(), id);
-
-                    let mut tokens = Lexer::new(&source).tokenize().map_err(|e| in_file(e, id))?;
-                    for token in &mut tokens {
-                        token.span = token.span.in_file(id);
-                    }
-                    let module = Parser::with_max_nesting(tokens, self.limits.max_nesting)
-                        .parse_program()
-                        .map_err(|e| in_file(e, id))?;
-
-                    stack.push(name.clone());
-                    let items =
-                        self.expand_imports(module, id, files, loaded, stack, &name, loader)?;
-                    stack.pop();
                     imported.extend(items);
                 }
                 other => {
@@ -554,14 +616,103 @@ impl Engine {
         Ok(imported)
     }
 
+    /// Load one module (once), expand its own imports, and return
+    /// its items. Already-loaded modules contribute nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn load_module(
+        &self,
+        name: &str,
+        importer: &str,
+        span: crate::span::Span,
+        files: &mut Vec<(String, String)>,
+        loaded: &mut HashMap<String, u16>,
+        stack: &mut Vec<String>,
+        loader: Option<&(dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync)>,
+        modules: &mut Vec<ModuleInfo>,
+    ) -> Result<Vec<Stmt>> {
+        Ok(self
+            .load_module_names(name, importer, span, files, loaded, stack, loader, modules)?
+            .0)
+    }
+
+    /// Like [`Engine::load_module`], also returning the module's
+    /// top-level declaration names (for selective-import checks).
+    #[allow(clippy::too_many_arguments)]
+    fn load_module_names(
+        &self,
+        name: &str,
+        importer: &str,
+        span: crate::span::Span,
+        files: &mut Vec<(String, String)>,
+        loaded: &mut HashMap<String, u16>,
+        stack: &mut Vec<String>,
+        loader: Option<&(dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync)>,
+        modules: &mut Vec<ModuleInfo>,
+    ) -> Result<(Vec<Stmt>, Vec<String>)> {
+        if stack.contains(&name.to_string()) {
+            return Err(Error::parse(
+                format!("import cycle: {} -> {name}", stack.join(" -> ")),
+                span,
+            ));
+        }
+        if loaded.contains_key(name) {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let Some(load) = loader else {
+            return Err(Error::parse(
+                format!(
+                    "cannot import `{name}`: no module loader is set (use Engine::compile_file or Engine::set_module_loader)"
+                ),
+                span,
+            ));
+        };
+        let source = load(name, importer).map_err(|msg| {
+            Error::parse(format!("cannot import `{name}`: {msg}"), span)
+        })?;
+        self.check_source_len(&source).map_err(|mut e| {
+            e.message = format!("module `{name}`: {}", e.message);
+            e.span = Some(span);
+            e
+        })?;
+        if files.len() >= MAX_MODULES {
+            return Err(Error::parse(
+                format!("more than {MAX_MODULES} modules imported"),
+                span,
+            ));
+        }
+
+        let id = files.len() as u16;
+        files.push((name.to_string(), source.clone()));
+        modules.push(ModuleInfo {
+            prefix: name.to_string(),
+            ..ModuleInfo::default()
+        });
+        loaded.insert(name.to_string(), id);
+
+        let mut tokens = Lexer::new(&source).tokenize().map_err(|e| in_file(e, id))?;
+        for token in &mut tokens {
+            token.span = token.span.in_file(id);
+        }
+        let module = Parser::with_max_nesting(tokens, self.limits.max_nesting)
+            .parse_program()
+            .map_err(|e| in_file(e, id))?;
+        let names: Vec<String> = decl_names(&module.items);
+
+        stack.push(name.to_string());
+        let items = self.expand_imports(module, id, files, loaded, stack, name, loader, modules)?;
+        stack.pop();
+        Ok((items, names))
+    }
+
     /// A cooperative cancellation token for this engine: dropping
     /// [`AbortHandle::abort`] makes running evaluations fail at their
     /// next interpreter tick with a "cancelled by host" runtime error.
     /// The flag is per-engine (shared by concurrent runs on a shared
     /// `Arc<Engine>`) and sticky until [`AbortHandle::reset`]. Checks
     /// happen at the same tick points as the step/time limits, so a
-    /// host function blocked in its own work (e.g. `sleep_ms`, `exec`)
-    /// is not interrupted mid-call.
+    /// host function blocked in its own work (e.g. `exec`) is not
+    /// interrupted mid-call. The core `sleep_ms` builtin sleeps in
+    /// short slices and *is* interrupted promptly.
     pub fn abort_handle(&self) -> AbortHandle {
         AbortHandle(self.abort.clone())
     }
@@ -577,7 +728,7 @@ impl Engine {
 
     /// Execute an already-compiled script.
     pub fn execute(&self, script: &Script) -> Result<Value> {
-        Interpreter::new(&self.host, &*self.print, script, self.limits)
+        Interpreter::new(&self.host, self.print.clone(), script.inner.clone(), self.limits)
             .with_abort(self.abort.clone())
             .with_globals(self.globals.clone())
             .run()
@@ -595,7 +746,7 @@ impl Engine {
     /// store instead of their initializers (see
     /// [`Engine::globals_handle`]).
     pub fn call_fn(&self, script: &Script, name: &str, args: Vec<Value>) -> Result<Value> {
-        Interpreter::new(&self.host, &*self.print, script, self.limits)
+        Interpreter::new(&self.host, self.print.clone(), script.inner.clone(), self.limits)
             .with_abort(self.abort.clone())
             .with_globals(self.globals.clone())
             .call_fn(name, args)
@@ -645,6 +796,28 @@ impl GlobalsHandle {
             .remove(name)
             .is_some()
     }
+}
+
+
+/// Bare top-level declaration names of a parsed file (`fn`, `json`,
+/// `enum`, `let`/`const`/`@global` patterns, `@js`).
+fn decl_names(items: &[Stmt]) -> Vec<String> {
+    let mut out = Vec::new();
+    for stmt in items {
+        match &stmt.kind {
+            StmtKind::Fn(f) => out.push(f.name.name.clone()),
+            StmtKind::Object(o) => out.push(o.name.name.clone()),
+            StmtKind::Enum(e) => out.push(e.name.name.clone()),
+            StmtKind::Js(j) => out.push(j.name.name.clone()),
+            StmtKind::Var(v) => {
+                for n in v.names() {
+                    out.push(n.name.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn in_file(mut error: Error, file: u16) -> Error {

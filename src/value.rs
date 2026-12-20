@@ -35,6 +35,11 @@ pub enum Value {
     Enum(String, String),
     /// A lambda closure: code plus the bindings it captured by value.
     Function(Arc<Closure>),
+    /// Handle to a spawned thread (`spawn` / `thread::spawn`): the
+    /// shared completion slot a worker fills in exactly once.
+    /// Cloning the value shares the slot; `join()` may be called on
+    /// any clone and always yields the same result.
+    Task(Arc<TaskInner>),
     /// An opaque host-defined value (see `Engine::register_host_type`).
     Host(HostValue),
     /// JavaScript code from an `@js` declaration: the definition
@@ -46,6 +51,72 @@ pub enum Value {
     /// the embedding host decides when (or whether) to run the call; the
     /// name resolves host-side against script-defined and host functions.
     Deferred { name: String, args: Vec<Value> },
+}
+
+/// Shared completion slot behind a `Value::Task`: written once by
+/// the worker thread, read (and waited on) by `join()` or by the
+/// interpreter's implicit join at the end of a run.
+pub struct TaskInner {
+    /// Element type `T` of the `task<T>` this handle was created
+    /// with (the spawned closure's return type).
+    pub elem: Type,
+    /// Source span of the `spawn` call, for reporting an unjoined
+    /// task's failure at the end of a run.
+    pub spawn_span: crate::span::Span,
+    slot: std::sync::Mutex<Option<std::result::Result<Value, String>>>,
+    ready: std::sync::Condvar,
+    /// Set when any handle clone has been `join()`ed: the implicit
+    /// join at the end of a run must not re-report this task.
+    joined: std::sync::atomic::AtomicBool,
+}
+
+impl TaskInner {
+    pub fn new(elem: Type, spawn_span: crate::span::Span) -> Self {
+        Self {
+            elem,
+            spawn_span,
+            slot: std::sync::Mutex::new(None),
+            ready: std::sync::Condvar::new(),
+            joined: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Record that this task has been joined through some handle.
+    pub fn mark_joined(&self) {
+        self.joined.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether this task has been joined through some handle.
+    pub fn is_joined(&self) -> bool {
+        self.joined.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Publish the worker's outcome. Called exactly once per task.
+    pub fn complete(&self, result: std::result::Result<Value, String>) {
+        *self.slot.lock().expect("task slot poisoned") = Some(result);
+        self.ready.notify_all();
+    }
+
+    /// Wait for completion and clone the outcome (`Err` carries the
+    /// worker's error message, matching `join()`'s `result<T, str>`).
+    pub fn result(&self) -> std::result::Result<Value, String> {
+        let mut slot = self.slot.lock().expect("task slot poisoned");
+        loop {
+            if let Some(r) = &*slot {
+                return r.clone();
+            }
+            slot = self
+                .ready
+                .wait(slot)
+                .expect("task slot poisoned while waiting");
+        }
+    }
+}
+
+impl fmt::Debug for TaskInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<task<{}>>", self.elem)
+    }
 }
 
 /// A JavaScript snippet produced by an `@js` declaration. Calling the
@@ -140,6 +211,7 @@ impl PartialEq for Value {
             (Value::Type(a), Value::Type(b)) => a == b,
             (Value::Enum(an, av), Value::Enum(bn, bv)) => an == bn && av == bv,
             (Value::Function(a), Value::Function(b)) => a == b,
+            (Value::Task(a), Value::Task(b)) => Arc::ptr_eq(a, b),
             (Value::Host(a), Value::Host(b)) => a == b,
             (Value::Js(a), Value::Js(b)) => a == b,
             (Value::Deferred { name: an, args: aa }, Value::Deferred { name: bn, args: ba }) => {
@@ -256,6 +328,7 @@ impl Value {
                 c.params.iter().map(|(_, t)| t.clone()).collect(),
                 Box::new(c.ret.clone()),
             ),
+            Value::Task(t) => Type::Task(Box::new(t.elem.clone())),
             Value::Host(h) => Type::Host(h.type_name.clone()),
             Value::Js(_) => Type::Js,
             // A deferred call is inert document data, like a json object.
@@ -355,6 +428,7 @@ impl fmt::Display for Value {
             Value::Type(t) => write!(f, "{t}"),
             Value::Enum(_, variant) => f.write_str(variant),
             Value::Function(_) => f.write_str("<fn>"),
+            Value::Task(t) => write!(f, "<task<{}>>", t.elem),
             Value::Host(h) => write!(f, "<{}>", h.type_name()),
             Value::Js(v) => match v.render() {
                 Ok(text) => f.write_str(&text),

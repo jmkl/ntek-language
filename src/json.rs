@@ -832,7 +832,7 @@ fn write_value(v: &Value, out: &mut String, depth: usize, layout: Layout) -> Res
             out.push('}');
         }
         Value::Option(Some(inner)) => write_value(inner, out, depth + 1, layout)?,
-        Value::Void | Value::Result(_) | Value::Type(_) | Value::Function(_) => {
+        Value::Void | Value::Result(_) | Value::Type(_) | Value::Function(_) | Value::Task(_) => {
             return Err(Error::runtime(
                 format!("a `{}` value cannot be written as JSON", v.type_of()),
                 None,
@@ -1006,6 +1006,7 @@ fn decode_at(
         | Type::Void
         | Type::Descriptor
         | Type::Function(..)
+        | Type::Task(..)
         | Type::Host(..)
         | Type::Js => {
             Err(format!("{path}: cannot decode into `{ty}`"))

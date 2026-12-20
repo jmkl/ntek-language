@@ -1712,7 +1712,7 @@ impl DefSearch<'_> {
                     doc,
                 );
             }
-            StmtKind::Object(_) | StmtKind::Enum(_) | StmtKind::Import(_) => {}
+            StmtKind::Object(_) | StmtKind::Enum(_) | StmtKind::Import(_) | StmtKind::ImportSelective { .. } => {}
         }
     }
 

@@ -99,7 +99,14 @@ pub const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
     ("read_line", "`read_line(): option<str>` one line or `none` at EOF (IO host fn)."),
     ("eprint", "`eprint(text)` write text plus a newline to stderr (IO host fn)."),
     ("now_ms", "`now_ms(): int` epoch milliseconds (IO host fn)."),
-    ("sleep_ms", "`sleep_ms(ms)` (IO host fn)."),
+    (
+        "spawn",
+        "`spawn(|| f(x)): task<T>` runs the closure on a new thread (or `thread::spawn`). `task.join(): result<T, str>` waits for it. Captures are by value; spawned tasks are joined implicitly at the end of the run.",
+    ),
+    (
+        "sleep_ms",
+        "`sleep_ms(ms: int)` sleeps for `ms` milliseconds (or `thread::sleep_ms(ms)`). Interruptible by host abort and the run's time limit; negative values sleep zero times.",
+    ),
     ("exec", "`exec(argv): result<str, str>` run a program, capturing stdout (IO host fn, opt-in)."),
     ("exit", "`exit(code)` terminates the process (IO host fn, opt-in)."),
 ];
@@ -148,7 +155,7 @@ pub const METHODS: &[(&str, &str)] = &[
         "slice",
         "`slice(start: int, end: int)` a sub-vec or substring; indexes are clamped.",
     ),
-    ("join", "`join(sep: str): str` joins the items of a vec."),
+    ("join", "`join(sep: str): str` joins the items of a vec; `task.join(): result<T, str>` waits for a spawned thread."),
     (
         "keys",
         "`keys(): vec<str>` the keys of a json object (sorted).",

@@ -1,7 +1,8 @@
 # Language Specification
 
 **Status:** Current — describes the language as implemented\
-**Version:** 0.2 (revised; type annotations are optional, see Section 3.3)
+**Version:** 0.3 (qualified module namespaces, Section 12; spawned
+threads and `task<T>`, Section 11.6)
 
 This specification defines a small, statically typed, Rust-inspired
 scripting language designed for embedding in Rust applications and built
@@ -31,7 +32,7 @@ Boolean type `bool`
 Collections `vec<T>`, dynamic `json` arrays/objects
 Object types Named schemas using `json`, plus the dynamic `json` type
 Enums `enum` declarations, matched with `match`
-Modules `import a::b;` loads `a/b.ntek` into a shared namespace
+Modules `import a::b;` loads `a/b.ntek` as module `b`, accessed qualified (`b::f()`); `import a::{x};` selectively imports items
 Functions `fn`, with optional default arguments
 Blocks `{ ... }`
 Statement terminator `;`
@@ -992,6 +993,51 @@ Section 15); later declarations win name collisions. Hosts generate
 that array from their actual registry (`Engine::host_signatures`); the
 `ntek` CLI prints its IO declarations via `ntek dump-hosts`.
 
+### 11.6 Threads: `spawn`, `task<T>`, and `sleep_ms`
+
+`spawn(closure)` and `thread::spawn(closure)` run a zero-argument
+closure on a new thread and return a `task<T>`, where `T` is the
+closure's return type. `task.join()` waits for the thread and
+returns `result<T, str>`: `ok(v)` on success, `err(message)` when
+the task raised a runtime error. Joining is idempotent — every
+clone of a handle yields the same result. Spawn all tasks first,
+then join them, for parallelism; results are deterministic because
+each is read through its own handle.
+
+Tasks are structured: threads never outlive their run. A task that
+is never joined is joined implicitly when the run — or the owning
+task — finishes; if such a task failed, the run fails with a
+runtime error naming the spawn site. The number of concurrently
+running tasks is capped by `Limits::max_threads`; spawning beyond
+the cap is a runtime error. All tasks share the run's step, time,
+and output budgets (Section 14.1), and host cancellation stops
+them at their next tick like any evaluation.
+
+Closures capture by value (Section 10.6), so a task shares no
+mutable script data with its parent: mutations inside the task do
+not leak back. The one shared mutable state is the `@global`
+store: a task starts from a snapshot (its captures, then the
+store), and flushes its `@global` values to the store when it
+finishes; `join()` refreshes the parent's bindings from the store,
+in join order. Concurrent writes to the same `@global` from
+sibling tasks are a last-finisher-wins race the programmer avoids
+by joining in order.
+
+With no expected function type, a block lambda's return type is
+inferred from its first direct `return expr;` when that
+type-checks against the parameters alone, falling back to `json`;
+expression lambdas infer from their body as before.
+
+`sleep_ms(ms)` (also `thread::sleep_ms(ms)`) sleeps for `ms`
+milliseconds on the current thread; negative values sleep zero
+times. It sleeps in short slices, so host cancellation and the
+wall-clock limit interrupt it promptly, raising the same errors
+as a step tick. `spawn` and `sleep_ms` are soft built-ins
+(Section 11.3): a user or host function of the same bare name
+shadows the flat spelling, never the `thread::` spelling.
+`thread` is a built-in module name and MUST NOT be imported or
+declared by user code.
+
 ## 12. Scope and name resolution
 
 - Variables declared inside a block are scoped to that block.
@@ -1013,13 +1059,30 @@ or `~/.config/ntek` elsewhere; `$NTEK_MODULE_DIR` overrides the
 location) — so a personal library (`import fancylib;`) is importable
 from any script. Host-provided loaders (an embedding app's own module
 resolution, e.g. QuickRestore's) are unaffected by the global directory.
-Imports merge into the one shared namespace (there are no qualified
-calls). An imported file MAY contain only `import`, `fn`, `json`,
-`enum`, `let`,
-and `const` declarations. Everything a module declares joins one
-shared namespace; each file is loaded once, and declaring the same
-name twice is an error reported at the second declaration. Errors
-inside a module are reported with that module's name and location.
+Each imported file is a module with its own namespace.
+`import myutils;` binds the module name `myutils` in the importing
+file; its items are accessed qualified: `myutils::do_task()`,
+`myutils::BASE`, `myutils::Point` (as a type), `myutils::Op::Add`
+(enum variant). `import util::strings;` loads `util/strings.ntek`
+and binds the last segment, `strings`. A selective import
+`import myutils::{do_task, other};` brings just those items into
+the importing file's unqualified scope (the braces distinguish an
+item from the file path `myutils::do_task`, which would load
+`myutils/do_task.ntek`).
+
+Inside a module file, its own declarations are referenced
+unqualified, and its imports follow the same rules — they are not
+re-exported to the importer (no transitive visibility). Two
+modules may declare the same name; only collisions *within* one
+file are errors: a duplicate module binding, a selective name
+that collides with the file's own declarations or an earlier
+import, or two declarations of one name in one module. Built-in
+and host functions live in the unqualified (prelude) scope of
+every file; the built-in `thread` module (Section 11.6) needs no
+import. An imported file MAY contain only `import`, `fn`, `json`,
+`enum`, `let`, `const`, and `@js` declarations; each file is
+loaded once. Errors inside a module are reported with that
+module's name and location.
 
 ## 13. Static type checking
 
@@ -1038,7 +1101,8 @@ The interpreter MUST validate:
 - `print`/`format` placeholder counts and embedded paths.
 - `match` exhaustiveness and arm type compatibility.
 - Enum variants, and the `<Type>` argument of `decode`/`deserialize`.
-- Imports, and duplicate declarations across modules.
+- Imports, qualified paths (`mod::item`, `mod::Enum::Variant`,
+  qualified type names), and duplicate declarations within a module.
 
 Type errors MUST be reported before program execution begins; nothing
 runs if type checking fails. Compilation reports the first error
@@ -1175,7 +1239,8 @@ field_decl       = identifier ":" type ;
 enum_decl        = "enum" identifier "{"
                    [ identifier { "," identifier } [ "," ] ] "}" ;
 
-import_stmt      = "import" identifier { "::" identifier } ";" ;
+import_stmt      = "import" identifier { "::" identifier }
+                     [ "::" "{" identifier { "," identifier } "}" ] ";" ;
 
 function_decl    = "fn" identifier "(" [ parameters ] ")"
                    [ ":" type ] block ;
@@ -1187,13 +1252,14 @@ parameter        = identifier ":" type [ "=" expression ] ;
 type             = primitive_type
                  | generic_type
                  | function_type
-                 | identifier ;
+                 | identifier { "::" identifier } ;
 
 primitive_type   = "int" | "float" | "bool" | "str"
                  | "json" | "void" ;
 
 generic_type     = "vec" "<" type ">"
                  | "option" "<" type ">"
+                 | "task" "<" type ">"
                  | "result" "<" type "," type ">" ;
 
 function_type    = "fn" "(" [ type { "," type } ] ")" "->" type ;
@@ -1226,7 +1292,7 @@ pattern          = pattern_alt { "|" pattern_alt } ;
 
 pattern_alt      = identifier
                  | "_"
-                 | identifier "::" identifier
+                 | identifier { "::" identifier }
                  | integer_literal
                  | "-" integer_literal
                  | string_literal
@@ -1295,7 +1361,7 @@ primary          = integer_literal
                  | boolean_literal
                  | "null"
                  | identifier
-                 | identifier "::" identifier
+                 | identifier { "::" identifier }
                  | "(" expression ")"
                  | array_literal
                  | object_literal
@@ -1359,7 +1425,8 @@ satisfy these requirements:
     trailing default arguments.
 8.  Support `if`/`else if`/`else`, `if let`, `while`, range- and
     collection-based `for`, and `match` as a statement and expression.
-9.  Support `import` modules with a single shared namespace.
+9.  Support `import` modules with per-file namespaces and
+    qualified access (Section 12).
 10. Support `print`/`format` with `{}`/`{name}` placeholders checked at
     compile time (`%` is not a placeholder), plus the standard library
     methods and JSON functions named in Sections 5, 6, 8, and 11.
@@ -1380,8 +1447,9 @@ The following features are not part of the language:
 - Interfaces and traits.
 - Nested named function declarations (`fn`/`json`/`enum` are
   top-level only; lambdas are expressions, Section 10.6).
-- Async/await and concurrency.
+- Async/await (structured threads are in scope, Section 11.6).
 - Generators and coroutines.
+- Channels and other shared-memory primitives between tasks.
 - Named function arguments.
 - Variadic function parameters.
 - Interpolation inside plain `"..."`/`'...'` strings (backtick

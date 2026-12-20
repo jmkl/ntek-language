@@ -3,6 +3,6 @@
 
 import another;
 
-let who = Person::Ann;
-print(greet(who));
-print("{}", answer());
+let who = another::Person::Ann;
+print(another::greet(who));
+print("{}", another::answer());

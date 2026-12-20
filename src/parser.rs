@@ -70,7 +70,10 @@ impl Parser {
         while !self.at_end() {
             items.push(self.parse_stmt()?);
         }
-        Ok(Program { items })
+        Ok(Program {
+            items,
+            modules: vec![ModuleInfo::default()],
+        })
     }
 
     // ====================================================================
@@ -411,12 +414,34 @@ impl Parser {
         Ok(EnumDecl { name, variants })
     }
 
-    /// `import a;` or `import a::b::c;`
+    /// `import a;`, `import a::b::c;`, or a selective
+    /// `import a::{x, y};` (the braces disambiguate the last
+    /// segment from a file path: `a::b` names file `a/b.ntek`,
+    /// `a::{b}` names item `b` of module `a`).
     fn parse_import(&mut self) -> Result<StmtKind> {
         self.advance(); // import
         let mut path = vec![self.expect_ident()?];
-        while self.eat(&TokenKind::ColonColon) {
+        while self.check(&TokenKind::ColonColon) && *self.kind_at(1) != TokenKind::LBrace {
+            self.advance();
             path.push(self.expect_ident()?);
+        }
+        if self.eat(&TokenKind::ColonColon) {
+            self.expect(&TokenKind::LBrace)?;
+            let mut names = Vec::new();
+            if !self.check(&TokenKind::RBrace) {
+                loop {
+                    names.push(self.expect_ident()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    if self.check(&TokenKind::RBrace) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+            self.expect(&TokenKind::Semi)?;
+            return Ok(StmtKind::ImportSelective { path, names });
         }
         self.expect(&TokenKind::Semi)?;
         Ok(StmtKind::Import(path))
@@ -538,12 +563,11 @@ impl Parser {
                 if name == "_" {
                     PatKind::Wildcard
                 } else if self.check(&TokenKind::ColonColon) {
-                    self.advance();
-                    let variant = self.expect_ident()?;
-                    PatKind::Variant {
-                        enum_name: name,
-                        variant: variant.name,
+                    let mut segments = vec![name];
+                    while self.eat(&TokenKind::ColonColon) {
+                        segments.push(self.expect_ident()?.name);
                     }
+                    PatKind::Variant { segments }
                 } else if self.check(&TokenKind::LParen)
                     && matches!(name.as_str(), "some" | "ok" | "err")
                 {
@@ -759,14 +783,14 @@ impl Parser {
 
         let name = self.expect_ident()?;
         match name.name.as_str() {
-            "vec" | "option" => {
+            "vec" | "option" | "task" => {
                 self.expect(&TokenKind::Lt)?;
                 let inner = Box::new(self.parse_type()?);
                 let close = self.expect_gt()?;
-                let kind = if name.name == "vec" {
-                    TypeExprKind::Vec(inner)
-                } else {
-                    TypeExprKind::Option(inner)
+                let kind = match name.name.as_str() {
+                    "vec" => TypeExprKind::Vec(inner),
+                    "task" => TypeExprKind::Task(inner),
+                    _ => TypeExprKind::Option(inner),
                 };
                 Ok(TypeExpr {
                     kind,
@@ -807,10 +831,23 @@ impl Parser {
                     span: start.to(close.span),
                 })
             }
-            _ => Ok(TypeExpr {
-                kind: TypeExprKind::Named(name.name.clone()),
-                span: name.span,
-            }),
+            _ => {
+                // Qualified type names: `mod::Point` (joined into one
+                // string; the checker resolves it against the
+                // referencing file's module bindings).
+                let mut joined = name.name.clone();
+                let mut end = name.span;
+                while self.eat(&TokenKind::ColonColon) {
+                    let seg = self.expect_ident()?;
+                    joined.push_str("::");
+                    joined.push_str(&seg.name);
+                    end = seg.span;
+                }
+                Ok(TypeExpr {
+                    kind: TypeExprKind::Named(joined),
+                    span: name.span.to(end),
+                })
+            }
         }
     }
 
@@ -1152,16 +1189,17 @@ impl Parser {
                 }
                 self.advance();
                 if self.check(&TokenKind::ColonColon) {
-                    // `Enum::Variant`
-                    self.advance();
-                    let variant = self.expect_ident()?;
-                    let enum_name = Ident {
+                    // `Enum::Variant`, `mod::item`, `mod::Enum::Variant`
+                    let mut segments = vec![Ident {
                         name,
                         span: tok.span,
-                    };
-                    let span = tok.span.to(variant.span);
+                    }];
+                    while self.eat(&TokenKind::ColonColon) {
+                        segments.push(self.expect_ident()?);
+                    }
+                    let span = tok.span.to(segments.last().unwrap().span);
                     return Ok(Expr {
-                        kind: ExprKind::Path { enum_name, variant },
+                        kind: ExprKind::Path { segments },
                         span,
                     });
                 }
@@ -1231,7 +1269,25 @@ impl Parser {
     /// span on the label itself).
     fn parse_defer(&mut self) -> Result<Expr> {
         let start = self.advance().span; // `defer`
-        let name = self.expect_ident()?;
+        let first = self.expect_ident()?;
+        let name = if self.check(&TokenKind::ColonColon) {
+            // Qualified callee: `defer mod::f(args)` — joined into
+            // one name string the checker resolves like a path call.
+            let mut joined = first.name.clone();
+            let mut end = first.span;
+            while self.eat(&TokenKind::ColonColon) {
+                let seg = self.expect_ident()?;
+                joined.push_str("::");
+                joined.push_str(&seg.name);
+                end = seg.span;
+            }
+            Ident {
+                name: joined,
+                span: first.span.to(end),
+            }
+        } else {
+            first
+        };
         self.expect(&TokenKind::LParen)?;
         let mut args = Vec::new();
         if !self.check(&TokenKind::RParen) {
@@ -1941,7 +1997,9 @@ fn remap_type_spans(te: &mut TypeExpr, base: Span) {
     te.span = remap_span(te.span, base);
     match &mut te.kind {
         TypeExprKind::Named(_) => {}
-        TypeExprKind::Vec(t) | TypeExprKind::Option(t) => remap_type_spans(t, base),
+        TypeExprKind::Vec(t) | TypeExprKind::Option(t) | TypeExprKind::Task(t) => {
+            remap_type_spans(t, base)
+        }
         TypeExprKind::Result(a, b) => {
             remap_type_spans(a, base);
             remap_type_spans(b, base);
