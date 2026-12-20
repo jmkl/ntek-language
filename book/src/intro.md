@@ -14,7 +14,7 @@ print("Hello, ntek!");
 ```
 
 That prints `Hello, ntek!` to the screen. Comments start with `//`
-and every statement ends with `;`.
+(or wrap between `/*` and `*/`) and every statement ends with `;`.
 
 There are only a few basic types: `int`, `float`, `bool` (true/false),
 `str` (text), `void` (nothing), `vec<...>` (a list), `option<...>`

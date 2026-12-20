@@ -33,7 +33,7 @@ print("{}", n);
 Prints `3`.
 
 `for` loops over a range — `0..10` stops before 10, `0..=10`
-includes 10 — or over a list, item by item (or index + item):
+includes 10:
 
 ```ntek
 let total: int = 0;
@@ -47,10 +47,47 @@ print("{}", total);
 
 Prints `10`.
 
-## match: picking one of several shapes
+It also walks collections:
 
-`match` checks a value against several patterns and picks the arm
-that fits. Used as an expression, every arm is a value:
+```ntek
+let items = ["a", "b"];
+for x in items { print(x); }         // each item
+for i, x in items { print("{} {}", i, x); }   // index + item
+let d: json = { a: 1, b: 2 };
+for k, v in d { print("{}={}", k, v); }       // key + value
+```
+
+A collection is captured as a snapshot when the loop starts:
+changing the vector inside the body does not change what the loop
+visits. Loop variables are immutable and scoped to the body.
+
+## if let: when a value might be missing
+
+`if let` runs a block when a value matches a pattern, with the
+pattern's names bound. It works with `some`, `ok`, `err` and `none`,
+and may have an `else`:
+
+```ntek
+let maybe: option<int> = "42".to_int();
+
+if let some(v) = maybe {
+    print("got {}", v);
+}
+
+if let err(e) = risky() {
+    print("failed: {e}");
+} else {
+    print("fine");
+}
+```
+
+Prints `got 42`. (`"42".to_int()` gives `some(42)` because the text
+really is a number; `"abc".to_int()` would give `none`.)
+
+## match
+
+`match` picks the first arm whose pattern fits, and as an expression
+every arm is a value:
 
 ```ntek
 let n: int = 2;
@@ -64,21 +101,6 @@ let word: str = match n {
 print(word);
 ```
 
-Prints `two`. The `_` arm catches everything else.
-
-## if let: when a value might be missing
-
-Some functions return `option<...>` — either `some(value)` or
-`none`. `if let some(x) = ...` runs the block only when there is a
-value, with `x` bound to it:
-
-```ntek
-let maybe: option<int> = "42".to_int();
-
-if let some(v) = maybe {
-    print("got {}", v);
-}
-```
-
-Prints `got 42`. (`"42".to_int()` gives `some(42)` because the text
-really is a number; `"abc".to_int()` would give `none`.)
+Prints `two`. The `_` arm catches everything else. See Match and
+patterns for the full pattern grammar, exhaustiveness and matching
+enums, options and results.

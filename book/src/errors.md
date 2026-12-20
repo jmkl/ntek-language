@@ -34,8 +34,10 @@ Prints `failed: cannot divide by zero`.
 
 When a function returns a `result` (or `option`), `expr?` unwraps
 it: on success you get the inner value; on `err`/`none` the whole
-function returns that error right away. It saves writing `match`
-for the common case:
+function returns that error right away. It only works inside a
+function whose return type is `result<...>` or `option<...>` (not
+at the top level of a script). It saves writing `match` for the
+common case:
 
 ```ntek
 fn safe_div(a: int, b: int): result<int, str> {

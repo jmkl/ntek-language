@@ -14,7 +14,7 @@ print("{p.name} is {p.age}");
 Prints `Ada is 36`.
 
 Bigger shapes can use smaller shapes, and a field can be optional
-with `option<...>` (give `none` when there is no value).
+with `option<...>`:
 
 ```ntek
 json Address = { city: str, zip: option<str> };
@@ -24,6 +24,9 @@ let p: Person = { name: "Ada", home: { city: "Paris", zip: null } };
 
 print("{p.name} lives in {p.home.city}");
 ```
+
+`null` is accepted wherever an `option<T>` is expected (it means
+`none`), and a plain value is accepted as `some`.
 
 A plain `json` value is flexible data with no fixed shape — handy
 for data coming from outside (files, network, other programs):
@@ -37,6 +40,39 @@ fn show(): result<str, str> {
 print(show());
 ```
 
-To turn json text into a typed shape, use
-`decode<YourShape>(value)` or `deserialize<YourShape>(text)`; both
-give a `result` (see Errors).
+A dynamic object gains fields by assignment (`d.email = "...";`, or
+`d["email"]`), and nested assignment works when the parents exist.
+
+## json methods
+
+| Method | Gives |
+| --- | --- |
+| `len()` | keys of an object / items of an array |
+| `keys()` / `values()` | `vec<str>` / `vec<json>` |
+| `has(k)` | `bool` |
+| `get(k)` / `get(i)` | `option<json>` (never errors) |
+| `remove(k)` | `option<json>` (the removed value) |
+| `push(v)` | append to an array |
+| `is_null()` | `bool` |
+| `as_int()` `as_float()` `as_str()` `as_bool()` `as_vec()` | `option<...>` typed reads |
+
+Reading a missing key with `d.k` / `d["k"]` is a runtime error; use
+`has` / `get` for keys that may be absent.
+
+## Text ↔ values
+
+- `serialize(v)` → compact JSON `str`; `serialize_pretty(v)` →
+  indented.
+- `json_parse(text)` → `result<json, str>`.
+- `decode<YourShape>(value)` and `deserialize<YourShape>(text)` turn
+  json into a typed shape; both give a `result` that explains exactly
+  where decoding failed (`$.address: missing field 'city'`).
+
+```ntek
+json User = { name: str, age: int };
+let u: User = { name: "Ann", age: 30 };
+let text: str = serialize(u);
+if let ok(back) = deserialize<User>(text) {
+    print("{} is {}", back.name, back.age);
+}
+```

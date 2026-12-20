@@ -16,9 +16,38 @@ print("len={} first={} third={}", nums.len(), nums[0], nums[2]);
 Prints `len=4 first=1 third=3`. Reading past the end is an error,
 not a silent surprise.
 
-Handy list methods: `push(x)` (add at the end), `pop()` (take the
-last one off), `insert(i, x)`, `remove(i)`, `extend(other)`,
-`reverse()`, `sort()`, `clear()`, `len()`, `is_empty()`,
-`contains(x)`, `index_of(x)`, `first()`, `last()`, `get(i)`
-(the safe reader — gives "nothing" instead of erroring when the
-index is out of range; see Errors).
+## Changing a vector
+
+These need a `let` variable (not a `const`):
+
+| Method | Does |
+| --- | --- |
+| `push(x)` | add at the end |
+| `pop()` | take the last one off → `option<T>` |
+| `insert(i, x)` | put `x` before position `i` |
+| `remove(i)` | delete and return position `i` |
+| `extend(other)` | append every item of another vector |
+| `reverse()` | flip the order |
+| `sort()` | sort int, float or str items |
+| `clear()` | remove everything |
+
+## Reading a vector
+
+| Method | Gives |
+| --- | --- |
+| `len()` / `is_empty()` | `int` / `bool` |
+| `contains(x)` / `index_of(x)` | `bool` / `option<int>` |
+| `first()` / `last()` / `get(i)` | `option<T>` (safe, never errors) |
+| `slice(start, end)` | a sub-vector, indexes clamped |
+
+## List helpers
+
+`map(v, f)`, `filter(v, f)`, `fold(v, start, f)` and `sort_by(v, f)`
+take a small function; they also work as methods:
+`v.map(f).filter(g)` (see Closures).
+
+```ntek
+let words = ["bb", "a", "ccc"];
+print(words.sort_by(|w| w.len()).join("-"));   // a-bb-ccc
+print([1, 2, 3].join(", "));                    // 1, 2, 3
+```

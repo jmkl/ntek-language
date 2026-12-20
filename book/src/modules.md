@@ -84,5 +84,6 @@ fn greet(name: str): str {
 Apps that embed ntek with their own loader, like QuickRestore, are
 not affected by the global folder.)
 
-In the editor, go-to-definition jumps straight to the file that
-defines a name, qualified or not.
+In the editor, go-to-definition jumps to the file that defines an
+imported name (member completion after `mod::` is still on the
+way).

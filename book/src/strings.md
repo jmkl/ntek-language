@@ -13,30 +13,32 @@ print("len={} upper={}", msg.len(), "hi".to_upper());
 
 Prints `Hello world` and `len=11 upper=HI`.
 
+Lengths and indexes count characters, not bytes.
+
 Useful string methods: `len`, `is_empty`, `to_upper`, `to_lower`,
-`trim` (cut spaces at the edges), `contains`, `starts_with`,
-`ends_with`, `find` (where a piece starts, or "nothing"),
-`replace`, `split`, `chars`, `slice`, `repeat`, `to_int`,
-`to_float`.
+`trim` (cut spaces at the edges), `trim_start`, `trim_end`,
+`contains`, `starts_with`, `ends_with`, `find` (where a piece starts,
+or “nothing”), `replace`, `split`, `chars`, `slice`, `repeat`,
+`to_int`, `to_float`.
 
-## Filling in values with backticks
+`slice(start, end)` clamps its indexes instead of erroring, and
+`to_int()` / `to_float()` give an `option` because the text may not
+be a number.
 
-Put expressions inside `${...}` in a backtick string and ntek drops
-their values in:
+## Filling in values
+
+Backtick templates and `print`/`format` placeholders are described in
+Formatting text:
 
 ```ntek
 let n: int = 3;
-let s: str = `n is ${n}, double is ${n * 2}`;
-
-print(s);
+print(`n is ${n}, double is ${n * 2}`);
 ```
-
-Prints `n is 3, double is 6`.
 
 ## Simple pattern matching
 
 These are not regular expressions — just small Lua-style patterns.
-`%d` is a digit, `+` after something means "one or more", `(...)`
+`%d` is a digit, `+` after something means “one or more”, `(...)`
 grabs a piece. The four helpers are:
 
 - `find_pat(p)` — where the first match starts (or nothing)
@@ -53,3 +55,6 @@ print("has digits: {}", date.matches("%d"));
 ```
 
 Prints `year=2026 month=12 day=16` and `has digits: true`.
+
+Pattern matching is step-capped, so a hostile pattern cannot hang the
+interpreter.
