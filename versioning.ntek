@@ -1,4 +1,4 @@
-const FILE = "TEST.toml";
+const FILE = "Cargo.toml";
 
 fn replace_first(text: str, pat: str, replacement: str): option<str> {
   let i = text.find_pat(pat)?;
