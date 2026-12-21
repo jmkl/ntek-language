@@ -1684,7 +1684,7 @@ impl DefSearch<'_> {
                 self.visit_arms(arms);
             }
             StmtKind::Block(b) => self.visit_block(b),
-            StmtKind::Expr(e) => self.visit_expr(e),
+            StmtKind::Expr(e) | StmtKind::TailExpr(e) => self.visit_expr(e),
             StmtKind::Js(j) => {
                 let detail = format!("@js {}(..)", j.name.name);
                 let doc = doc_comment_before(self.text, stmt.span.start);

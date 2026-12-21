@@ -500,7 +500,9 @@ not panics.
   `for x in vec_or_json_array`, `for i, x in vec` (index, element) and
   `for key, value in json_object`. Collections are iterated as a snapshot.
 - Functions with typed parameters, default arguments (evaluated at call time),
-  forward references, recursion (depth limit 128), return-path checking.
+  forward references, recursion (depth limit 128), return-path checking,
+  and implicit returns (a body's last expression, including a final
+  `if`/`match`, is the return value).
 - `json Name = {..};` schemas, object literals checked against them, dynamic
   `json` objects (new fields may be added by assignment).
 - `vec<T>` with indexing, `push`, `len`; `option<T>` / `result<T, E>` values

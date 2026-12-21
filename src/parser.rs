@@ -127,8 +127,16 @@ impl Parser {
             TokenKind::LBrace => StmtKind::Block(self.parse_block()?),
             _ => {
                 let expr = self.parse_expr()?;
-                self.expect(&TokenKind::Semi)?;
-                StmtKind::Expr(expr)
+                if self.eat(&TokenKind::Semi) {
+                    StmtKind::Expr(expr)
+                } else if self.check(&TokenKind::RBrace) {
+                    // Last expression of a block without `;`: its
+                    // value is the block's value (implicit return).
+                    StmtKind::TailExpr(expr)
+                } else {
+                    self.expect(&TokenKind::Semi)?;
+                    StmtKind::Expr(expr)
+                }
             }
         };
         Ok(Stmt {

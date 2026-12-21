@@ -33,6 +33,10 @@ use crate::value::{Closure, JsValue, Object, TaskInner, Value};
 #[derive(Debug)]
 pub enum Flow {
     Normal,
+    /// A block produced a value (its last expression, written without
+    /// `;`). It becomes the enclosing function's return value when the
+    /// block is the function body, and is discarded otherwise.
+    Value(Value),
     Return(Value),
     Break,
     Continue,
@@ -737,6 +741,9 @@ impl<'a> Interpreter<'a> {
                 self.eval_expr(e)?;
                 Ok(Flow::Normal)
             }
+            // The block's last expression, without `;`: yields a value
+            // that the enclosing block decides to keep or discard.
+            StmtKind::TailExpr(e) => Ok(Flow::Value(self.eval_expr(e)?)),
             StmtKind::Return(e) => {
                 let v = match e {
                     Some(e) => self.eval_expr(e)?,
@@ -854,9 +861,13 @@ impl<'a> Interpreter<'a> {
             self.env.declare(&name, value, mutable);
         }
         let mut flow = Flow::Normal;
-        for stmt in &block.stmts {
+        let last = block.stmts.len().saturating_sub(1);
+        for (i, stmt) in block.stmts.iter().enumerate() {
             match flow_result(self.exec_stmt(stmt)) {
                 Ok(Flow::Normal) => {}
+                // A value from a non-final statement is discarded; the
+                // final one is the block's value.
+                Ok(Flow::Value(_)) if i < last => {}
                 Ok(ret) => {
                     flow = ret;
                     break;
@@ -1614,6 +1625,7 @@ impl<'a> Interpreter<'a> {
             LambdaBody::Expr(inner) => self.eval_expr(inner),
             LambdaBody::Block(block) => match self.exec_block(block) {
                 Ok(Flow::Return(v)) => Ok(v),
+                Ok(Flow::Value(v)) if closure.ret != Type::Void => Ok(v),
                 Ok(_) => Ok(Value::Void),
                 Err(e) => Err(e),
             },
@@ -1865,7 +1877,7 @@ impl<'a> Interpreter<'a> {
                 }
                 let result = self.eval_expr(body);
                 self.env.pop_scope();
-                result.map(|_| Flow::Normal)
+                result.map(Flow::Value)
             }
         }
     }
@@ -2085,6 +2097,7 @@ impl<'a> Interpreter<'a> {
             LambdaBody::Expr(inner) => self.eval_expr(inner),
             LambdaBody::Block(block) => match self.exec_block(block) {
                 Ok(Flow::Return(v)) => Ok(v),
+                Ok(Flow::Value(v)) if closure.ret != Type::Void => Ok(v),
                 Ok(_) => Ok(Value::Void),
                 Err(e) => Err(e),
             },
@@ -2263,8 +2276,12 @@ impl<'a> Interpreter<'a> {
         for (name, v) in bound {
             self.env.declare(name, v, true);
         }
+        let returns_a_value = self.fn_rets.last().is_some_and(|t| *t != Type::Void);
         match self.exec_block(&decl.body)? {
             Flow::Return(v) => Ok(v),
+            // A tail expression is the return value of a non-void fn;
+            // in a void fn its value is discarded.
+            Flow::Value(v) if returns_a_value => Ok(v),
             // Break/Continue cannot reach here (the checker confines them
             // to loops, which consume them); treat as falling off the end.
             _ => Ok(Value::Void),

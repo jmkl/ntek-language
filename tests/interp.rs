@@ -177,6 +177,52 @@ fn same_scope_let_shadowing_rebinds_the_name() {
 }
 
 #[test]
+fn implicit_returns_from_tail_expressions() {
+    let out = lines(
+        r#"
+        fn f(): int { 1 + 2 }
+        fn g(): bool { if true { true } else { false } }
+        fn h(): result<bool, str> { if false { return ok(true); } ok(false) }
+        fn m(): bool { match 1 { 1 => true, _ => false } }
+        fn nested(): int { { 5 } }
+        fn v() { print("v ran"); 42 }
+        fn leak(): int { if true { 1 } else { 2 } return 9; }
+
+        print("{} {} {} {} {}", f(), g(), h(), m(), nested());
+        v();
+        print("{}", leak());
+        "#,
+    );
+    assert_eq!(
+        out,
+        ["3 true ok(false) true 5", "v ran", "9"]
+    );
+
+    // A non-void function that never produces its value is an error...
+    let err = run(r#"fn bad(): int { print("x"); }"#).unwrap_err();
+    assert!(err.message.contains("must return `int`"), "{err}");
+    // ...and an `if` used as a value needs an `else`.
+    let err = run(r#"fn bad(): bool { if true { true } }"#).unwrap_err();
+    assert!(err.message.contains("must return `bool`"), "{err}");
+}
+
+#[test]
+fn string_escapes_decode() {
+    let out = lines(
+        r#"print("a\nb\tc");
+           print("\e[31mred\u001B[0m");
+           print("\x41\u0042");"#,
+    );
+    assert_eq!(out, ["a\nb\tc", "\u{1b}[31mred\u{1b}[0m", "AB"]);
+
+    // Malformed hex escapes are lex errors, not silent truncation.
+    for src in [r#"let x = "\x1";"#, r#"let x = "\u12";"#, r#"let x = "\q";"#] {
+        let err = run(src).unwrap_err();
+        assert_eq!(err.kind, ntek::ErrorKind::Lex, "{src}: {err}");
+    }
+}
+
+#[test]
 fn unwrap_or_takes_the_inner_value_or_a_fallback() {
     let out = lines(
         r#"

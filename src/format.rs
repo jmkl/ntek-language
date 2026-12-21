@@ -118,6 +118,10 @@ struct Leaf {
     line: u32,
     end_line: u32,
     kind: LeafKind,
+    /// For a `?` token: true when it is the postfix propagation operator
+    /// (`cwd()?;`) rather than the ternary question mark (`a ? b : c`).
+    /// Decided from the next token, like the parser does.
+    postfix_question: bool,
 }
 
 impl Leaf {
@@ -161,6 +165,7 @@ fn collect_comments(source: &str, tokens: &[crate::token::Token]) -> Vec<Leaf> {
                     line: line_of(source, start),
                     end_line: line_of(source, text_end),
                     kind: LeafKind::LineComment,
+                    postfix_question: false,
                 });
                 i = end;
             } else if &gap[i..i + 2] == b"/*" {
@@ -176,6 +181,7 @@ fn collect_comments(source: &str, tokens: &[crate::token::Token]) -> Vec<Leaf> {
                     line: line_of(source, start),
                     end_line: line_of(source, text_end),
                     kind: LeafKind::BlockComment,
+                    postfix_question: false,
                 });
                 i = (end + 2).min(gap.len());
             } else {
@@ -269,6 +275,10 @@ struct SpaceState {
     questions: usize,
     generics: usize,
     emitted: bool,
+    /// Whether the most recent `?` was the postfix operator. After a
+    /// ternary `?` a `+`/`-` is unary (`a ? -1 : b`), after a postfix
+    /// one it is binary (`cwd()? + 1`).
+    last_question_postfix: bool,
 }
 
 fn is_generic_lt(prev: &Option<Prev>) -> bool {
@@ -404,7 +414,13 @@ fn needs_space(st: &SpaceState, curr: &LeafKind) -> bool {
             | TokenKind::Bang,
         ) => false,
         Prev::Tok(TokenKind::LBrace) => false, // brace padding is added by the group renderer
-        Prev::Tok(TokenKind::Minus | TokenKind::Plus) => !is_unary_prev(&st.prev2),
+        Prev::Tok(TokenKind::Minus | TokenKind::Plus) => {
+            if matches!(st.prev2, Some(Prev::Tok(TokenKind::Question))) {
+                st.last_question_postfix
+            } else {
+                !is_unary_prev(&st.prev2)
+            }
+        }
         Prev::Tok(TokenKind::Lt) => st.generics == 0,
         _ => true,
     }
@@ -420,7 +436,12 @@ fn bump_state(st: &mut SpaceState, leaf: &Leaf) {
         } else if matches!(k, TokenKind::Gt) && st.generics > 0 {
             st.generics -= 1;
         } else if matches!(k, TokenKind::Question) {
-            st.questions += 1;
+            st.last_question_postfix = leaf.postfix_question;
+            // Postfix `?` has no matching `:`; counting it would turn a
+            // later type annotation's colon into a ternary colon.
+            if !leaf.postfix_question {
+                st.questions += 1;
+            }
         } else if matches!(k, TokenKind::Colon) && st.questions > 0 {
             st.questions -= 1;
         }
@@ -462,7 +483,8 @@ impl<'a> Renderer<'a> {
             Node::Leaf(i) => {
                 let leaf = &self.items[*i];
                 let mut out = String::new();
-                if st.emitted && needs_space(st, &leaf.kind) {
+                // A postfix `?` hugs its operand: `cwd()?`.
+                if st.emitted && !leaf.postfix_question && needs_space(st, &leaf.kind) {
                     out.push(' ');
                 }
                 out.push_str(leaf.text(self.source));
@@ -614,7 +636,10 @@ impl<'a> Renderer<'a> {
                     // At a fresh line start no separating space is due;
                     // prev/prev2/question/generic state carries over.
                     st.emitted = false;
-                } else if matches!(node, Node::Leaf(_)) && st.emitted && needs_space(st, &first) {
+                } else if matches!(node, Node::Leaf(i) if !self.items[*i].postfix_question)
+                    && st.emitted
+                    && needs_space(st, &first)
+                {
                     out.push(' ');
                     *col += 1;
                 }
@@ -768,11 +793,50 @@ pub fn format_source_with_indent(source: &str, indent_width: usize) -> Result<St
             line: tok.span.line,
             end_line: line_of(source, tok.span.end),
             kind: LeafKind::Tok(tok.kind.clone()),
+            postfix_question: false,
         });
     }
     while ci < comments.len() {
         items.push(comments[ci].clone());
         ci += 1;
+    }
+
+    // A `?` is postfix (propagation) when the next token cannot start
+    // an expression: `cwd()?;`, `opt? + 1`, `for x in f()? {`. Otherwise
+    // it opens a ternary then-branch: `cond ? a : b`.
+    fn starts_expression(k: &TokenKind) -> bool {
+        matches!(
+            k,
+            TokenKind::Ident(_)
+                | TokenKind::Int(_)
+                | TokenKind::Float(_)
+                | TokenKind::Str(_)
+                | TokenKind::Template(_)
+                | TokenKind::True
+                | TokenKind::False
+                | TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::Minus
+                | TokenKind::Bang
+                | TokenKind::Pipe
+                | TokenKind::Match
+                | TokenKind::If
+                | TokenKind::Try
+                | TokenKind::Defer
+        )
+    }
+    for i in 0..items.len() {
+        if !matches!(items[i].kind, LeafKind::Tok(TokenKind::Question)) {
+            continue;
+        }
+        let next = items[i + 1..].iter().find_map(|l| match &l.kind {
+            LeafKind::Tok(k) => Some(k),
+            _ => None,
+        });
+        items[i].postfix_question = match next {
+            Some(k) => !starts_expression(k),
+            None => true,
+        };
     }
 
     let nodes = build_tree(&items)?;
@@ -820,6 +884,25 @@ mod tests {
         assert_eq!(
             format_source_with_indent(src, 2).unwrap(),
             "@js f() {\n  a();\n}@\n"
+        );
+    }
+
+    #[test]
+    fn postfix_question_hugs_but_ternary_is_spaced() {
+        let src = "let root = cwd() ?;\n\
+                   let v = (try read_file(p)) ?;\n\
+                   let n = xs.get(0) ? + 1;\n\
+                   let label = age >= 18 ? \"adult\" : \"minor\";\n\
+                   let x: int = f() ?;\n\
+                   let y: int = 1;\n";
+        assert_eq!(
+            fmt(src),
+            "let root = cwd()?;\n\
+             let v = (try read_file(p))?;\n\
+             let n = xs.get(0)? + 1;\n\
+             let label = age >= 18 ? \"adult\" : \"minor\";\n\
+             let x: int = f()?;\n\
+             let y: int = 1;\n"
         );
     }
 

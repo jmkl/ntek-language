@@ -456,8 +456,11 @@ let another: str = 'Hello World';
 
 Both quote styles represent string literals. They are single-line:
 a raw newline in `"..."` or `'...'` is a lex error. The recognized
-escapes are `\n` `\t` `\r` `\0` `\\` `\"` `\'`; any other escape is a
-lex error.
+escapes are `\n` `\t` `\r` `\0` `\\` `\"` `\'`, plus `\e` (ESC,
+U+001B), `\xNN` (exactly two hex digits) and `\uNNNN` (exactly four
+hex digits) for writing control characters such as ANSI colour codes:
+`"\e[31m"`, `"\x1b[31m"` and `"\u001B[31m"` are the same string. Any
+other escape is a lex error.
 
 ### 8.2 Multiline template strings
 
@@ -730,6 +733,33 @@ fn get_message(): str {
 A non-void function MUST return a compatible value on every reachable
 execution path. Returning a value from a void function MUST produce a
 type error.
+
+The last expression of a function body MAY omit its `;`: its value is
+the function's return value (implicit return, Rust-style):
+
+```rust
+fn pick(flag: bool): int {
+    match flag {
+        true => 1,
+        false => 0,
+    }
+}
+
+fn maybe(flag: bool): result<bool, str> {
+    if flag {
+        return ok(true);
+    }
+    ok(false)
+}
+```
+
+The same applies to `if` and `match` as the final statement: an `if`
+used as a value MUST have an `else`, both branches MUST produce the
+return type (or return), and a `match` used as a value uses expression
+arms (Section 9.5). In a `void` function a tail expression's value is
+discarded. A block nested as the final statement contributes its own
+tail value. `return expr;` keeps working everywhere and is still
+required inside branches that do not end the function.
 
 ### 10.5 Function calls
 
@@ -1288,6 +1318,7 @@ function_type    = "fn" "(" [ type { "," type } ] ")" "->" type ;
 
 statement        = variable_decl
                  | expression_stmt
+                 | tail_expression
                  | return_stmt
                  | break_stmt
                  | continue_stmt
@@ -1298,6 +1329,9 @@ statement        = variable_decl
                  | block ;
 
 expression_stmt = expression ";" ;
+
+(* only as the last statement of a block: the block's value *)
+tail_expression  = expression ;
 
 return_stmt      = "return" [ expression ] ";" ;
 

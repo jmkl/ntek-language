@@ -49,6 +49,10 @@ pub enum StmtKind {
     /// `fn name(params): T { ... }`
     Fn(FnDecl),
     Expr(Expr),
+    /// The last expression of a block, written without `;`: in value
+    /// position (a function body, or a branch of an `if`/`match` used
+    /// as a value) it is the block's value.
+    TailExpr(Expr),
     Return(Option<Expr>),
     /// `break;` — exit the innermost loop.
     Break,

@@ -1,0 +1,53 @@
+const FILE = "TEST.toml";
+
+fn replace_first(text: str, pat: str, replacement: str): option<str> {
+  let i = text.find_pat(pat)?;
+  let m = text.match_pat(pat)?;
+  return text.slice(0, i) + replacement + text.slice(i + m.len(), text.len());
+  return text;
+}
+fn get_version(): option<str> {
+  let text: str = read_file(FILE).unwrap_or("");
+  let t = text.captures("version%s*=%s*\"[^\"]+\"").first()?;
+  print("\x1b[31mCurrent Version : {}", t);
+  return t;
+}
+fn update_version(version: str): result<bool, str> {
+  let text: str = read_file(FILE)?;
+  match replace_first(text, "version%s*=%s*\"[^\"]+\"", fmt("version = \"{}\"", version)) {
+    some(updated) => {
+      write_file(FILE, updated)?;
+      return ok(true);
+    }
+    _ => {
+      return err("cant find the version tags");
+    }
+  }
+  return err("Error");
+}
+
+fn do_stuff(): option<str> {
+  let args = args();
+  if args.len() > 0 {
+    match args.get(0).unwrap_or("v") {
+      "b" => {
+        if let some(version) = args.get(1) {
+          match update_version(version) {
+            ok(_) => some(fmt("version {}", version)),
+            err(e) => { print("{e}"); null }
+          }
+        } else {
+          get_version()
+        }
+      }
+
+      _ => {
+        get_version()
+      }
+    }
+  }else{
+    null
+  }
+}
+
+print(do_stuff());

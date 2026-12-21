@@ -296,6 +296,18 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Read exactly `n` hex digits after `\x` / `\u` and turn them
+    /// into a character. `None` when a digit is missing or not hex
+    /// (the caller reports the error with the string's span).
+    fn hex_escape(&mut self, n: usize) -> Option<char> {
+        let mut code = 0u32;
+        for _ in 0..n {
+            let d = self.bump()?.to_digit(16)?;
+            code = code * 16 + d;
+        }
+        char::from_u32(code)
+    }
+
     /// The opening quote has already been consumed.
     fn string(&mut self, quote: char, start: usize, line: u32, col: u32) -> Result<TokenKind> {
         let mut value = String::new();
@@ -321,6 +333,32 @@ impl<'a> Lexer<'a> {
                     Some('\\') => value.push('\\'),
                     Some('"') => value.push('"'),
                     Some('\'') => value.push('\''),
+                    // ESC: `"\e[31m"` is a shorter `"\u001B[31m"`.
+                    Some('e') => value.push('\u{1b}'),
+                    // `\xNN`: exactly two hex digits, one character
+                    // (covers ASCII control bytes like `\x1b`).
+                    Some('x') => match self.hex_escape(2) {
+                        Some(c) => value.push(c),
+                        None => {
+                            let span = Span::new(start, self.pos, line, col);
+                            return Err(Error::lex(
+                                "`\\x` needs exactly two hex digits",
+                                span,
+                            ));
+                        }
+                    },
+                    // `\uNNNN`: exactly four hex digits (Java/JSON style,
+                    // e.g. `"\u001B[0m"` for ANSI reset).
+                    Some('u') => match self.hex_escape(4) {
+                        Some(c) => value.push(c),
+                        None => {
+                            let span = Span::new(start, self.pos, line, col);
+                            return Err(Error::lex(
+                                "`\\u` needs exactly four hex digits",
+                                span,
+                            ));
+                        }
+                    },
                     Some(other) => {
                         let span = Span::new(start, self.pos, line, col);
                         return Err(Error::lex(

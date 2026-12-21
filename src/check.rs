@@ -561,21 +561,134 @@ impl<'a> Checker<'a> {
         }
         self.scopes.push(scope);
         let saved = self.ret.replace(sig.ret.clone());
-        let result = self.check_block(&f.body);
+        let result = if sig.ret == Type::Void {
+            self.check_block(&f.body)
+        } else {
+            self.check_block_value(&f.body, &sig.ret.clone()).map_err(|e| {
+                // Keep the familiar message for a body that simply never
+                // produces the return value.
+                if e.message.starts_with("expected a `") {
+                    terr(
+                        format!(
+                            "function `{}` must return `{}` on every path",
+                            f.name.name, sig.ret
+                        ),
+                        e.span.unwrap_or(f.name.span),
+                    )
+                } else {
+                    e
+                }
+            })
+        };
         self.ret = saved;
         self.scopes.pop();
-        result?;
+        result
+    }
 
-        if sig.ret != Type::Void && !block_returns(&f.body) {
-            return Err(terr(
-                format!(
-                    "function `{}` must return `{}` on every path",
-                    f.name.name, sig.ret
-                ),
-                f.name.span,
-            ));
+    /// Check a block whose final statement must produce `expected` (a
+    /// function body or a branch used as a value): earlier statements
+    /// check normally; the last one is a tail expression, an `if`/`match`
+    /// used as a value, or must return on every path.
+    fn check_block_value(&mut self, b: &Block, expected: &Type) -> Result<()> {
+        // A `void` block needs no value on its tail.
+        if *expected == Type::Void {
+            return self.check_block(b);
         }
-        Ok(())
+        self.scopes.push(HashMap::new());
+        let r = self.check_block_value_inner(b, expected);
+        self.scopes.pop();
+        r
+    }
+
+    fn check_block_value_inner(&mut self, b: &Block, expected: &Type) -> Result<()> {
+        let Some((last, rest)) = b.stmts.split_last() else {
+            return Err(terr(
+                format!("expected a `{expected}` value, found an empty block"),
+                b.span,
+            ));
+        };
+        for s in rest {
+            self.check_stmt(s)?;
+        }
+        if self.check_tail(last, expected)? {
+            return Ok(());
+        }
+        self.check_stmt(last)?;
+        if stmt_returns(last) {
+            return Ok(());
+        }
+        Err(terr(
+            format!("expected a `{expected}` value on every path"),
+            last.span,
+        ))
+    }
+
+    /// Check `s` as the value-producing tail of a block, if it can be
+    /// one. Returns whether it was handled.
+    fn check_tail(&mut self, s: &Stmt, expected: &Type) -> Result<bool> {
+        match &s.kind {
+            StmtKind::TailExpr(e) => {
+                self.check_expr_to(e, expected, "return value")?;
+                Ok(true)
+            }
+            StmtKind::If(i)
+                if *expected != Type::Void
+                    && matches!(i.cond, IfCond::Expr(_))
+                    && i.else_branch.is_some() =>
+            {
+                self.check_if_value(i, expected)?;
+                Ok(true)
+            }
+            StmtKind::Match { scrutinee, arms }
+                if *expected != Type::Void
+                    && arms
+                        .iter()
+                        .all(|a| matches!(a.body, ArmBody::Expr(_))) =>
+            {
+                let got = self.check_match(s.span, scrutinee, arms, true, Some(expected))?;
+                if !expected.accepts(&got) {
+                    if *expected == Type::Float && got == Type::Int {
+                        for a in arms {
+                            if let ArmBody::Expr(body) = &a.body {
+                                self.info.float_coercions.insert(expr_key(body));
+                            }
+                        }
+                    } else {
+                        return Err(terr(
+                            format!("return value: expected `{expected}`, found `{got}`"),
+                            s.span,
+                        ));
+                    }
+                }
+                Ok(true)
+            }
+            StmtKind::Block(b) if *expected != Type::Void => {
+                self.check_block_value(b, expected)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// `if cond { .. } else { .. }` in value position: both branches must
+    /// produce `expected` (or return), and an `else` is required.
+    fn check_if_value(&mut self, i: &IfStmt, expected: &Type) -> Result<()> {
+        let IfCond::Expr(cond) = &i.cond else {
+            return Err(terr(
+                "`if let` cannot be used as a value",
+                i.then_block.span,
+            ));
+        };
+        self.check_cond(cond)?;
+        self.check_block_value(&i.then_block, expected)?;
+        match i.else_branch.as_deref() {
+            Some(ElseBranch::Block(b)) => self.check_block_value(b, expected),
+            Some(ElseBranch::If(inner)) => self.check_if_value(inner, expected),
+            None => Err(terr(
+                "an `if` used as a value needs an `else`",
+                i.then_block.span,
+            )),
+        }
     }
 
     // ---- scopes -------------------------------------------------------------
@@ -849,6 +962,17 @@ impl<'a> Checker<'a> {
                 self.check_expr(e, None)?;
                 Ok(())
             }
+            // Outside value position a tail expression is discarded, but
+            // its type still feeds an enclosing lambda's return inference.
+            StmtKind::TailExpr(e) => {
+                let t = self.check_expr(e, None)?;
+                if let Some(slot) = self.lambda_rets.last_mut() {
+                    if slot.is_none() && t != Type::Void {
+                        *slot = Some(t);
+                    }
+                }
+                Ok(())
+            }
             StmtKind::Return(e) => self.check_return(stmt.span, e.as_ref()),
             StmtKind::Break => {
                 if self.loop_depth == 0 {
@@ -1051,16 +1175,16 @@ impl<'a> Checker<'a> {
                 LambdaBody::Block(b) => match ret_hint {
                     Some(r) => {
                         self.ret = Some(r.clone());
-                        match self.check_block(b) {
+                        match self.check_block_value(b, &r.clone()) {
                             Ok(()) => Ok(r.clone()),
                             Err(err) => Err(err),
                         }
                     }
                     None => {
-                        // No expected type: `check_return` records the
-                        // first `return expr;` type while the block
-                        // checks (so it may use the block's own locals),
-                        // and that becomes the lambda's return type.
+                        // No expected type: the lambda's return type is
+                        // the tail expression's type, or the first
+                        // `return expr;` type (recorded while the block
+                        // checks, so it may use the block's own locals).
                         self.ret = None;
                         self.lambda_rets.push(None);
                         let checked = self.check_block(b);
@@ -3112,8 +3236,13 @@ fn block_returns(b: &Block) -> bool {
 fn stmt_returns(s: &Stmt) -> bool {
     match &s.kind {
         StmtKind::Return(_) => true,
+        StmtKind::TailExpr(_) => true,
         StmtKind::Block(b) => block_returns(b),
         StmtKind::If(i) => if_returns(i),
+        StmtKind::Match { arms, .. } => arms.iter().any(|a| match &a.body {
+            ArmBody::Block(b) => block_returns(b),
+            ArmBody::Expr(_) => false,
+        }),
         _ => false,
     }
 }

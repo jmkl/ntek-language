@@ -48,6 +48,40 @@ print("{}", fact(5));
 
 Prints `120`.
 
+## The last expression is the return value
+
+The final expression of a function body may drop its `;` — its value is
+returned (Rust-style implicit return). `return expr;` works everywhere
+and is still required when you want to leave early:
+
+```ntek
+fn pick(flag: bool): int {
+    match flag {
+        true => 1,
+        false => 0,
+    }
+}
+
+fn maybe(flag: bool): result<bool, str> {
+    if flag {
+        return ok(true);     // early return
+    }
+    ok(false)                // the function's value
+}
+```
+
+An `if` as the final statement works as a value too, but then it needs
+an `else` and both branches must produce the return type:
+
+```ntek
+fn sign(n: int): str {
+    if n < 0 { "negative" } else { "not negative" }
+}
+```
+
+In a `void` function the value of a final expression is simply
+discarded.
+
 ## Documenting a function
 
 Lines starting with `///` directly above a declaration document it.

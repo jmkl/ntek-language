@@ -15,6 +15,20 @@ Prints `Hello world` and `len=11 upper=HI`.
 
 Lengths and indexes count characters, not bytes.
 
+## Escapes
+
+Inside `"..."` / `'...'`: `\n` `\t` `\r` `\0` `\\` `\"` `\'`, plus
+`\e` (ESC), `\xNN` (two hex digits) and `\uNNNN` (four hex digits).
+Anything else is an error. Useful for terminal colour codes:
+
+```ntek
+const RESET = "\u001B[0m";
+const RED = "\u001B[31m";
+print(RED + "red" + RESET);       // same as "\e[31m" or "\x1b[31m"
+```
+
+Backtick templates process no escapes at all.
+
 Useful string methods: `len`, `is_empty`, `to_upper`, `to_lower`,
 `trim` (cut spaces at the edges), `trim_start`, `trim_end`,
 `contains`, `starts_with`, `ends_with`, `find` (where a piece starts,
@@ -38,12 +52,12 @@ print(`n is ${n}, double is ${n * 2}`);
 ## Simple pattern matching
 
 These are not regular expressions — just small Lua-style patterns.
-`%d` is a digit, `+` after something means “one or more”, `(...)`
-grabs a piece. The four helpers are:
+The four helpers are:
 
 - `find_pat(p)` — where the first match starts (or nothing)
 - `match_pat(p)` — the matched text (or nothing)
-- `captures(p)` — the grabbed pieces as a list of strings
+- `captures(p)` — the grabbed pieces as a list of strings (the whole
+  match when the pattern has no `(...)` groups, empty when nothing matches)
 - `matches(p)` — true or false
 
 ```ntek
@@ -56,5 +70,52 @@ print("has digits: {}", date.matches("%d"));
 
 Prints `year=2026 month=12 day=16` and `has digits: true`.
 
-Pattern matching is step-capped, so a hostile pattern cannot hang the
-interpreter.
+### The pattern language
+
+| Pattern | Matches |
+| --- | --- |
+| `.` | any character (newlines included) |
+| `%a` `%d` `%l` `%u` `%w` `%p` `%s` `%c` `%x` `%z` | letter, digit, lowercase, uppercase, alphanumeric, punctuation, whitespace, control, hex digit, NUL |
+| `%A` `%D` `%S` … | the uppercase code negates: `%D` is “not a digit” |
+| `%%` `%.` `%(` … | `%` before a non-letter matches that character literally |
+| `[abc]` `[a-z]` `[^"]` `[%d%s]` | character set: ranges, classes, `^` negation |
+| `x*` `x+` `x-` `x?` | zero or more, one or more, zero or more (lazy), optional |
+| `(...)` | a capture group (may nest) |
+| `^` … `$` | anchor at the start / end of the matched string |
+
+There is no alternation (`a|b`), no `{n,m}` repetition, no
+backreferences and no balanced-match/frontier patterns (`%b`, `%f`).
+A quantifier with nothing before it is a literal character. Matching
+is step-capped, so a hostile pattern cannot hang the interpreter.
+
+### Match and replace
+
+`replace(from, to)` is literal, not a pattern. To replace what a
+pattern matched, find it and splice:
+
+```ntek
+fn replace_first(text: str, pat: str, replacement: str): str {
+    if let some(i) = text.find_pat(pat) {
+        if let some(m) = text.match_pat(pat) {
+            return text.slice(0, i) + replacement + text.slice(i + m.len(), text.len());
+        }
+    }
+    return text;
+}
+
+let toml = "name = \"ntek\"\nversion = \"0.0.1\"\n";
+print(replace_first(toml, "version%s*=%s*\"[^\"]+\"", "version = \"0.1.0\""));
+```
+
+Prints the file text with the version line bumped. `find_pat` gives the
+start, `match_pat` the matched text, and `slice` uses character indexes,
+so the pieces line up.
+
+To read the current version instead of replacing it:
+
+```ntek
+let caps: vec<str> = toml.captures("version%s*=%s*\"([^\"]+)\"");
+if caps.len() > 0 {
+    print("current version: {}", caps[0]);
+}
+```
