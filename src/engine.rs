@@ -463,7 +463,8 @@ impl Engine {
         let tokens = Lexer::new(&source).tokenize()?;
         let program = Parser::with_max_nesting(tokens, self.limits.max_nesting).parse_program()?;
 
-        let mut loaded: HashMap<String, u16> = HashMap::new();
+        // module name -> (file id, its top-level declaration names)
+        let mut loaded: HashMap<String, (u16, Vec<String>)> = HashMap::new();
         let mut stack: Vec<String> = Vec::new();
         let mut modules: Vec<ModuleInfo> = vec![ModuleInfo::default()];
         let items = self.expand_imports(
@@ -509,7 +510,7 @@ impl Engine {
         program: Program,
         file_id: u16,
         files: &mut Vec<(String, String)>,
-        loaded: &mut HashMap<String, u16>,
+        loaded: &mut HashMap<String, (u16, Vec<String>)>,
         stack: &mut Vec<String>,
         importer: &str,
         loader: Option<&(dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync)>,
@@ -625,7 +626,7 @@ impl Engine {
         importer: &str,
         span: crate::span::Span,
         files: &mut Vec<(String, String)>,
-        loaded: &mut HashMap<String, u16>,
+        loaded: &mut HashMap<String, (u16, Vec<String>)>,
         stack: &mut Vec<String>,
         loader: Option<&(dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync)>,
         modules: &mut Vec<ModuleInfo>,
@@ -644,7 +645,7 @@ impl Engine {
         importer: &str,
         span: crate::span::Span,
         files: &mut Vec<(String, String)>,
-        loaded: &mut HashMap<String, u16>,
+        loaded: &mut HashMap<String, (u16, Vec<String>)>,
         stack: &mut Vec<String>,
         loader: Option<&(dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync)>,
         modules: &mut Vec<ModuleInfo>,
@@ -655,8 +656,10 @@ impl Engine {
                 span,
             ));
         }
-        if loaded.contains_key(name) {
-            return Ok((Vec::new(), Vec::new()));
+        if let Some((_, names)) = loaded.get(name) {
+            // Already expanded: contribute no items, but still answer
+            // which names it declares (selective imports may come later).
+            return Ok((Vec::new(), names.clone()));
         }
         let Some(load) = loader else {
             return Err(Error::parse(
@@ -687,8 +690,6 @@ impl Engine {
             prefix: name.to_string(),
             ..ModuleInfo::default()
         });
-        loaded.insert(name.to_string(), id);
-
         let mut tokens = Lexer::new(&source).tokenize().map_err(|e| in_file(e, id))?;
         for token in &mut tokens {
             token.span = token.span.in_file(id);
@@ -697,6 +698,7 @@ impl Engine {
             .parse_program()
             .map_err(|e| in_file(e, id))?;
         let names: Vec<String> = decl_names(&module.items);
+        loaded.insert(name.to_string(), (id, names.clone()));
 
         stack.push(name.to_string());
         let items = self.expand_imports(module, id, files, loaded, stack, name, loader, modules)?;

@@ -1,6 +1,6 @@
 #!/usr/bin/env ntek
-// Select-menu demos (needs a `terminal`-feature build):
-//   cargo build --release --features terminal --bin ntek
+// Select-menu demos (the `terminal` feature, on by default):
+//   cargo build --release --bin ntek
 //   ./target/release/ntek run examples/menu.ntek
 //
 // menu() picks one item; menu_multi() toggles many with SPACE and

@@ -277,6 +277,25 @@ fn selective_import_errors_are_reported_at_the_import() {
 }
 
 #[test]
+fn selective_import_of_an_already_loaded_module() {
+    // A plain import followed by a selective one (or two selective
+    // ones) must still see the module's declaration names.
+    let out = run_with(
+        r#"
+        import math;
+        import math::{double};
+        print("{} {}", math::double(2), double(3));
+        "#,
+        |e| {
+            e.set_module_loader(load);
+        },
+    )
+    .unwrap()
+    .1;
+    assert_eq!(out, ["4 6"]);
+}
+
+#[test]
 fn transitive_imports_are_not_visible_to_the_importer() {
     // util::strings imports math internally; main must not see BASE
     // through it (it never imported math itself).

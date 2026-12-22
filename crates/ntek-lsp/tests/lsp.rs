@@ -1135,7 +1135,7 @@ fn imports_are_resolved_relative_to_the_open_file() {
     let out = open(
         &mut server,
         &uri,
-        "import helper;\nlet x: int = twice(2);\n",
+        "import helper;\nlet x: int = helper::twice(2);\n",
     );
     assert!(
         matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.is_empty()),

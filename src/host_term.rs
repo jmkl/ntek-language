@@ -17,8 +17,13 @@ use std::time::{Duration, Instant};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use crossterm::style::Print;
-use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::style::{
+    Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor,
+};
+use crossterm::terminal::{
+    self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate,
+    EnterAlternateScreen, LeaveAlternateScreen,
+};
 use crossterm::{execute, queue};
 
 use crate::engine::Engine;
@@ -78,6 +83,79 @@ enum MenuChoice {
     Many(Vec<String>),
 }
 
+/// Draw one menu frame with color. The whole frame is queued into one
+/// buffer and written with a single flush inside a synchronized update
+/// (where the terminal supports it), and no full-screen clear is used:
+/// each line is cleared as it is rewritten. That is what keeps the menu
+/// from flickering while the selection moves.
+fn draw_menu(
+    out: &mut std::io::Stdout,
+    title: &str,
+    items: &[String],
+    multi: bool,
+    sel: usize,
+    checked: &[bool],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut buf: Vec<u8> = Vec::new();
+    let _ = queue!(buf, BeginSynchronizedUpdate);
+    if !title.is_empty() {
+        let _ = queue!(
+            buf,
+            MoveTo(2, 1),
+            Clear(ClearType::UntilNewLine),
+            SetAttribute(Attribute::Bold),
+            SetForegroundColor(Color::Cyan),
+            Print(title),
+            ResetColor
+        );
+    }
+    for (i, item) in items.iter().enumerate() {
+        let row = (3 + i) as u16;
+        let _ = queue!(buf, MoveTo(2, row), Clear(ClearType::UntilNewLine));
+        if i == sel {
+            let _ = queue!(
+                buf,
+                SetAttribute(Attribute::Bold),
+                SetForegroundColor(Color::Yellow),
+                Print(">"),
+            );
+        } else {
+            let _ = queue!(buf, Print(" "));
+        }
+        if multi {
+            if checked[i] {
+                let _ = queue!(buf, SetForegroundColor(Color::Green), Print(" [x]"));
+            } else {
+                let _ = queue!(buf, SetForegroundColor(Color::DarkGrey), Print(" [ ]"));
+            }
+        }
+        let _ = queue!(
+            buf,
+            SetForegroundColor(if i == sel { Color::White } else { Color::Grey }),
+            Print(format!(" {item}")),
+            ResetColor
+        );
+    }
+    let hint_row = (4 + items.len()) as u16;
+    let hint = if multi {
+        "up/down + space toggle, enter confirm, q quits"
+    } else {
+        "up/down + enter, q quits"
+    };
+    let _ = queue!(
+        buf,
+        MoveTo(2, hint_row),
+        Clear(ClearType::UntilNewLine),
+        SetForegroundColor(Color::DarkGrey),
+        Print(hint),
+        ResetColor,
+        EndSynchronizedUpdate
+    );
+    out.write_all(&buf)?;
+    out.flush()
+}
+
 /// Shared select-menu loop behind `menu` (single) and `menu_multi`.
 /// Enters/leaves the alternate screen itself; arrows/j/k move,
 /// Enter confirms, space toggles (multi only), q/esc/ctrl-c cancels.
@@ -97,27 +175,9 @@ fn run_menu(title: &str, items: &[String], multi: bool) -> MenuChoice {
     let mut checked: Vec<bool> = vec![false; items.len()];
     let mut choice = MenuChoice::Cancelled;
     'outer: loop {
-        let _ = execute!(out, Clear(ClearType::All), MoveTo(0, 0));
-        if !title.is_empty() {
-            let _ = execute!(out, MoveTo(2, 1), Print(title));
+        if draw_menu(&mut out, title, items, multi, sel, &checked).is_err() {
+            break;
         }
-        for (i, item) in items.iter().enumerate() {
-            let marker = if i == sel { ">" } else { " " };
-            let label = if multi {
-                let mark = if checked[i] { "[x]" } else { "[ ]" };
-                format!("{marker} {mark} {item}")
-            } else {
-                format!("{marker} {item}")
-            };
-            let _ = execute!(out, MoveTo(2, (3 + i) as u16), Print(label));
-        }
-        let hint_row = (4 + items.len()) as u16;
-        let hint = if multi {
-            "up/down + space toggle, enter confirm, q quits"
-        } else {
-            "up/down + enter, q quits"
-        };
-        let _ = execute!(out, MoveTo(2, hint_row), Print(hint));
 
         match event::read() {
             Ok(Event::Key(key)) if key.kind != KeyEventKind::Release => {

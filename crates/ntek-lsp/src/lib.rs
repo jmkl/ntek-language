@@ -2028,3 +2028,65 @@ fn snippet(label: &str, kind: i64, detail: &str, insert: &str, doc: Option<&str>
     }
     Value::json_object(pairs)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Server;
+
+    fn temp_config_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ntek-lsp-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn file_uri(path: &std::path::Path) -> String {
+        format!("file:///{}", path.to_string_lossy().replace('\\', "/"))
+    }
+
+    #[test]
+    fn selective_and_qualified_imports_have_no_diagnostics() {
+        let dir = temp_config_dir("selective");
+        std::fs::write(
+            dir.join("color.ntek"),
+            "const c: json = { red: 1 };\nfn shade(): str { return \"dark\"; }\n",
+        )
+        .unwrap();
+        let main = dir.join("main.ntek");
+        let text = "import color;\nimport color::{c};\nprint(color::c);\nprint(c);\nprint(color::shade());\n";
+        std::fs::write(&main, text).unwrap();
+        let server = Server::new();
+        let diags = server.diagnostics_for(&file_uri(&main), text);
+        assert!(diags.is_empty(), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qualified_type_and_enum_imports_have_no_diagnostics() {
+        let dir = temp_config_dir("qtypes");
+        std::fs::write(
+            dir.join("shapes.ntek"),
+            "json Point = { x: int, y: int };\nenum Op { Add, Sub }\n",
+        )
+        .unwrap();
+        let main = dir.join("main.ntek");
+        let text = "import shapes;\nlet p: shapes::Point = { x: 1, y: 2 };\nlet o = shapes::Op::Add;\nmatch o { shapes::Op::Add => print(\"{}\", p.x), shapes::Op::Sub => print(\"sub\") }\n";
+        std::fs::write(&main, text).unwrap();
+        let server = Server::new();
+        let diags = server.diagnostics_for(&file_uri(&main), text);
+        assert!(diags.is_empty(), "{diags:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn implicit_return_has_no_diagnostics() {
+        let server = Server::new();
+        let text = "fn f(): int { 1 + 2 }\nfn g(flag: bool): result<bool, str> { if flag { return ok(true); } ok(false) }\n";
+        let diags = server.diagnostics_for("file:///nowhere/main.ntek", text);
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+}
