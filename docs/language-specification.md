@@ -293,6 +293,18 @@ value is accepted as `some`. Object literals must still contain the
 field (write `zip: null`); a _missing_ `option` field counts as `none`
 only when decoding JSON text (Section 6.7).
 
+A literal MAY end with a spread `..base` (struct update): the result
+has `base`'s fields, overridden by the fields written before the
+spread. `base` MUST have the schema being built (so
+`let q: Point = { x: 10, ..p };` needs `p: Point`); with no expected
+schema the base's schema decides the shape, and in a dynamic `json`
+literal any object merges. Spreading a non-object is a runtime error.
+
+```rust
+let q: Point = { x: 10, ..p };
+let d: json = { extra: true, ..p };
+```
+
 ### 6.3 Field access and mutation
 
 ```rust
@@ -540,6 +552,17 @@ if age >= 18 {
 
 `else if` chains are allowed. Conditions MUST evaluate to `bool`.
 
+`if` is also an expression: `let x = if c { 1 } else { 2 };`. In value
+position an `else` is REQUIRED and each branch block MUST produce the
+value (its tail expression, Section 10.4) or return on every path;
+both branches MUST agree on one type (an expected slot, such as an
+annotated binding or a return position, types them both). An
+`if let` is a statement only.
+
+```rust
+let label: str = if n >= 0 { "non-negative" } else { "negative" };
+```
+
 ### 9.2 While loops
 
 ```rust
@@ -637,8 +660,7 @@ A plain `str` or other ordinary value MUST NOT be matched with `ok()` or
 
 ### 9.5 Match
 
-`match` may be used as a statement or as an expression. As an
-expression, every arm body MUST be an expression.
+`match` may be used as a statement or as an expression.
 
 ```rust
 enum Color { Red, Green, Blue }
@@ -647,6 +669,21 @@ fn name(c: Color): str {
     return match c {
         Color::Red => "r",
         Color::Green | Color::Blue => "gb",
+    };
+}
+```
+
+`{` directly after `=>` always starts a **block** arm (in statement
+and expression matches alike), so an arm returning an object literal
+needs parentheses: `_ => ({ a: 1 })`. In a `match` used as a value a
+block arm contributes the block's tail value (Section 10.4), so both
+styles are fine where a value is expected:
+
+```rust
+fn run_label(label: str): bool {
+    return match label {
+        "a" => { do_a(); true }
+        _ => false,
     };
 }
 ```
@@ -669,6 +706,15 @@ fn do_stuff() {
     print("void");
 }
 ```
+
+A function name MAY be prefixed with a type (`fn Point::len(p: Point)`)
+to declare a **method** of that schema: `p.len()` then calls it with `p`
+as the first argument, and `Point::len(p)` calls it directly. The
+receiver is an ordinary parameter (there is no `self`); the first
+parameter's type MUST match the receiver. A method MUST NOT reuse the
+name of a built-in method of its type (`vec::len`, `str::len`,
+`Point::len` since a schema value is json, ...) - that is a type error.
+Values are copied, so a method cannot mutate its receiver in place.
 
 A function without a return type annotation returns `void`.
 
@@ -997,6 +1043,8 @@ they compose with `?` (Section 10.6).
 | `exit(code)` | `void` (never returns) | Only when the host opts in |
 | `exec(argv)` | `result<str, str>` | Only when the host opts in; stdout on success, error text (exit code + stderr) otherwise; child stdin is empty |
 | `exec_with(argv, opts)` | `result<str, str>` | `exec` with an options object `{stdin: str, cwd: str, env: {str: str}}` (all optional; `env` merges over the parent environment, unknown keys are errors); `cwd` resolves inside the IO root |
+| `exec_detached(argv)` | `result<int, str>` | Only when the host opts in; starts the program without waiting and returns its process id (output discarded) |
+| `kill_process(image)` | `result<bool, str>` | Only when the host opts in; kills processes by image name (`ok(true)` if one was killed, `ok(false)` if none ran) |
 | `path_join(parts)` | `str` | Lexical join (pure, no IO root); `/`-separated output |
 | `path_dirname(path)` | `str` | Parent directory (`""` when none) |
 | `path_basename(path)` | `str` | Final component (`""` for root/empty) |
@@ -1374,7 +1422,9 @@ match_expr       = "match" expression "{"
 
 match_arm        = pattern "=>" ( block | expression ) [ "," ] ;
 
-match_arm_expr   = pattern "=>" expression [ "," ] ;
+match_arm_expr   = pattern "=>" ( block | expression ) [ "," ] ;
+                (* `{` after "=>" is always a block; parenthesize
+                   object literals: `_ => ({ a: 1 })` *)
 
 block            = "{" { statement | declaration } "}" ;
 

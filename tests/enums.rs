@@ -54,7 +54,8 @@ fn match_as_an_expression() {
         print("{} {} {}", describe(0), describe(2), describe(10));
         let f: float = match 1 { 1 => 1, _ => 2.5 };
         print("{f}");
-        let obj = match true { true => { ok: 1 }, false => { ok: 0 } };
+        // `{` after `=>` is a block, so an object arm needs parentheses.
+        let obj = match true { true => ({ ok: 1 }), false => ({ ok: 0 }) };
         print("{obj.ok}");
         "#,
     );

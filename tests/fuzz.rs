@@ -318,7 +318,7 @@ fn the_language_server_survives_mutated_documents_and_wild_positions() {
                     "textDocument",
                     Value::json_object([
                         ("uri", Value::Str("file:///f.ntek".into())),
-                        ("text", Value::Str(text.clone())),
+                        ("text", Value::Str(text.as_str().into())),
                     ]),
                 )]);
                 server.handle(&msg("textDocument/didOpen", None, open));

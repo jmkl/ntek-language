@@ -329,20 +329,20 @@ impl FromJsonValue for Value {
 
 impl ToJsonValue for String {
     fn to_json_value(&self) -> Value {
-        Value::Str(self.clone())
+        Value::Str(self.as_str().into())
     }
 }
 impl FromJsonValue for String {
     fn from_json_value(v: &Value) -> Result<Self> {
         match v {
-            Value::Str(s) => Ok(s.clone()),
+            Value::Str(s) => Ok(s.to_string()),
             other => Err(expected("a string", other)),
         }
     }
 }
 impl ToJsonValue for &str {
     fn to_json_value(&self) -> Value {
-        Value::Str((*self).to_string())
+        Value::Str((*self).into())
     }
 }
 
@@ -544,7 +544,7 @@ impl Parser {
         match self.peek() {
             Some('{') => self.object(depth),
             Some('[') => self.array(depth),
-            Some('"') => Ok(Value::Str(self.string()?)),
+            Some('"') => Ok(Value::Str(self.string()?.into())),
             Some('t') => self.literal("true", Value::Bool(true)),
             Some('f') => self.literal("false", Value::Bool(false)),
             Some('n') => self.literal("null", Value::Null),
@@ -992,7 +992,7 @@ fn decode_at(
             };
             match v {
                 Value::Str(s) if schema.variants.iter().any(|x| x == s) => {
-                    Ok(Value::Enum(name.clone(), s.clone()))
+                    Ok(Value::Enum(name.clone(), s.to_string()))
                 }
                 Value::Enum(en, _) if en == name => Ok(v.clone()),
                 Value::Str(s) => Err(format!(

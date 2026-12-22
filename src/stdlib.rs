@@ -556,7 +556,7 @@ pub fn math(name: &str, args: &[Value], span: Span, limits: &Limits) -> Result<V
             Some(v) => {
                 let text = v.to_string();
                 check_str(text.len(), span, limits)?;
-                Ok(Value::Str(text))
+                Ok(Value::Str(text.into()))
             }
             None => Err(err(span, "`str` expects a value")),
         },
@@ -601,11 +601,11 @@ pub fn call_method(
         // ---- str
         (Value::Str(s), "len") => Ok(Value::Int(s.chars().count() as i64)),
         (Value::Str(s), "is_empty") => Ok(Value::Bool(s.is_empty())),
-        (Value::Str(s), "to_upper") => Ok(Value::Str(s.to_uppercase())),
-        (Value::Str(s), "to_lower") => Ok(Value::Str(s.to_lowercase())),
-        (Value::Str(s), "trim") => Ok(Value::Str(s.trim().to_string())),
-        (Value::Str(s), "trim_start") => Ok(Value::Str(s.trim_start().to_string())),
-        (Value::Str(s), "trim_end") => Ok(Value::Str(s.trim_end().to_string())),
+        (Value::Str(s), "to_upper") => Ok(Value::Str(s.to_uppercase().into())),
+        (Value::Str(s), "to_lower") => Ok(Value::Str(s.to_lowercase().into())),
+        (Value::Str(s), "trim") => Ok(Value::Str(s.trim().into())),
+        (Value::Str(s), "trim_start") => Ok(Value::Str(s.trim_start().into())),
+        (Value::Str(s), "trim_end") => Ok(Value::Str(s.trim_end().into())),
         (Value::Str(s), "contains") => Ok(Value::Bool(s.contains(arg_str(0)?))),
         (Value::Str(s), "starts_with") => Ok(Value::Bool(s.starts_with(arg_str(0)?))),
         (Value::Str(s), "ends_with") => Ok(Value::Bool(s.ends_with(arg_str(0)?))),
@@ -624,7 +624,7 @@ pub fn call_method(
                 .saturating_sub(count.saturating_mul(from.len()))
                 .saturating_add(count.saturating_mul(to.len()));
             check_str(new_len, span, limits)?;
-            Ok(Value::Str(s.replace(from, to)))
+            Ok(Value::Str(s.replace(from, to).into()))
         }
         (Value::Str(s), "split") => {
             let sep = arg_str(0)?;
@@ -636,23 +636,24 @@ pub fn call_method(
             }
             check_items(s.matches(sep).count() + 1, span, limits)?;
             Ok(Value::Vec(
-                s.split(sep).map(|p| Value::Str(p.to_string())).collect(),
+                s.split(sep).map(|p| Value::Str(p.into())).collect(),
             ))
         }
         (Value::Str(s), "chars") => {
             check_items(s.chars().count(), span, limits)?;
             Ok(Value::Vec(
-                s.chars().map(|c| Value::Str(c.to_string())).collect(),
+                s.chars().map(|c| Value::Str(c.to_string().into())).collect(),
             ))
         }
         (Value::Str(s), "slice") => {
             let len = s.chars().count();
             let (a, b) = (clamp_index(arg_int(0)?, len), clamp_index(arg_int(1)?, len));
             Ok(Value::Str(if a < b {
-                s.chars().skip(a).take(b - a).collect()
+                s.chars().skip(a).take(b - a).collect::<String>()
             } else {
                 String::new()
-            }))
+            }
+            .into()))
         }
         (Value::Str(s), "repeat") => {
             let n = arg_int(0)?;
@@ -698,7 +699,7 @@ pub fn call_method(
                                     Some((a, b)) => {
                                         Value::Str(chars[*a..*b].iter().collect())
                                     }
-                                    None => Value::Str(String::new()),
+                                    None => Value::Str(String::new().into()),
                                 })
                                 .collect(),
                         )
@@ -756,13 +757,13 @@ pub fn call_method(
                 }
                 check_str(out.len(), span, limits)?;
             }
-            Ok(Value::Str(out))
+            Ok(Value::Str(out.into()))
         }
 
         // ---- json objects
         (Value::Object(o), "len") => Ok(Value::Int(o.fields.len() as i64)),
         (Value::Object(o), "keys") => Ok(Value::Vec(
-            o.fields.keys().map(|k| Value::Str(k.clone())).collect(),
+            o.fields.keys().map(|k| Value::Str(k.as_str().into())).collect(),
         )),
         (Value::Object(o), "values") => Ok(Value::Vec(o.fields.values().cloned().collect())),
         (Value::Object(o), "has") => Ok(Value::Bool(o.fields.contains_key(arg_str(0)?))),
@@ -842,7 +843,7 @@ pub fn mutate(
             let Value::Str(key) = next()? else {
                 return Err(err(span, "`remove` on an object expects a string key"));
             };
-            Ok(option_of(obj.fields.remove(&key)))
+            Ok(option_of(obj.fields.remove(key.as_str())))
         }
         ("reverse", Value::Vec(items)) => {
             items.reverse();
@@ -872,14 +873,36 @@ pub fn mutate(
     }
 }
 
+/// Sort in place, using rayon's parallel sort for big vectors when the
+/// `parallel` feature is on (below this size the thread pool overhead
+/// outweighs the gain).
 fn sort_values(items: &mut [Value], span: Span) -> Result<()> {
     let as_f64 = |v: &Value| match v {
         Value::Int(n) => *n as f64,
         Value::Float(x) => *x,
         _ => 0.0,
     };
+    #[cfg(feature = "parallel")]
+    let parallel = items.len() >= 65536;
+    #[cfg(not(feature = "parallel"))]
+    let parallel = false;
+
+    macro_rules! do_sort {
+        ($cmp:expr) => {
+            if parallel {
+                #[cfg(feature = "parallel")]
+                {
+                    use rayon::prelude::*;
+                    items.par_sort_by($cmp);
+                }
+            } else {
+                items.sort_by($cmp);
+            }
+        };
+    }
+
     if items.iter().all(|v| matches!(v, Value::Int(_))) {
-        items.sort_by(|a, b| match (a, b) {
+        do_sort!(|a: &Value, b: &Value| match (a, b) {
             (Value::Int(x), Value::Int(y)) => x.cmp(y),
             _ => Ordering::Equal,
         });
@@ -887,9 +910,11 @@ fn sort_values(items: &mut [Value], span: Span) -> Result<()> {
         .iter()
         .all(|v| matches!(v, Value::Int(_) | Value::Float(_)))
     {
-        items.sort_by(|a, b| as_f64(a).partial_cmp(&as_f64(b)).unwrap_or(Ordering::Equal));
+        do_sort!(|a: &Value, b: &Value| as_f64(a)
+            .partial_cmp(&as_f64(b))
+            .unwrap_or(Ordering::Equal));
     } else if items.iter().all(|v| matches!(v, Value::Str(_))) {
-        items.sort_by(|a, b| match (a, b) {
+        do_sort!(|a: &Value, b: &Value| match (a, b) {
             (Value::Str(x), Value::Str(y)) => x.cmp(y),
             _ => Ordering::Equal,
         });

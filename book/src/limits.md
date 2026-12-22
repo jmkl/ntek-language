@@ -28,6 +28,11 @@ engine.set_limits(Limits { max_steps: Some(100_000), ..Limits::default() });
 limits stay). The CLI exposes the same knobs as flags (see Running
 scripts and the CLI).
 
+The step count is enforced in batches of 1024 steps per thread, so a
+script can overshoot `max_steps` by up to ~1000 steps (per thread)
+before it is stopped. Time and abort checks happen at the same
+cadence.
+
 Cancellation: `engine.abort_handle()` gives a shareable token;
 `abort()` makes running evaluations fail at their next tick with
 “cancelled by host” (sticky until `reset()`). A host function blocked

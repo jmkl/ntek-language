@@ -840,7 +840,7 @@ mod tests {
         engine.register_raw_fn("fail", vec![], Type::Str, |_args| Err(Error::host("nope")));
         engine.register_raw_fn("greet", vec![Type::Str], Type::Str, |args| {
             let name = String::from_value(args[0].clone())?;
-            Ok(Value::Str(format!("hi {name}")))
+            Ok(Value::Str(format!("hi {name}").into()))
         });
         let script = engine
             .compile("fn get(): str { return greet(\"ann\"); } fn bad(): str { return fail(); }")

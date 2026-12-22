@@ -24,6 +24,10 @@ fn load(name: &str, _importer: &str) -> Result<String, String> {
         "noisy" => "print(\"side effect\");\n",
         "broken" => "fn f(): int { return \"s\"; }\n",
         "dup" => "fn double(x: int): int { return x; }\n",
+        "shapes" => {
+            "json Point = { x: int, y: int };\n\
+             fn Point::area(p: Point): int { return p.x * p.y; }\n"
+        }
         other => return Err(format!("no module `{other}`")),
     };
     Ok(source.to_string())
@@ -274,6 +278,27 @@ fn selective_import_errors_are_reported_at_the_import() {
         .compile("import util::strings; import util::strings;")
         .unwrap_err();
     assert!(e.message.contains("already imported in this file"), "{e}");
+}
+
+#[test]
+fn schema_methods_dispatch_across_modules() {
+    // The method is declared in the module; the call site is the root,
+    // which only knows the schema through `import`. Dispatch goes by the
+    // value's canonical type name, so no extra import is needed.
+    let out = run_with(
+        r#"
+        import shapes;
+        let p: shapes::Point = { x: 3, y: 4 };
+        print(p.area());
+        print(shapes::Point::area(p));
+        "#,
+        |e| {
+            e.set_module_loader(load);
+        },
+    )
+    .unwrap()
+    .1;
+    assert_eq!(out, ["12", "12"]);
 }
 
 #[test]

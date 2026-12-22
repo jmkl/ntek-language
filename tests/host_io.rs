@@ -138,7 +138,7 @@ fn env_args_and_clock() {
         .run(r#"fn go(): result<str, str> { return cwd(); } return go();"#)
         .unwrap();
     let expect = std::env::current_dir().unwrap().to_string_lossy().into_owned();
-    assert_eq!(v, Value::Result(Ok(Box::new(Value::Str(expect)))));
+    assert_eq!(v, Value::Result(Ok(Box::new(Value::Str(expect.into())))));
     let v = e
         .run(r#"if let some(p) = env("PATH") { return p.len() > 0; } return false;"#)
         .unwrap();
@@ -191,6 +191,40 @@ fn exec_success_captures_stdout() {
             other => panic!("expected string, got {other:?}"),
         },
         other => panic!("expected Ok result, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn exec_detached_and_kill_process() {
+    let root = temp_root("detached");
+    let mut e = engine(&root);
+    // A detached child returns its pid immediately and keeps running
+    // (ping.exe: a harmless target that nothing else in the test needs).
+    let v = e
+        .run(r#"return exec_detached(["ping", "-n", "20", "127.0.0.1"]);"#)
+        .unwrap();
+    let Value::Result(Ok(pid)) = v else {
+        panic!("expected ok pid, got {v:?}");
+    };
+    let Value::Int(pid) = *pid else {
+        panic!("expected int pid");
+    };
+    assert!(pid > 0);
+    // Killing by image name finds it, and a second kill finds nothing.
+    let v = e.run(r#"return kill_process("ping.exe");"#).unwrap();
+    assert_eq!(v, Value::Result(Ok(Box::new(Value::Bool(true)))));
+    let v = e.run(r#"return kill_process("ping.exe");"#).unwrap();
+    assert_eq!(v, Value::Result(Ok(Box::new(Value::Bool(false)))));
+    // Errors are result errors, not panics.
+    let v = e.run(r#"return exec_detached([]);"#).unwrap();
+    match v {
+        Value::Result(Err(m)) => match *m {
+            Value::Str(s) => assert!(s.contains("empty command"), "{s}"),
+            other => panic!("expected string error, got {other:?}"),
+        },
+        other => panic!("expected Err result, got {other:?}"),
     }
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -592,3 +626,4 @@ fn iso_date_helpers() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+

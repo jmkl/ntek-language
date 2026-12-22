@@ -58,7 +58,7 @@ fn defer_targets_host_functions_too() {
         |engine| {
             engine.register_fn(
                 "shout",
-                |s: String, n: i64| Value::Str(format!("{s}x{n}")),
+                |s: String, n: i64| Value::Str(format!("{s}x{n}").into()),
             );
         },
     )
@@ -67,7 +67,7 @@ fn defer_targets_host_functions_too() {
         v,
         Value::Deferred {
             name: "shout".to_string(),
-            args: vec![Value::Str("hi".to_string()), Value::Int(3)],
+            args: vec![Value::Str("hi".into()), Value::Int(3)],
         }
     );
 }

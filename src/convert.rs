@@ -130,13 +130,13 @@ impl Typed for String {
 }
 impl IntoValue for String {
     fn into_value(self) -> Value {
-        Value::Str(self)
+        Value::Str(self.into())
     }
 }
 impl FromValue for String {
     fn from_value(value: Value) -> Result<Self> {
         match value {
-            Value::Str(s) => Ok(s),
+            Value::Str(s) => Ok(s.to_string()),
             other => Err(mismatch("str", &other)),
         }
     }

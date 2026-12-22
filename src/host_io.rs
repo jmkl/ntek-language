@@ -90,6 +90,9 @@ fn ensure_parent(path: &Path, display: &str) -> Result<(), String> {
 
 fn copy_dir_recursive(src: &Path, dst: &Path, display: &str) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| io_err(display, &e))?;
+    // Walk first (cheap: one read_dir per directory), copying files in
+    // a second phase so the copies can run in parallel.
+    let mut files: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((source_dir, target_dir)) = stack.pop() {
         let entries = std::fs::read_dir(&source_dir).map_err(|e| io_err(display, &e))?;
@@ -101,9 +104,49 @@ fn copy_dir_recursive(src: &Path, dst: &Path, display: &str) -> Result<(), Strin
                 std::fs::create_dir_all(&target_path).map_err(|e| io_err(display, &e))?;
                 stack.push((source_path, target_path));
             } else {
-                std::fs::copy(&source_path, &target_path).map_err(|e| io_err(display, &e))?;
+                files.push((source_path, target_path));
             }
         }
+    }
+    copy_files(files, display)
+}
+
+/// Copy the collected files, in parallel with the `parallel` feature
+/// (a recursive copy is dominated by per-file metadata work, which
+/// overlaps well). Small jobs stay sequential: the pool overhead would
+/// outweigh the gain.
+#[cfg(feature = "parallel")]
+fn copy_files(
+    files: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    display: &str,
+) -> Result<(), String> {
+    use rayon::prelude::*;
+    if files.len() < 64 {
+        return copy_files_seq(files, display);
+    }
+    files
+        .par_iter()
+        .try_for_each(|(source, target)| {
+            std::fs::copy(source, target)
+                .map(|_| ())
+                .map_err(|e| io_err(display, &e))
+        })
+}
+
+#[cfg(not(feature = "parallel"))]
+fn copy_files(
+    files: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    display: &str,
+) -> Result<(), String> {
+    copy_files_seq(files, display)
+}
+
+fn copy_files_seq(
+    files: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    display: &str,
+) -> Result<(), String> {
+    for (source, target) in files {
+        std::fs::copy(&source, &target).map_err(|e| io_err(display, &e))?;
     }
     Ok(())
 }
@@ -213,6 +256,63 @@ fn run_exec(
             "exit code {code}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ))
+    }
+}
+
+/// Start `argv` without waiting for it (fire-and-forget), returning the
+/// child's process id. Output is discarded; the child keeps running
+/// after the script exits.
+fn run_detached(argv: &[String]) -> IoResult<i64> {
+    let Some(program) = argv.first() else {
+        return Err("exec_detached: empty command".to_string());
+    };
+    let child = std::process::Command::new(program)
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("exec_detached {program}: {e}"))?;
+    Ok(child.id() as i64)
+}
+
+/// Kill running processes by image name (e.g. `"shotr.exe"`).
+/// `ok(true)` when at least one was killed, `ok(false)` when none was
+/// running, `err(..)` on a real failure. Killed processes may take a
+/// moment to release their files: a short `sleep_ms` after it is
+/// sometimes still needed on Windows.
+fn kill_process(image: &str) -> IoResult<bool> {
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("taskkill")
+            .args(["/F", "/IM", image])
+            .output()
+            .map_err(|e| format!("kill_process {image}: {e}"))?;
+        let mut msg = String::from_utf8_lossy(&output.stdout).into_owned();
+        msg.push_str(&String::from_utf8_lossy(&output.stderr));
+        if output.status.success() {
+            return Ok(true);
+        }
+        // taskkill fails both when nothing matches and on real errors;
+        // its message is what tells them apart.
+        let lower = msg.to_lowercase();
+        if lower.contains("not found") || lower.contains("no running") {
+            Ok(false)
+        } else {
+            Err(format!("kill_process {image}: {}", msg.trim()))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let status = std::process::Command::new("pkill")
+            .args(["-f", image])
+            .status()
+            .map_err(|e| format!("kill_process {image}: {e}"))?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false), // pkill: nothing matched
+            other => Err(format!("kill_process {image}: pkill exited {other:?}")),
+        }
     }
 }
 
@@ -605,7 +705,8 @@ fn parse_iso_ms(text: &str) -> Option<i64> {
 /// `file_info`, `touch`, `temp_dir`, `temp_file`, `which`, `env`, `cwd`,
 /// `args`, `read_stdin`, `read_line`, `eprint`, `now_ms`,
 /// the lexical `path_*` helpers, `glob`, `now_iso`/`format_iso`/
-/// `parse_iso`, plus `exit`/`exec`/`exec_with` when allowed.
+/// `parse_iso`, plus `exit`/`exec`/`exec_with`/`exec_detached`/
+/// `kill_process` when allowed.
 /// (No `set_env`: mutating the process environment is not offered.)
 pub fn register_io_fns(engine: &mut Engine, options: IoOptions) -> &mut Engine {
     let state = Arc::new(IoState::new(options.fs_root));
@@ -952,6 +1053,12 @@ pub fn register_io_fns(engine: &mut Engine, options: IoOptions) -> &mut Engine {
                 run_exec(&argv, stdin_data, cwd, &env_pairs)
             },
         );
+        engine.register_fn("exec_detached", |argv: Vec<String>| -> IoResult<i64> {
+            run_detached(&argv)
+        });
+        engine.register_fn("kill_process", |image: String| -> IoResult<bool> {
+            kill_process(&image)
+        });
     }
 
     engine

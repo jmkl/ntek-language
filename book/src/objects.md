@@ -58,6 +58,71 @@ print(d.b);            // null
 A typed `option<...>` slot (a variable, parameter, or schema field)
 keeps the real option instead.
 
+## Copying with changes: `..base`
+
+An object literal can end with `..base` to start from another value and
+override some fields (struct update):
+
+```ntek
+json Point = { x: int, y: int };
+let p: Point = { x: 1, y: 2 };
+
+let q: Point = { x: 10, ..p };   // p with x replaced
+print(q);                        // {"x": 10, "y": 2}
+```
+
+The base must be the schema you are building (or, in a `json` literal,
+any object). Fields you write before the spread win.
+
+## Methods on your types
+
+A function whose name starts with a type name is a method of that type:
+
+```ntek
+json Point = { x: int, y: int };
+
+fn Point::len(p: Point): float {
+    return sqrt(p.x * p.x + p.y * p.y);
+}
+
+let p: Point = { x: 3, y: 4 };
+print(p.len());        // 5.0
+print(Point::len(p));  // the same call, written out
+```
+
+The receiver is just the first parameter (there is no `self`). A method
+must not reuse the name of a built-in method of its type: `fn vec::len`
+or `fn Point::len` is an error, because `len()` already exists there.
+
+The type can be a primitive too:
+
+```ntek
+fn int::double(x: int): int { return x * 2; }
+
+let n = 21;
+print(n.double());      // 42
+print(int::double(n));  // 42
+```
+
+`fn str::shout(s: str)` gives `"hi".shout()`; `str::len` is not allowed
+(the built-in already has that name).
+
+Generic types are prefixed with their base name (`vec::`, `option::`,
+`result::`, `task::`, `tuple::`), and the receiver parameter decides
+which concrete types the method accepts (`json` accepts any):
+
+```ntek
+fn vec::sum(d: json): int {
+    let total = 0;
+    for x in d { total += x.as_int().unwrap_or(0); }
+    return total;
+}
+
+let d: vec<int> = [10, 11];
+print(d.sum());      // 21
+print(vec::sum(d));  // 21
+```
+
 ## json methods
 
 | Method | Gives |

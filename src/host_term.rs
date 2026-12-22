@@ -118,7 +118,7 @@ fn draw_menu(
                 buf,
                 SetAttribute(Attribute::Bold),
                 SetForegroundColor(Color::Yellow),
-                Print(">"),
+                Print("›"),
             );
         } else {
             let _ = queue!(buf, Print(" "));

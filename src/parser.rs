@@ -106,7 +106,7 @@ impl Parser {
             TokenKind::Match => {
                 self.advance();
                 let scrutinee = self.parse_expr()?;
-                let arms = self.parse_match_arms(true)?;
+                let arms = self.parse_match_arms()?;
                 StmtKind::Match { scrutinee, arms }
             }
             TokenKind::Import => self.parse_import()?,
@@ -292,7 +292,16 @@ impl Parser {
     /// `"fn" identifier "(" [ parameters ] ")" [ ":" type ] block`
     fn parse_fn_decl(&mut self) -> Result<FnDecl> {
         self.advance(); // fn
-        let name = self.expect_ident()?;
+        let mut name = self.expect_ident()?;
+        // `fn Point::len(..)`: a method is an ordinary function whose name
+        // is prefixed with its type (`Point::len`); method-call syntax
+        // `p.len()` resolves that name.
+        while self.eat(&TokenKind::ColonColon) {
+            let seg = self.expect_ident()?;
+            name.name.push_str("::");
+            name.name.push_str(&seg.name);
+            name.span = name.span.to(seg.span);
+        }
         self.expect(&TokenKind::LParen)?;
 
         let mut params = Vec::new();
@@ -457,7 +466,7 @@ impl Parser {
 
     /// `{ pattern => body, ... }`. As a statement an arm body may be a block;
     /// as an expression every body is an expression (`{` starts an object).
-    fn parse_match_arms(&mut self, as_statement: bool) -> Result<Vec<MatchArm>> {
+    fn parse_match_arms(&mut self) -> Result<Vec<MatchArm>> {
         let open = self.expect(&TokenKind::LBrace)?;
         let mut arms = Vec::new();
         while !self.check(&TokenKind::RBrace) {
@@ -470,7 +479,10 @@ impl Parser {
             let start = self.peek().span;
             let pattern = self.parse_pat()?;
             self.expect(&TokenKind::FatArrow)?;
-            let body = if as_statement && self.check(&TokenKind::LBrace) {
+            // `{` after `=>` is always a block (Rust's rule): a block arm
+            // in value position contributes its tail value. An object
+            // literal arm needs parentheses: `_ => ({ a: 1 })`.
+            let body = if self.check(&TokenKind::LBrace) {
                 ArmBody::Block(self.parse_block()?)
             } else {
                 ArmBody::Expr(self.parse_expr()?)
@@ -1216,13 +1228,23 @@ impl Parser {
             TokenKind::Match => {
                 self.advance();
                 let scrutinee = self.parse_expr()?;
-                let arms = self.parse_match_arms(false)?;
+                let arms = self.parse_match_arms()?;
                 let span = tok.span.to(self.prev_span());
                 return Ok(Expr {
                     kind: ExprKind::Match {
                         scrutinee: Box::new(scrutinee),
                         arms,
                     },
+                    span,
+                });
+            }
+            // `if` in expression position: `let x = if c { 1 } else { 2 };`
+            // (the branches' tails are the values; `else` is required).
+            TokenKind::If => {
+                let i = self.parse_if()?;
+                let span = tok.span.to(self.prev_span());
+                return Ok(Expr {
+                    kind: ExprKind::If(Box::new(i)),
                     span,
                 });
             }
@@ -1380,6 +1402,12 @@ impl Parser {
         let open = self.expect(&TokenKind::LBrace)?;
         let mut fields = Vec::new();
         while !self.check(&TokenKind::RBrace) {
+            // `..base` (struct update) is only allowed as the last entry.
+            if self.eat(&TokenKind::DotDot) {
+                let base = self.parse_expr()?;
+                fields.push(ObjectField::Spread(base));
+                break;
+            }
             // Keys may be identifiers or JSON-style string literals.
             let name = match self.peek().kind.clone() {
                 TokenKind::Str(s) => {
@@ -1400,7 +1428,7 @@ impl Parser {
             };
             self.expect(&TokenKind::Colon)?;
             let value = self.parse_expr()?;
-            fields.push(ObjectField { name, value });
+            fields.push(ObjectField::Field { name, value });
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -2035,3 +2063,4 @@ fn is_screaming_snake(name: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
         && name.chars().any(|c| c.is_ascii_uppercase())
 }
+

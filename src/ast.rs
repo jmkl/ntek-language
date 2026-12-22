@@ -392,6 +392,9 @@ pub enum ExprKind {
         scrutinee: Box<Expr>,
         arms: Vec<MatchArm>,
     },
+    /// `if cond { .. } else { .. }` used as an expression: each branch
+    /// block's tail is its value, so an `else` is required.
+    If(Box<IfStmt>),
     /// `decode<T>(json)` (`from_text == false`) or `deserialize<T>(text)`.
     Decode {
         from_text: bool,
@@ -448,10 +451,13 @@ pub enum TemplatePiece {
     Expr(Expr),
 }
 
+/// One entry of an object literal: `name: value`, or a spread
+/// `..base` (struct update: start from `base`'s fields). A spread is
+/// only allowed as the last entry.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ObjectField {
-    pub name: Ident,
-    pub value: Expr,
+pub enum ObjectField {
+    Field { name: Ident, value: Expr },
+    Spread(Expr),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

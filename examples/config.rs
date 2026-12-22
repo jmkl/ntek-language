@@ -70,7 +70,7 @@ impl Default for Config {
 fn str_field(o: &ntek::value::Object, name: &str) -> Result<Option<String>, Error> {
     match o.fields.get(name) {
         None => Ok(None),
-        Some(Value::Str(s)) => Ok(Some(s.clone())),
+        Some(Value::Str(s)) => Ok(Some(s.to_string())),
         Some(other) => Err(Error::host(format!(
             "config field `{name}`: expected str, got {}",
             other.type_of()

@@ -11,11 +11,14 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::ast::{
     ArmBody, AssignOp, BinaryOp, BindPat, Block, ElseBranch, Expr, ExprKind, FnDecl, Ident, IfCond,
-    IfStmt, JsDecl, LambdaBody, MatchArm, Pat, PatKind, Pattern, Stmt, StmtKind, TemplatePiece,
-    UnaryOp,
+    IfStmt, JsDecl, LambdaBody, MatchArm, ObjectField, Pat, PatKind, Pattern, Stmt, StmtKind,
+    TemplatePiece, UnaryOp,
 };
 use std::sync::{Arc, Mutex};
-use crate::check::{SOFT_BUILTINS, expr_key, resolve_type};
+use crate::check::{
+    COERCE_FLOAT, COERCE_NULL_NONE, COERCE_OPTION_JSON, COERCE_WRAP_OK, COERCE_WRAP_SOME,
+    SOFT_BUILTINS, expr_key, resolve_type,
+};
 use crate::env::Env;
 use crate::error::{Error, Result};
 use crate::host::HostRegistry;
@@ -107,12 +110,15 @@ pub struct Interpreter<'a> {
     print: Arc<dyn Fn(&str) + Send + Sync>,
     script_arc: Arc<ScriptInner>,
     /// Script functions by canonical module-qualified key.
-    fns: HashMap<String, std::rc::Rc<FnDecl>>,
+    fns: crate::check::FastMap<String, std::rc::Rc<FnDecl>>,
     env: Env,
     depth: usize,
     /// Return types of enclosing user-function calls (for `?`).
     fn_rets: Vec<Type>,
     limits: Limits,
+    /// Steps counted locally since the last flush into `ctx.steps`
+    /// (see [`Interpreter::tick`]).
+    steps: u64,
     ctx: Arc<RunCtx>,
     /// Tasks spawned by this interpreter, joined implicitly when
     /// the run (or the owning task) finishes.
@@ -156,7 +162,7 @@ impl<'a> Interpreter<'a> {
         script: Arc<ScriptInner>,
         limits: Limits,
     ) -> Self {
-        let mut fns = HashMap::new();
+        let mut fns = crate::check::FastMap::default();
         for stmt in &script.program.items {
             if let StmtKind::Fn(f) = &stmt.kind {
                 fns.insert(
@@ -188,6 +194,7 @@ impl<'a> Interpreter<'a> {
             depth: 0,
             fn_rets: Vec::new(),
             limits,
+            steps: 0,
             ctx,
             tasks: Vec::new(),
         }
@@ -216,27 +223,65 @@ impl<'a> Interpreter<'a> {
         &self.script_arc
     }
 
-    /// Canonical script-function key for a bare name referenced at
-    /// `span`, if one is registered.
-    fn fn_key(&self, name: &str, span: Span) -> Option<String> {
-        item_candidates(self.script(), span, name)
-            .into_iter()
-            .find(|k| self.fns.contains_key(k))
-    }
-
-    /// The environment key a bare variable name at `span` resolves
-    /// to: the name itself when a local/main binding exists,
-    /// otherwise its canonical module key when present.
-    fn var_key(&self, name: &str, span: Span) -> String {
-        if self.env.get(name).is_some() {
-            return name.to_string();
+    /// Possible canonical keys of a bare name beyond the name itself:
+    /// its own module's qualified key and any selective import. Empty
+    /// (and allocation-free) for the common root-script case.
+    fn other_candidates(&self, name: &str, span: Span) -> Vec<String> {
+        let Some(m) = self.script().program.modules.get(span.file as usize) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if !m.prefix.is_empty() {
+            out.push(format!("{}::{name}", m.prefix));
         }
-        for cand in item_candidates(self.script(), span, name) {
-            if self.env.get(&cand).is_some() {
-                return cand;
+        if let Some(sel) = m.selective.get(name) {
+            if !out.contains(sel) {
+                out.push(sel.clone());
             }
         }
-        name.to_string()
+        out
+    }
+
+    /// Canonical script-function key for a bare name referenced at
+    /// `span`, if one is registered.
+    fn fn_key(&self, name: &str, span: Span) -> Option<&str> {
+        if let Some((k, _)) = self.fns.get_key_value(name) {
+            return Some(k.as_str());
+        }
+        for cand in self.other_candidates(name, span) {
+            if let Some((k, _)) = self.fns.get_key_value(&cand) {
+                return Some(k.as_str());
+            }
+        }
+        None
+    }
+
+    /// Read a bare variable at `span`: the plain name first, then its
+    /// module-qualified candidates. One lookup in the common case.
+    fn env_get(&self, name: &str, span: Span) -> Option<&Value> {
+        if let Some(v) = self.env.get(name) {
+            return Some(v);
+        }
+        for cand in self.other_candidates(name, span) {
+            if let Some(v) = self.env.get(&cand) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// Mutable variant of [`Interpreter::env_get`] (assignment).
+    fn env_get_mut(&mut self, name: &str, span: Span) -> Option<&mut crate::env::Binding> {
+        if self.env.get(name).is_some() {
+            return self.env.get_binding_mut(name);
+        }
+        let cands = self.other_candidates(name, span);
+        for cand in cands {
+            if self.env.get(&cand).is_some() {
+                return self.env.get_binding_mut(&cand);
+            }
+        }
+        None
     }
 
     /// Owned `(name, name span, initializer, declared type)` for every
@@ -450,34 +495,48 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Count one unit of work; fails when the step or time budget is spent.
+    ///
+    /// The count is kept locally and flushed into the shared budget once
+    /// per 1024 steps, so the per-node cost is an increment instead of an
+    /// atomic read-modify-write. Limits may therefore be noticed up to
+    /// 1023 steps late (per thread) — fine for a safety budget.
     fn tick(&mut self, span: Span) -> Result<()> {
-        let steps = self
+        self.steps += 1;
+        if self.steps % 1024 != 0 {
+            return if self.steps == 1 {
+                self.check_sample(span, self.steps)
+            } else {
+                Ok(())
+            };
+        }
+        let total = self
             .ctx
             .steps
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
+            .fetch_add(1024, std::sync::atomic::Ordering::Relaxed)
+            + 1024;
+        self.check_sample(span, total)
+    }
+
+    /// The limit/abort/time checks, run on each 1024-step sample (and on
+    /// the first tick, so even tiny scripts observe a sticky abort flag).
+    fn check_sample(&self, span: Span, total: u64) -> Result<()> {
         if let Some(max) = self.limits.max_steps {
-            if steps > max {
+            if total > max {
                 return Err(Error::runtime(
                     format!("step limit exceeded ({max} steps)"),
                     Some(span),
                 ));
             }
         }
-        // Abort is sampled every 1024 steps (and on the first tick, so
-        // even tiny scripts observe a sticky abort flag); the atomic
-        // load stays off the per-step hot path.
-        if steps % 1024 == 0 || steps == 1 {
-            if self.ctx.abort.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(Error::runtime("cancelled by host", Some(span)));
-            }
-            if let Some(limit) = self.limits.max_duration {
-                if self.ctx.started.elapsed() > limit {
-                    return Err(Error::runtime(
-                        format!("time limit exceeded ({} ms)", limit.as_millis()),
-                        Some(span),
-                    ));
-                }
+        if self.ctx.abort.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(Error::runtime("cancelled by host", Some(span)));
+        }
+        if let Some(limit) = self.limits.max_duration {
+            if self.ctx.started.elapsed() > limit {
+                return Err(Error::runtime(
+                    format!("time limit exceeded ({} ms)", limit.as_millis()),
+                    Some(span),
+                ));
             }
         }
         Ok(())
@@ -594,8 +653,7 @@ impl<'a> Interpreter<'a> {
         let script = self.script_arc.clone();
         let Some((key, decl)) = self
             .fns
-            .iter()
-            .find(|(k, _)| k.as_str() == name)
+            .get_key_value(name)
             .map(|(k, d)| (k.clone(), d.clone()))
         else {
             return Err(Error::runtime(format!("no function named `{name}`"), None));
@@ -819,7 +877,7 @@ impl<'a> Interpreter<'a> {
                         .into_iter()
                         .map(|(k, v)| {
                             vec![
-                                (vars[0].name.clone(), Value::Str(k), false),
+                                (vars[0].name.clone(), Value::Str(k.into()), false),
                                 (vars[1].name.clone(), v, false),
                             ]
                         })
@@ -913,19 +971,26 @@ impl<'a> Interpreter<'a> {
 
     // ---- expressions -------------------------------------------------------------
 
-    /// Evaluate, applying the checker's recorded `int -> float` conversion.
+    /// Evaluate, applying the checker's recorded runtime conversions
+    /// (one lookup per expression; see `TypeInfo::coercions`).
     fn eval_expr(&mut self, expr: &Expr) -> std::result::Result<Value, EvalError> {
         let value = self.eval_inner(expr)?;
-        let info = &self.script().info;
-        let key = expr_key(expr);
+        let flags = self
+            .script()
+            .info
+            .coercions
+            .get(&expr_key(expr))
+            .copied()
+            .unwrap_or(0);
+        if flags == 0 {
+            return Ok(value);
+        }
         let value = match value {
-            Value::Int(n) if info.float_coercions.contains(&key) => Value::Float(n as f64),
-            Value::Null if info.null_as_none.contains(&key) => return Ok(Value::Option(None)),
+            Value::Int(n) if flags & COERCE_FLOAT != 0 => Value::Float(n as f64),
+            Value::Null if flags & COERCE_NULL_NONE != 0 => return Ok(Value::Option(None)),
             other => other,
         };
-        // An option entering dynamic json is stored as the JSON it
-        // stands for (see `TypeInfo::option_to_json`).
-        let value = if info.option_to_json.contains(&key) {
+        let value = if flags & COERCE_OPTION_JSON != 0 {
             match value {
                 Value::Option(Some(inner)) => *inner,
                 Value::Option(None) => Value::Null,
@@ -934,13 +999,13 @@ impl<'a> Interpreter<'a> {
         } else {
             value
         };
-        if info.wrap_some.contains(&key) {
+        if flags & COERCE_WRAP_SOME != 0 {
             if is_container(&value) {
                 self.check_depth(&value, expr.span)?;
             }
             return Ok(Value::Option(Some(Box::new(value))));
         }
-        if info.wrap_ok.contains(&key) {
+        if flags & COERCE_WRAP_OK != 0 {
             if is_container(&value) {
                 self.check_depth(&value, expr.span)?;
             }
@@ -974,11 +1039,10 @@ impl<'a> Interpreter<'a> {
         match &e.kind {
             ExprKind::Int(n) => Ok(Value::Int(*n)),
             ExprKind::Float(x) => Ok(Value::Float(*x)),
-            ExprKind::Str(s) => Ok(Value::Str(s.clone())),
+            ExprKind::Str(s) => Ok(Value::Str(s.as_str().into())),
             ExprKind::Bool(b) => Ok(Value::Bool(*b)),
             ExprKind::Ident(name) => {
-                let key = self.var_key(name, e.span);
-                if let Some(v) = self.env.get(&key) {
+                if let Some(v) = self.env_get(name, e.span) {
                     return Ok(v.clone());
                 }
                 match name.as_str() {
@@ -1018,12 +1082,50 @@ impl<'a> Interpreter<'a> {
                 Ok(result)
             }
             ExprKind::Object(fields) => {
-                let mut map = BTreeMap::new();
+                // Evaluate in source order (side effects stay ordered),
+                // then assemble: spread base fields first, named fields
+                // override them (struct update).
+                let mut named: Vec<(String, Value)> = Vec::new();
+                let mut base_fields: Option<BTreeMap<String, Value>> = None;
                 for f in fields {
-                    let v = self.eval_expr(&f.value)?;
-                    map.insert(f.name.name.clone(), v);
+                    match f {
+                        ObjectField::Field { name, value } => {
+                            named.push((name.name.clone(), self.eval_expr(value)?));
+                        }
+                        ObjectField::Spread(base) => match self.eval_expr(base)? {
+                            Value::Object(o) => base_fields = Some(o.fields),
+                            other => {
+                                return Err(Error::runtime(
+                                    format!(
+                                        "cannot spread `{}` into an object",
+                                        other.type_of()
+                                    ),
+                                    Some(base.span),
+                                )
+                                .into())
+                            }
+                        },
+                    }
+                }
+                let mut map = base_fields.unwrap_or_default();
+                for (k, v) in named {
+                    map.insert(k, v);
                 }
                 let type_name = self.script().info.object_types.get(&expr_key(e)).cloned();
+                // Dynamic data never hides an option wrapper (the rule the
+                // checker applies to named fields via `coerce`); spread
+                // fields have no expression to record it on, so apply it
+                // here. Idempotent for the named ones.
+                if type_name.is_none() {
+                    for v in map.values_mut() {
+                        let old = std::mem::replace(v, Value::Null);
+                        *v = match old {
+                            Value::Option(Some(inner)) => *inner,
+                            Value::Option(None) => Value::Null,
+                            other => other,
+                        };
+                    }
+                }
                 let nested = map.values().any(is_container);
                 let result = Value::Object(Object {
                     type_name,
@@ -1121,6 +1223,16 @@ impl<'a> Interpreter<'a> {
                 Err(Error::runtime("unresolved path", Some(e.span)).into())
             }
             ExprKind::Match { scrutinee, arms } => self.eval_match(scrutinee, arms, e.span),
+            ExprKind::If(i) => match self.exec_if(i)? {
+                Flow::Value(v) => Ok(v),
+                Flow::Return(v) => Err(EvalError::EarlyReturn(v)),
+                Flow::Normal => Ok(Value::Void),
+                Flow::Break | Flow::Continue => Err(Error::runtime(
+                    "`break`/`continue` cannot leave an `if` used as a value",
+                    Some(e.span),
+                )
+                .into()),
+            },
             ExprKind::Template(pieces) => {
                 let mut out = String::new();
                 for piece in pieces {
@@ -1133,7 +1245,7 @@ impl<'a> Interpreter<'a> {
                     }
                     self.check_str_len(out.len(), e.span)?;
                 }
-                Ok(Value::Str(out))
+                Ok(Value::Str(out.into()))
             }
             ExprKind::Decode { from_text, arg, .. } => {
                 let script = self.script_arc.clone();
@@ -1151,7 +1263,7 @@ impl<'a> Interpreter<'a> {
                     match json::parse(text) {
                         Ok(v) => v,
                         Err(err) => {
-                            return Ok(Value::Result(Err(Box::new(Value::Str(err.message)))));
+                            return Ok(Value::Result(Err(Box::new(Value::Str(err.message.into())))));
                         }
                     }
                 } else {
@@ -1159,7 +1271,7 @@ impl<'a> Interpreter<'a> {
                 };
                 Ok(match json::decode(&tree, ty, &script.info) {
                     Ok(v) => Value::Result(Ok(Box::new(v))),
-                    Err(msg) => Value::Result(Err(Box::new(Value::Str(msg)))),
+                    Err(msg) => Value::Result(Err(Box::new(Value::Str(msg.into())))),
                 })
             }
             ExprKind::Call { callee, args } => match &callee.kind {
@@ -1210,7 +1322,7 @@ impl<'a> Interpreter<'a> {
             ExprKind::Try(inner) => match self.eval_expr(inner) {
                 Ok(v) => Ok(Value::Result(Ok(Box::new(v)))),
                 Err(EvalError::Runtime(e)) => {
-                    Ok(Value::Result(Err(Box::new(Value::Str(e.message)))))
+                    Ok(Value::Result(Err(Box::new(Value::Str(e.message.into())))))
                 }
                 Err(early) => Err(early),
             },
@@ -1314,15 +1426,12 @@ impl<'a> Interpreter<'a> {
     /// the containers along the way.
     fn place_ref(&mut self, expr: &Expr) -> std::result::Result<&Value, EvalError> {
         match &expr.kind {
-            ExprKind::Ident(name) => {
-                let key = self.var_key(name, expr.span);
-                self.env.get(&key).ok_or_else(|| {
-                    EvalError::Runtime(Error::runtime(
-                        format!("undefined variable `{name}`"),
-                        Some(expr.span),
-                    ))
-                })
-            }
+            ExprKind::Ident(name) => self.env_get(name, expr.span).ok_or_else(|| {
+                EvalError::Runtime(Error::runtime(
+                    format!("undefined variable `{name}`"),
+                    Some(expr.span),
+                ))
+            }),
             ExprKind::Field { target, name } => {
                 let base = self.place_ref(target)?;
                 field_ref(base, &name.name, expr.span).map_err(EvalError::from)
@@ -1346,7 +1455,7 @@ impl<'a> Interpreter<'a> {
     ) -> std::result::Result<&mut Value, EvalError> {
         let max_len = self.limits.max_collection_len;
         match &expr.kind {
-            ExprKind::Ident(name) => match self.env.get_binding_mut(&self.var_key(name, expr.span)) {
+            ExprKind::Ident(name) => match self.env_get_mut(name, expr.span) {
                 Some(b) if b.mutable => Ok(&mut b.value),
                 Some(_) => Err(Error::runtime(
                     format!("cannot modify constant `{name}`"),
@@ -1442,38 +1551,64 @@ impl<'a> Interpreter<'a> {
                 .into()),
             };
         }
-        if segments.len() == 2 {
+        let display = segments
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        if segments.len() >= 2 {
             let module = self.script().program.modules.get(e.span.file as usize);
             if let Some(prefix) = module.and_then(|m| m.bindings.get(&segments[0].name)) {
-                let key = format!("{}::{}", prefix, segments[1].name);
-                if let Some(f) = self.env.get(&key).cloned() {
-                    match f {
-                        Value::Function(_) | Value::Js(_) => {
-                            return self.call_fn_value(&f, values, e.span)
+                let rest = segments[1..]
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                let key = format!("{prefix}::{rest}");
+                if segments.len() == 2 {
+                    if let Some(f) = self.env.get(&key).cloned() {
+                        match f {
+                            Value::Function(_) | Value::Js(_) => {
+                                return self.call_fn_value(&f, values, e.span)
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 if let Some(decl) = self.fns.get(&key).cloned() {
-                    let aligned = match self.script().info.call_orders.get(&expr_key(e)) {
-                        Some(order) => order
-                            .iter()
-                            .map(|slot| slot.map(|ai| values[ai].clone()))
-                            .collect::<Vec<_>>(),
-                        None => values.into_iter().map(Some).collect(),
-                    };
-                    return self.call_user_aligned(&decl, aligned, Some(e.span));
+                    return self.call_aligned(e, decl, values);
                 }
+            } else if let Some(decl) = self
+                .fn_key(&display, e.span)
+                .and_then(|k| self.fns.get(k).cloned())
+            {
+                // `Point::len(p)`: a method called like a plain function.
+                return self.call_aligned(e, decl, values);
             }
         }
         Err(Error::runtime(
-            format!(
-                "unknown function `{}`",
-                segments.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("::")
-            ),
+            format!("unknown function `{display}`"),
             Some(e.span),
         )
         .into())
+    }
+
+    /// Call a script function with the source-order argument values,
+    /// honouring the checker's named-argument binding for this call.
+    fn call_aligned(
+        &mut self,
+        e: &Expr,
+        decl: std::rc::Rc<FnDecl>,
+        values: Vec<Value>,
+    ) -> std::result::Result<Value, EvalError> {
+        let aligned = match self.script().info.call_orders.get(&expr_key(e)) {
+            Some(order) => order
+                .iter()
+                .map(|slot| slot.map(|ai| values[ai].clone()))
+                .collect::<Vec<_>>(),
+            None => values.into_iter().map(Some).collect(),
+        };
+        self.call_user_aligned(&decl, aligned, Some(e.span))
     }
 
     /// `spawn(closure)`: run the closure on a new thread and return
@@ -1691,8 +1826,7 @@ impl<'a> Interpreter<'a> {
 
         // A closure stored in a variable shadows functions/host fns of
         // the same name in call position (lexical binding wins).
-        let var_key = self.var_key(name, e.span);
-        if let Some(f) = self.env.get(&var_key).cloned() {
+        if let Some(f) = self.env_get(name, e.span).cloned() {
             match f {
                 Value::Function(_) => return self.call_fn_value(&f, values, e.span),
                 Value::Js(def) => return self.bind_js_call(&def, values, e.span),
@@ -1746,7 +1880,7 @@ impl<'a> Interpreter<'a> {
                 };
                 let line = match value {
                     Value::Str(text) => text,
-                    other => other.to_string(),
+                    other => other.to_string().into(),
                 };
                 let printed = self
                     .ctx
@@ -1776,7 +1910,7 @@ impl<'a> Interpreter<'a> {
                 return match values.first() {
                     Some(Value::Str(text)) => Ok(match json::parse(text) {
                         Ok(v) => Value::Result(Ok(Box::new(v))),
-                        Err(err) => Value::Result(Err(Box::new(Value::Str(err.message)))),
+                        Err(err) => Value::Result(Err(Box::new(Value::Str(err.message.into())))),
                     }),
                     _ => Err(Error::runtime("json_parse expects a string", Some(e.span)).into()),
                 };
@@ -1788,7 +1922,7 @@ impl<'a> Interpreter<'a> {
                             .render()
                             .map_err(|msg| Error::runtime(msg, Some(e.span)))?;
                         self.check_str_len(text.len(), e.span)?;
-                        Ok(Value::Str(text))
+                        Ok(Value::Str(text.into()))
                     }
                     Some(v) => {
                         let text = if name == "serialize" {
@@ -1798,7 +1932,7 @@ impl<'a> Interpreter<'a> {
                         };
                         let text = text.map_err(|err| at(err, e.span))?;
                         self.check_str_len(text.len(), e.span)?;
-                        Ok(Value::Str(text))
+                        Ok(Value::Str(text.into()))
                     }
                     None => Err(Error::runtime("serialize expects a value", Some(e.span)).into()),
                 };
@@ -1818,7 +1952,7 @@ impl<'a> Interpreter<'a> {
 
         if let Some(decl) = self
             .fn_key(name, e.span)
-            .and_then(|k| self.fns.get(&k).cloned())
+            .and_then(|k| self.fns.get(k).cloned())
         {
             // Named-argument calls carry a checker-recorded binding
             // (parameter index -> source argument index); reorder the
@@ -1894,10 +2028,19 @@ impl<'a> Interpreter<'a> {
                 self.env.pop_scope();
                 result
             }
-            ArmBody::Block(_) => Err(Error::runtime(
-                "a block arm cannot be used in a `match` that produces a value",
-                Some(arm.span),
-            ).into()),
+            // A block arm's tail is the arm's value; `return` inside it
+            // leaves the enclosing function (carried as EarlyReturn),
+            // like any other early return during expression evaluation.
+            ArmBody::Block(b) => match self.exec_block_with(b, bindings)? {
+                Flow::Value(v) => Ok(v),
+                Flow::Return(v) => Err(EvalError::EarlyReturn(v)),
+                Flow::Normal => Ok(Value::Void),
+                Flow::Break | Flow::Continue => Err(Error::runtime(
+                    "`break`/`continue` cannot leave a `match` used as a value",
+                    Some(arm.span),
+                )
+                .into()),
+            },
         }
     }
 
@@ -1952,6 +2095,33 @@ impl<'a> Interpreter<'a> {
             values.push(self.eval_expr(a)?);
         }
         let limits = self.limits;
+        // A call the checker resolved to a schema method (`fn Point::len`):
+        // the receiver becomes the first argument. Values are copies, so a
+        // method cannot mutate the caller's receiver in place.
+        if let Some(key) = self
+            .script()
+            .info
+            .method_calls
+            .get(&expr_key(e))
+            .cloned()
+        {
+            let recv = if is_place(target) {
+                self.place_ref(target)?.clone()
+            } else {
+                self.eval_expr(target)?
+            };
+            let Some(decl) = self.fns.get(&key).cloned() else {
+                return Err(Error::runtime(
+                    format!("no function named `{key}`"),
+                    Some(e.span),
+                )
+                .into());
+            };
+            let mut argv = Vec::with_capacity(values.len() + 1);
+            argv.push(Some(recv));
+            argv.extend(values.into_iter().map(Some));
+            return self.call_user_aligned(&decl, argv, Some(e.span));
+        }
         // `task.join()` waits for the worker and yields its
         // `result<T, str>`; anything the task flushed to `@global`
         // becomes visible here (see `refresh_globals`).
@@ -1969,7 +2139,7 @@ impl<'a> Interpreter<'a> {
                 self.refresh_globals();
                 return Ok(Value::Result(match result {
                     Ok(v) => Ok(Box::new(v)),
-                    Err(msg) => Err(Box::new(Value::Str(msg))),
+                    Err(msg) => Err(Box::new(Value::Str(msg.into()))),
                 }));
             }
             return stdlib::call_method(name, &recv, &values, e.span, &limits)
@@ -2366,7 +2536,7 @@ fn index_ref<'v>(base: &'v Value, idx: &Value, span: Span) -> Result<&'v Value> 
     match (base, idx) {
         (Value::Object(obj), Value::Str(key)) => obj
             .fields
-            .get(key)
+            .get(key.as_str())
             .ok_or_else(|| Error::runtime(format!("no field `{key}`"), Some(span))),
         (Value::Vec(items) | Value::Tuple(items), Value::Int(i)) => {
             if *i < 0 || (*i as usize) >= items.len() {
@@ -2444,7 +2614,13 @@ fn binary_op(op: BinaryOp, l: Value, r: Value, span: Span) -> Result<Value> {
     match (&l, &r) {
         (Value::Int(a), Value::Int(b)) => int_op(op, *a, *b, span),
         (Value::Str(a), Value::Str(b)) => match op {
-            BinaryOp::Add => Ok(Value::Str(format!("{a}{b}"))),
+            BinaryOp::Add => {
+                // Direct concatenation; `format!` costs more than the copy.
+                let mut out = String::with_capacity(a.len() + b.len());
+                out.push_str(a);
+                out.push_str(b);
+                Ok(Value::Str(out))
+            }
             BinaryOp::Lt => Ok(Value::Bool(a < b)),
             BinaryOp::Gt => Ok(Value::Bool(a > b)),
             BinaryOp::Le => Ok(Value::Bool(a <= b)),

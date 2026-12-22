@@ -503,8 +503,10 @@ not panics.
   forward references, recursion (depth limit 128), return-path checking,
   and implicit returns (a body's last expression, including a final
   `if`/`match`, is the return value).
-- `json Name = {..};` schemas, object literals checked against them, dynamic
-  `json` objects (new fields may be added by assignment).
+- `json Name = {..};` schemas, object literals checked against them
+  (including struct update `{ x: 10, ..p }`), methods declared as
+  `fn Point::len(p: Point)` and called `p.len()`, dynamic `json` objects
+  (new fields may be added by assignment).
 - `vec<T>` with indexing, `push`, `len`; `option<T>` / `result<T, E>` values
   (`some(..)`/`ok(..)`/`err(..)` constructors, `unwrap_or(fallback)`; `null`
   becomes `none` where an `option<T>` is expected).

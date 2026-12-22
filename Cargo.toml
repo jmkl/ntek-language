@@ -24,7 +24,7 @@ members = ["crates/ntek-derive", "crates/ntek-lsp"]
 exclude = ["tree-sitter-ntek/zed-extensions", "tree-sitter-ntek/generate/zed"]
 
 [features]
-default = ["derive", "terminal"]
+default = ["derive", "terminal", "mimalloc", "fast-hash", "parallel"]
 # Derive macros for the host-side ToJsonValue/FromJsonValue traits
 # (see crates/ntek-derive). The interpreter core itself stays dependency-free.
 derive = ["dep:ntek-derive"]
@@ -32,12 +32,28 @@ derive = ["dep:ntek-derive"]
 # for TUI scripts and games. On by default (the desktop app needs it for
 # its menus); the interpreter core itself stays dependency-free.
 terminal = ["dep:crossterm"]
+# Use mimalloc as the global allocator in the CLI binary: the
+# interpreter allocates a scope per loop iteration and a value per
+# clone, and mimalloc beats the Windows heap on that pattern.
+# (See docs/lua-comparison.md for the measured effect.)
+mimalloc = ["dep:mimalloc"]
+# FxHash instead of SipHash for the interpreter's hot lookup maps
+# (runtime conversions per expression, script function by name).
+# Not cryptographic, which is fine: keys are spans and identifiers,
+# not attacker-chosen data.
+fast-hash = ["dep:rustc-hash"]
+# Copy the files of `copy_dir` in parallel (rayon): a recursive copy is
+# dominated by per-file metadata work, which overlaps well.
+parallel = ["dep:rayon"]
 
 # Zero runtime dependencies on purpose: the interpreter core stays tiny and
 # auditable. The optional derive macro crate is proc-macro-only.
 [dependencies]
 ntek-derive = { path = "crates/ntek-derive", optional = true }
 crossterm = { version = "0.29", optional = true }
+mimalloc = { version = "0.1", optional = true, default-features = false }
+rustc-hash = { version = "2", optional = true }
+rayon = { version = "1", optional = true }
 
 # The language server is its own crate (crates/ntek-lsp); the fuzz tests
 # still exercise it from here. Cargo allows the dev-dependency cycle.

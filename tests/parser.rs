@@ -482,8 +482,15 @@ fn match_statements_and_expressions() {
         }
         other => panic!("{other:?}"),
     }
-    // in an expression `{` starts an object literal
-    match expr("match x { 1 => { a: 1 }, _ => { a: 2 } }").kind {
+    // `{` after `=>` is a block, in expression matches too; an object arm
+    // needs parentheses.
+    match expr("match x { 1 => { a(); 1 }, _ => { 2 } }").kind {
+        ExprKind::Match { arms, .. } => {
+            assert!(matches!(&arms[0].body, ArmBody::Block(_)));
+        }
+        other => panic!("{other:?}"),
+    }
+    match expr("match x { 1 => ({ a: 1 }), _ => ({ a: 2 }) }").kind {
         ExprKind::Match { arms, .. } => {
             assert!(
                 matches!(&arms[0].body, ArmBody::Expr(e) if matches!(e.kind, ExprKind::Object(_)))

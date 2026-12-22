@@ -108,6 +108,14 @@ pub const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
         "`sleep_ms(ms: int)` sleeps for `ms` milliseconds (or `thread::sleep_ms(ms)`). Interruptible by host abort and the run's time limit; negative values sleep zero times.",
     ),
     ("exec", "`exec(argv): result<str, str>` run a program, capturing stdout (IO host fn, opt-in)."),
+    (
+        "exec_detached",
+        "`exec_detached(argv): result<int, str>` starts a program without waiting for it; gives its process id (IO host fn, opt-in).",
+    ),
+    (
+        "kill_process",
+        "`kill_process(image): result<bool, str>` kills running processes by image name, e.g. `\"shotr.exe\"`: `ok(true)` if one was killed, `ok(false)` if none ran (IO host fn, opt-in).",
+    ),
     ("exit", "`exit(code)` terminates the process (IO host fn, opt-in)."),
 ];
 

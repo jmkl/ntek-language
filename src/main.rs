@@ -12,6 +12,12 @@ use ntek::{Engine, IoOptions, Limits, register_io_fns};
 #[cfg(feature = "terminal")]
 use ntek::register_terminal_fns;
 
+// A faster allocator for the interpreter's many short-lived scopes and
+// values (see the `mimalloc` feature in Cargo.toml).
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const USAGE: &str = "\
 ntek - embedded scripting language for JSON
 
@@ -104,17 +110,20 @@ fn real_main() -> ExitCode {
             .iter()
             .map(|hf| {
                 let mut pairs = vec![
-                    ("name", ntek::Value::Str(hf.name.clone())),
+                    ("name", ntek::Value::Str(hf.name.as_str().into())),
                     (
                         "params",
                         ntek::Value::Vec(
-                            hf.params.iter().map(|t| ntek::Value::Str(t.to_string())).collect(),
+                            hf.params
+                                .iter()
+                                .map(|t| ntek::Value::Str(t.to_string().into()))
+                                .collect(),
                         ),
                     ),
-                    ("ret", ntek::Value::Str(hf.ret.to_string())),
+                    ("ret", ntek::Value::Str(hf.ret.to_string().into())),
                 ];
                 if let Some(doc) = &hf.doc {
-                    pairs.push(("doc", ntek::Value::Str(doc.clone())));
+                    pairs.push(("doc", ntek::Value::Str(doc.as_str().into())));
                 }
                 ntek::Value::json_object(pairs)
             })

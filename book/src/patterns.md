@@ -20,6 +20,27 @@ name) as the last arm. Matching a dynamic `json` value always needs a
 catch-all arm. The arm body runs in its own scope with the pattern's
 bindings.
 
+An arm body is either an expression (`a => 1`) or a block
+(`a => { do_a(); 1 }`) — `{` right after `=>` always means a block, so
+an arm returning an object literal needs parentheses:
+`a => ({ key: 1 })`. When the `match` itself is used as a value, a
+block arm's last expression is its value:
+
+```ntek
+fn run_label(label: str): bool {
+    return match label {
+        "print" => { print("action: print"); true }
+        "skip" => { print("action: skip"); false }
+        _ => false,
+    };
+}
+
+print(run_label("print"));
+print(run_label("nope"));
+```
+
+Prints `action: print`, `true`, `false`.
+
 ## The patterns
 
 | Pattern | Matches |

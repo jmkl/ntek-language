@@ -34,6 +34,18 @@ fn show(): result<str, str> {
 print(show());
 ```
 
+To start a program *without* waiting for it (a tray app, a viewer),
+use `exec_detached([...])`: it returns the process id, and the program
+keeps running after your script ends. `kill_process("name.exe")`
+stops running instances by image name (`ok(true)` if one was killed,
+`ok(false)` if none was running):
+
+```ntek
+let pid: int = exec_detached(["notepad.exe"]).unwrap_or(-1);
+sleep_ms(200);
+kill_process("notepad.exe");
+```
+
 A few more host helpers in the same drawer: `env(name)` →
 `option<str>` (an environment variable, or nothing), `cwd()` →
 `result<str, str>` (the current folder), `which(program)` →

@@ -177,6 +177,255 @@ fn same_scope_let_shadowing_rebinds_the_name() {
 }
 
 #[test]
+fn methods_on_primitive_types() {
+    let out = lines(
+        r#"
+        fn int::double(x: int): int { return x * 2; }
+        fn str::shout(s: str): str { return s.to_upper() + "!"; }
+
+        let n = 21;
+        print(n.double());
+        print(int::double(n));
+        print("hi".shout());
+
+        // Built-in methods keep their names.
+        print("abc".len());
+        print([1, 2].len());
+        "#,
+    );
+    assert_eq!(out, ["42", "42", "HI!", "3", "2"]);
+
+    // Shadowing a built-in method is a declaration error, not a surprise.
+    let err = run(r#"fn str::len(s: str): str { return "shadowed"; }"#).unwrap_err();
+    assert!(err.message.contains("conflicts with the built-in"), "{err}");
+    let err = run(r#"fn vec::push(v: json): int { return 0; }"#).unwrap_err();
+    assert!(err.message.contains("conflicts with the built-in"), "{err}");
+}
+
+#[test]
+fn methods_on_generic_base_types() {
+    let out = lines(
+        r#"
+        fn vec::sum(d: json): int {
+            let total = 0;
+            for x in d { total += x.as_int().unwrap_or(0); }
+            return total;
+        }
+
+        let d: vec<int> = [10, 11];
+        print(d.sum());
+        print(vec::sum(d));
+        print([1, 2, 3].sum());
+        print(d.len());        // built-ins are still there
+        "#,
+    );
+    assert_eq!(out, ["21", "21", "6", "2"]);
+
+    // The receiver parameter decides which element types are accepted.
+    let err = run(
+        r#"fn vec::first_int(d: vec<int>): int { return d.first().unwrap_or(0); }
+           let s: vec<str> = ["a"]; s.first_int();"#,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("receiver"), "{err}");
+}
+
+#[test]
+fn object_spread_updates_structs() {
+    let out = lines(
+        r#"
+        json Point = { x: int, y: int, tag: option<str> };
+        let p: Point = { x: 1, y: 2, tag: null };
+
+        let q: Point = { x: 10, ..p };
+        print(q);
+        print(q.y);
+
+        // no annotation: the base decides the shape
+        let r = { y: 20, ..p };
+        print(r);
+
+        // dynamic json: a merge, options normalised like any json field
+        let d: json = { a: 1, ..p };
+        print(d);
+        print(d.tag);
+
+        // explicit fields win over the base
+        let s: Point = { tag: "hi", ..p };
+        print(s.tag);
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "{\"tag\": null, \"x\": 10, \"y\": 2}",
+            "2",
+            "{\"tag\": null, \"x\": 1, \"y\": 20}",
+            "{\"a\": 1, \"tag\": null, \"x\": 1, \"y\": 2}",
+            "null",
+            "some(hi)",
+        ]
+    );
+
+    // The base must be the schema being built.
+    let err = run(
+        r#"json A = { x: int }; json B = { x: int };
+           let b: B = { x: 1 }; let a: A = { ..b };"#,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("spread needs a `A` value"), "{err}");
+
+    // Spreading a non-object is a runtime error.
+    let err = run(r#"let d: json = { ..1 };"#).unwrap_err();
+    assert!(err.message.contains("cannot spread"), "{err}");
+}
+
+#[test]
+fn methods_on_schema_types() {
+    let out = lines(
+        r#"
+        json Point = { x: int, y: int };
+
+        fn Point::norm(p: Point): float { return sqrt(p.x * p.x + p.y * p.y); }
+        fn Point::shifted(p: Point, dx: int, dy: int): Point {
+            return { x: p.x + dx, y: p.y + dy };
+        }
+
+        let p: Point = { x: 3, y: 4 };
+        print(p.norm());            // method call
+        print(Point::norm(p));      // same function, plain call
+        print(p.shifted(1, 1));
+        print(p.shifted(1, 1).norm());  // schema type survives the return
+
+        // Schema methods live next to the json builtins, under other names.
+        json Counter = { n: int };
+        fn Counter::twice(c: Counter): int { return c.n * 2; }
+        let c: Counter = { n: 1 };
+        print(c.twice());
+        let d: json = { a: 1, b: 2 };
+        print(d.len());
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "5.0",
+            "5.0",
+            "{\"x\": 4, \"y\": 5}",
+            "6.4031242374328485",
+            "2",
+            "2",
+        ]
+    );
+
+    // A method may not shadow a built-in method of its type.
+    let err = run(
+        r#"json Counter = { n: int };
+           fn Counter::len(c: Counter): str { return "custom"; }"#,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("conflicts with the built-in"), "{err}");
+
+    // The receiver must match the method's first parameter.
+    let err = run(
+        r#"json A = { x: int }; json B = { x: int };
+           fn A::f(a: A): int { return a.x; }
+           let b: B = { x: 1 }; b.f();"#,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("no method"), "{err}");
+    // Wrong argument count / type after the receiver.
+    let err = run(
+        r#"json A = { x: int }; fn A::f(a: A, n: int): int { return a.x + n; }
+           let a: A = { x: 1 }; a.f("s");"#,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("argument"), "{err}");
+}
+
+#[test]
+fn if_expressions_produce_values() {
+    let out = lines(
+        r#"
+        let c = true;
+        let x = if c { 1 } else { 2 };
+        print(x);
+
+        fn pick(n: int): str {
+            let s = if n > 0 { "pos" } else if n < 0 { "neg" } else { "zero" };
+            return s;
+        }
+        print("{} {} {}", pick(1), pick(-1), pick(0));
+
+        fn f(n: int): int {
+            let v = if n == 0 { return 100; } else { n };
+            return v + 1;
+        }
+        print("{} {}", f(0), f(5));
+
+        let o: option<int> = if c { 1 } else { 2 };
+        print(o);
+        "#,
+    );
+    assert_eq!(out, ["1", "pos neg zero", "100 6", "some(1)"]);
+
+    // Both branches are required and must agree.
+    let err = run(r#"let x = if true { 1 };"#).unwrap_err();
+    assert!(err.message.contains("needs an `else`"), "{err}");
+    let err = run(r#"let x = if true { 1 } else { "s" };"#).unwrap_err();
+    assert!(err.message.contains("incompatible"), "{err}");
+}
+
+#[test]
+fn match_block_arms_in_value_position() {
+    let out = lines(
+        r#"
+        fn run_label(label: str): bool {
+            return match label {
+                "a" => { print("did a"); true }
+                "b" => { print("did b"); false }
+                _ => false,
+            };
+        }
+        print(run_label("a"));
+        print(run_label("b"));
+        print(run_label("z"));
+
+        // A block arm may leave the function early.
+        fn pick(n: int): str {
+            let v = match n {
+                0 => { return "zero"; }
+                _ => "other",
+            };
+            return v;
+        }
+        print(pick(0));
+        print(pick(5));
+
+        // The expected slot types the block arm's tail.
+        fn maybe(n: int): option<int> {
+            return match n {
+                0 => { some(0) }
+                _ => some(n),
+            };
+        }
+        print(maybe(0));
+        print(maybe(3));
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "did a", "true", "did b", "false", "false", "zero", "other", "some(0)", "some(3)",
+        ]
+    );
+
+    // A block arm that produces no value is a type error in a value match.
+    let err = run(r#"fn f(): int { return match 1 { _ => { print("x"); } }; }"#).unwrap_err();
+    assert!(err.message.contains("must return `int`") || err.message.contains("value"), "{err}");
+}
+
+#[test]
 fn implicit_returns_from_tail_expressions() {
     let out = lines(
         r#"
@@ -1171,3 +1420,4 @@ fn lambda_break_is_not_the_enclosing_loop() {
         "{e}"
     );
 }
+

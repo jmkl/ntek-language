@@ -17,6 +17,23 @@ if age >= 18 {
 
 Prints `teen`.
 
+`if` can also produce a value, when both branches do (so it needs an
+`else`). The last expression of each branch is the value:
+
+```ntek
+let n: int = 5;
+let label: str = if n >= 0 { "non-negative" } else { "negative" };
+print(label);
+```
+
+It works anywhere a value is expected, chaining with `else if`:
+
+```ntek
+let score: int = 85;
+let grade = if score >= 90 { "A" } else if score >= 80 { "B" } else { "C" };
+print(grade);   // B
+```
+
 `while` repeats a block while its test stays true. `break;` stops
 the loop early; `continue;` jumps to the next round.
 

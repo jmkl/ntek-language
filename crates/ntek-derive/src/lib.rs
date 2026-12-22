@@ -617,7 +617,7 @@ fn expand_enum(
                     let ident = &variant.ident;
                     let wire = variant_wire(variant, container.rename_all)?;
                     Ok(quote! {
-                        Self::#ident => ::ntek::Value::Str(::std::string::ToString::to_string(#wire)),
+                        Self::#ident => ::ntek::Value::Str(::std::string::ToString::to_string(#wire).into()),
                     })
                 })
                 .collect::<syn::Result<Vec<_>>>()?;
@@ -672,7 +672,7 @@ fn tagged_to_arm(
     match &variant.fields {
         Fields::Unit => Ok(quote! {
             Self::#ident => ::ntek::Value::json_object(::std::vec![
-                (#tag, ::ntek::Value::Str(::std::string::ToString::to_string(#wire))),
+                (#tag, ::ntek::Value::Str(::std::string::ToString::to_string(#wire).into())),
             ]),
         }),
         Fields::Named(_) => {
@@ -686,7 +686,7 @@ fn tagged_to_arm(
             Ok(quote! {
                 Self::#ident { #(#bindings),* } => {
                     let mut pairs: ::std::vec::Vec<(&str, ::ntek::Value)> = ::std::vec![
-                        (#tag, ::ntek::Value::Str(::std::string::ToString::to_string(#wire))),
+                        (#tag, ::ntek::Value::Str(::std::string::ToString::to_string(#wire).into())),
                     ];
                     #(#stmts)*
                     ::ntek::Value::json_object(pairs)
@@ -729,3 +729,4 @@ fn tagged_from_arm(
         )),
     }
 }
+

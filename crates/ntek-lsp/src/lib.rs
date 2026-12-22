@@ -33,8 +33,8 @@ use std::path::{Path, PathBuf};
 
 use ntek::builtin_docs::{BUILTIN_FUNCTIONS, METHODS};
 use ntek::ast::{
-    ArmBody, Block, ElseBranch, Expr, ExprKind, IfCond, IfStmt, LambdaBody, MatchArm, Pat,
-    PatKind, Pattern, Stmt, StmtKind, TemplatePiece,
+    ArmBody, Block, ElseBranch, Expr, ExprKind, IfCond, IfStmt, LambdaBody, MatchArm, ObjectField,
+    Pat, PatKind, Pattern, Stmt, StmtKind, TemplatePiece,
 };
 use ntek::check::resolve_type;
 use ntek::engine::Engine;
@@ -59,7 +59,7 @@ const TYPES: &[&str] = &[
 // ---- JSON helpers ------------------------------------------------------------
 
 fn s(text: &str) -> Value {
-    Value::Str(text.to_string())
+    Value::Str(text.into())
 }
 
 fn i(n: i64) -> Value {
@@ -787,7 +787,7 @@ impl Server {
             let argv: Vec<String> = parts
                 .iter()
                 .filter_map(|p| match p {
-                    Value::Str(s) => Some(s.clone()),
+                    Value::Str(s) => Some(s.to_string()),
                     _ => None,
                 })
                 .collect();
@@ -1871,7 +1871,10 @@ impl DefSearch<'_> {
             }
             ExprKind::Object(fields) => {
                 for f in fields {
-                    self.visit_expr(&f.value);
+                    match f {
+                        ObjectField::Field { value, .. } => self.visit_expr(value),
+                        ObjectField::Spread(base) => self.visit_expr(base),
+                    }
                 }
             }
             ExprKind::Template(pieces) => {
@@ -1885,6 +1888,7 @@ impl DefSearch<'_> {
                 self.visit_expr(scrutinee);
                 self.visit_arms(arms);
             }
+            ExprKind::If(i) => self.visit_if(i),
             ExprKind::Decode { arg, .. } => self.visit_expr(arg),
             ExprKind::Question(inner) => self.visit_expr(inner),
             _ => {}

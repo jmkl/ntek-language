@@ -32,7 +32,7 @@ fn serialize_call_renders_definition_guard_and_call() {
     let src = format!("{TOGGLE}\nreturn serialize(toggleLayer(true));");
     assert_eq!(
         e.run(&src).unwrap(),
-        Value::Str(expected_toggle("true"))
+        Value::Str(expected_toggle("true").into())
     );
 }
 
@@ -56,7 +56,7 @@ fn call_result_flows_into_a_json_payload() {
     );
     assert_eq!(
         e.run(&src).unwrap(),
-        Value::Str(expected_toggle("false"))
+        Value::Str(expected_toggle("false").into())
     );
 }
 
@@ -66,7 +66,7 @@ fn stored_js_value_is_callable() {
     let src = format!("{TOGGLE}\nlet f = toggleLayer;\nreturn serialize(f(true));");
     assert_eq!(
         e.run(&src).unwrap(),
-        Value::Str(expected_toggle("true"))
+        Value::Str(expected_toggle("true").into())
     );
 }
 
@@ -184,3 +184,4 @@ fn signature_error_spans_point_into_the_main_source() {
     assert_eq!(span.col, 10);
     assert_eq!(span.line, 1);
 }
+
