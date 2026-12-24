@@ -155,8 +155,7 @@ impl<'a> Lexer<'a> {
                 // never a float: `x.1.5` is two positions, not the field
                 // `1.5`.
                 c if c.is_ascii_digit() => {
-                    let after_dot =
-                        matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Dot));
+                    let after_dot = matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Dot));
                     self.number(start, line, col, after_dot)?
                 }
                 c if is_ident_start(c) => self.ident(start),
@@ -341,10 +340,7 @@ impl<'a> Lexer<'a> {
                         Some(c) => value.push(c),
                         None => {
                             let span = Span::new(start, self.pos, line, col);
-                            return Err(Error::lex(
-                                "`\\x` needs exactly two hex digits",
-                                span,
-                            ));
+                            return Err(Error::lex("`\\x` needs exactly two hex digits", span));
                         }
                     },
                     // `\uNNNN`: exactly four hex digits (Java/JSON style,
@@ -353,10 +349,7 @@ impl<'a> Lexer<'a> {
                         Some(c) => value.push(c),
                         None => {
                             let span = Span::new(start, self.pos, line, col);
-                            return Err(Error::lex(
-                                "`\\u` needs exactly four hex digits",
-                                span,
-                            ));
+                            return Err(Error::lex("`\\u` needs exactly four hex digits", span));
                         }
                     },
                     Some(other) => {

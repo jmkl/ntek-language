@@ -49,6 +49,22 @@ let n: int = 3;
 print(`n is ${n}, double is ${n * 2}`);
 ```
 
+## Encoding
+
+- `base64_encode(text)` / `base64_decode(text)` (the latter a `result`)
+- `hex_encode(text)` / `hex_decode(text)` (lowercase hex of UTF-8 bytes)
+- `utf8_bytes(text)` → `vec<int>` of the UTF-8 bytes, and
+  `utf8_from_bytes(bytes)` → `result<str, str>`
+
+```ntek
+print(base64_encode("hello"));     // aGVsbG8=
+print(hex_encode("hi"));           // 6869
+print(utf8_bytes("hé"));           // [104, 195, 169]
+```
+
+Decoding gives a `result`: invalid text comes back as `err(...)`
+instead of crashing, and the decoded bytes must be valid UTF-8.
+
 ## Simple pattern matching
 
 These are not regular expressions — just small Lua-style patterns.

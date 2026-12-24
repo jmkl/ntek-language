@@ -25,10 +25,7 @@ impl FromValue for Token {
     fn from_value(v: Value) -> ntek::Result<Self> {
         match v.downcast_host::<Token>() {
             Some(t) => Ok(t.clone()),
-            None => Err(Error::host(format!(
-                "expected Token, got {}",
-                v.type_of()
-            ))),
+            None => Err(Error::host(format!("expected Token, got {}", v.type_of()))),
         }
     }
 }
@@ -65,7 +62,9 @@ fn host_type_mismatches_are_type_errors() {
     let e = engine().compile("return token_text(42);").unwrap_err();
     assert_eq!(e.kind, ErrorKind::Type);
     // Unregistered type name.
-    let e = engine().compile("let w: Window = make_token();").unwrap_err();
+    let e = engine()
+        .compile("let w: Window = make_token();")
+        .unwrap_err();
     assert!(e.message.contains("unknown type `Window`"), "{e}");
     // A Token is not an int either.
     let e = engine()
@@ -80,22 +79,20 @@ fn host_values_compare_by_identity() {
         .run("let a: Token = make_token(); let b: Token = a; return a == b;")
         .unwrap();
     assert_eq!(v, Value::Bool(true));
-    let v = engine().run("return make_token() == make_token();").unwrap();
+    let v = engine()
+        .run("return make_token() == make_token();")
+        .unwrap();
     assert_eq!(v, Value::Bool(false));
 }
 
 #[test]
 fn host_values_inside_option() {
     let v = engine()
-        .run(
-            "return match maybe_token(true) { some(t) => token_text(t), none => \"none\", };",
-        )
+        .run("return match maybe_token(true) { some(t) => token_text(t), none => \"none\", };")
         .unwrap();
     assert_eq!(v, Value::Str("abc".into()));
     let v = engine()
-        .run(
-            "return match maybe_token(false) { some(t) => token_text(t), none => \"none\", };",
-        )
+        .run("return match maybe_token(false) { some(t) => token_text(t), none => \"none\", };")
         .unwrap();
     assert_eq!(v, Value::Str("none".into()));
 }
@@ -109,13 +106,8 @@ fn host_values_print_by_type_name_and_refuse_json() {
     e.run("print(make_token());").unwrap();
     assert_eq!(*lines.lock().unwrap(), ["<Token>"]);
 
-    let err = engine()
-        .run("return serialize(make_token());")
-        .unwrap_err();
-    assert!(
-        err.message.contains("cannot be serialized"),
-        "{err}"
-    );
+    let err = engine().run("return serialize(make_token());").unwrap_err();
+    assert!(err.message.contains("cannot be serialized"), "{err}");
 }
 
 #[test]

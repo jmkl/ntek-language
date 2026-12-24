@@ -250,6 +250,9 @@ let length: int = numbers.len();
 - `contains(x)`, `index_of(x)`, `first()`, `last()`, and `get(index)`
   query the vector; `slice(start, end)` returns a sub-vector with
   clamped indexes, and `join(sep)` joins the elements into a string.
+- `choice()` returns a random element as `option<T>` (none when
+  empty), and `shuffle()` reorders the vector in place (a random
+  helper, see Section 11.3).
 - The higher-order helpers of Section 10.6 are also methods:
   `v.map(f)`, `v.filter(f)`, `v.fold(init, f)` and `v.sort_by(f)`
   (exactly the free `map(v, f)` / `filter(v, f)` / `fold(v, init, f)`
@@ -984,16 +987,26 @@ exist: `x.to_int()` and `x.to_float()` on strings return `option<..>`.
 
 The math functions are `abs`, `min`, `max`, `floor`, `ceil`, `round`,
 `sqrt`, `pow`, `sin`, `cos`, and `atan2(y, x)` (angle in radians).
-`rand()` returns a uniform float in [0, 1) and
+`rand()` returns a uniform float in [0, 1),
 `rand_int(n)` a uniform int in [0, n) (`n` must be positive; a
-non-positive max is a runtime error). Both are soft built-ins backed
-by a small per-thread PRNG: not cryptographic, and not reproducible
-across runs. The higher-order functions `map`, `filter`, `fold`,
-and `sort_by` (Section 10.6) are likewise soft built-ins. The math and
-higher-order names MAY be shadowed by user or host functions; `print`,
-`format`, `typeof`, `int`, `float`, `str`, `serialize`,
-`serialize_pretty`, `json_parse`, `decode`, and `deserialize` are
-reserved and MUST NOT be redefined.
+non-positive max is a runtime error), `rand_range(lo, hi)` a uniform
+int and `rand_float(lo, hi)` a uniform float in [lo, hi) (an empty
+range is a runtime error); `v.choice()` and `v.shuffle()` are the
+vector forms (Section 5.2). All are soft built-ins backed by a small
+per-thread PRNG: not cryptographic, and not reproducible across runs.
+
+Text encoding helpers: `base64_encode(text)` / `hex_encode(text)`
+return encoded text, `base64_decode(text)` / `hex_decode(text)` return
+`result<str, str>` (decoded bytes must be valid UTF-8),
+`utf8_bytes(text)` returns the UTF-8 bytes as `vec<int>`, and
+`utf8_from_bytes(bytes)` returns `result<str, str>`.
+
+The higher-order functions `map`, `filter`, `fold`,
+and `sort_by` (Section 10.6) are likewise soft built-ins. The math,
+random, encoding and higher-order names MAY be shadowed by user or
+host functions; `print`, `format`, `typeof`, `int`, `float`, `str`,
+`serialize`, `serialize_pretty`, `json_parse`, `decode`, and
+`deserialize` are reserved and MUST NOT be redefined.
 
 ### 11.4 JSON functions
 
@@ -1045,6 +1058,7 @@ they compose with `?` (Section 10.6).
 | `exec_with(argv, opts)` | `result<str, str>` | `exec` with an options object `{stdin: str, cwd: str, env: {str: str}}` (all optional; `env` merges over the parent environment, unknown keys are errors); `cwd` resolves inside the IO root |
 | `exec_detached(argv)` | `result<int, str>` | Only when the host opts in; starts the program without waiting and returns its process id (output discarded) |
 | `kill_process(image)` | `result<bool, str>` | Only when the host opts in; kills processes by image name (`ok(true)` if one was killed, `ok(false)` if none ran) |
+| `exec_lines(argv, on_line)` | `result<int, str>` | Only when the host opts in; calls `on_line(out, err)` for each stdout or stderr line as it arrives; the unused stream is `""`, ANSI color escapes are preserved, and the error text carries the exit code and stderr |
 | `path_join(parts)` | `str` | Lexical join (pure, no IO root); `/`-separated output |
 | `path_dirname(path)` | `str` | Parent directory (`""` when none) |
 | `path_basename(path)` | `str` | Final component (`""` for root/empty) |
@@ -1281,6 +1295,26 @@ The host API (`Engine`) supports:
   compiled script function from Rust (`call_fn`), including
   file-based variants (`compile_file`/`run_file`) that resolve
   `import`s from disk; in-memory scripts use a module loader.
+- Calling a closure value from Rust (`call_value`): a script can hand
+  a function to the host (an event handler, a comparator) through a
+  host function, and the host invokes it later with `Engine::call_value`,
+  with the same top-level initialisation and `@global` persistence as
+  `call_fn`.
+- Re-entrant callbacks: host functions registered with
+  `register_callback_fn` receive a `HostCtx` and may call script
+  closures *while the script runs* (`ctx.call(&value, args)`), e.g. a
+  host `each(items, |x| ...)`; the nested calls share the run's
+  limits, abort flag and `@global` store. A callback host function
+  called directly from Rust (`call_host_fn`) without a running
+  interpreter is an error.
+- Boilerplate-free registration with the `#[ntek_fn]` attribute
+  macro (the `derive` feature): it generates `register_<name>(engine)`,
+  converts parameters like `register_fn`, supports `&mut HostCtx` and
+  `Callback` parameters, and turns `///` comments into host docs.
+  Registration lists bind as a builder step:
+  `engine.register(ntek::reg![f, g]).register(ntek::reg![h]);`
+  (`register_all!(&mut engine, f, g);` is the imperative form). The
+  macros are sugar over the APIs above; nothing requires them.
 - Passing values between Rust and the interpreter (`Value`,
   `Value::from_json`, `value.to_json()`), including whole JSON trees.
 - Setting execution `Limits`, and receiving printed output lines.

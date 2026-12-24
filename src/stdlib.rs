@@ -138,7 +138,10 @@ fn parse_pattern(pattern: &str) -> std::result::Result<(Vec<PatAtom>, usize), St
         if quantifiable {
             atoms.last_mut().unwrap().quant = q;
         } else {
-            atoms.push(PatAtom { token: PatToken::Char(literal), quant: Quant::One });
+            atoms.push(PatAtom {
+                token: PatToken::Char(literal),
+                quant: Quant::One,
+            });
         }
     }
     let mut i = 0;
@@ -146,7 +149,10 @@ fn parse_pattern(pattern: &str) -> std::result::Result<(Vec<PatAtom>, usize), St
         let c = chars[i];
         match c {
             '(' => {
-                atoms.push(PatAtom { token: PatToken::CaptureStart(ncaps), quant: Quant::One });
+                atoms.push(PatAtom {
+                    token: PatToken::CaptureStart(ncaps),
+                    quant: Quant::One,
+                });
                 open.push(ncaps);
                 ncaps += 1;
                 i += 1;
@@ -155,7 +161,10 @@ fn parse_pattern(pattern: &str) -> std::result::Result<(Vec<PatAtom>, usize), St
                 let Some(idx) = open.pop() else {
                     return Err("unbalanced `)` in pattern".to_string());
                 };
-                atoms.push(PatAtom { token: PatToken::CaptureEnd(idx), quant: Quant::One });
+                atoms.push(PatAtom {
+                    token: PatToken::CaptureEnd(idx),
+                    quant: Quant::One,
+                });
                 i += 1;
             }
             '[' => {
@@ -199,7 +208,11 @@ fn parse_pattern(pattern: &str) -> std::result::Result<(Vec<PatAtom>, usize), St
                     }
                 }
                 atoms.push(PatAtom {
-                    token: PatToken::Set { negated, ranges, classes },
+                    token: PatToken::Set {
+                        negated,
+                        ranges,
+                        classes,
+                    },
                     quant: Quant::One,
                 });
             }
@@ -208,14 +221,23 @@ fn parse_pattern(pattern: &str) -> std::result::Result<(Vec<PatAtom>, usize), St
                     .get(i + 1)
                     .ok_or_else(|| "trailing `%` in pattern".to_string())?;
                 if code.is_ascii_alphanumeric() {
-                    atoms.push(PatAtom { token: PatToken::Class(class_code(code)?), quant: Quant::One });
+                    atoms.push(PatAtom {
+                        token: PatToken::Class(class_code(code)?),
+                        quant: Quant::One,
+                    });
                 } else {
-                    atoms.push(PatAtom { token: PatToken::Char(code), quant: Quant::One });
+                    atoms.push(PatAtom {
+                        token: PatToken::Char(code),
+                        quant: Quant::One,
+                    });
                 }
                 i += 2;
             }
             '.' => {
-                atoms.push(PatAtom { token: PatToken::Any, quant: Quant::One });
+                atoms.push(PatAtom {
+                    token: PatToken::Any,
+                    quant: Quant::One,
+                });
                 i += 1;
             }
             '*' => {
@@ -235,15 +257,24 @@ fn parse_pattern(pattern: &str) -> std::result::Result<(Vec<PatAtom>, usize), St
                 i += 1;
             }
             '^' if i == 0 => {
-                atoms.push(PatAtom { token: PatToken::AnchorStart, quant: Quant::One });
+                atoms.push(PatAtom {
+                    token: PatToken::AnchorStart,
+                    quant: Quant::One,
+                });
                 i += 1;
             }
             '$' if i == chars.len() - 1 => {
-                atoms.push(PatAtom { token: PatToken::AnchorEnd, quant: Quant::One });
+                atoms.push(PatAtom {
+                    token: PatToken::AnchorEnd,
+                    quant: Quant::One,
+                });
                 i += 1;
             }
             _ => {
-                atoms.push(PatAtom { token: PatToken::Char(c), quant: Quant::One });
+                atoms.push(PatAtom {
+                    token: PatToken::Char(c),
+                    quant: Quant::One,
+                });
                 i += 1;
             }
         }
@@ -281,7 +312,11 @@ fn token_matches(token: &PatToken, c: char) -> bool {
         PatToken::Char(ch) => *ch == c,
         PatToken::Any => true,
         PatToken::Class(code) => class_matches(*code, c),
-        PatToken::Set { negated, ranges, classes } => {
+        PatToken::Set {
+            negated,
+            ranges,
+            classes,
+        } => {
             let inside = ranges.iter().any(|(lo, hi)| lo <= &c && &c <= hi)
                 || classes.iter().any(|code| class_matches(*code, c));
             inside != *negated
@@ -398,7 +433,12 @@ fn pattern_find(
     max_steps: usize,
 ) -> std::result::Result<Option<(usize, usize, Vec<Option<(usize, usize)>>)>, String> {
     let anchored = matches!(atoms.first().map(|a| &a.token), Some(PatToken::AnchorStart));
-    let mut matcher = PatMatcher { chars, atoms, steps: 0, max_steps };
+    let mut matcher = PatMatcher {
+        chars,
+        atoms,
+        steps: 0,
+        max_steps,
+    };
     let starts: Vec<usize> = if anchored {
         vec![0]
     } else {
@@ -419,10 +459,13 @@ fn pattern_match(
     span: Span,
     limits: &Limits,
 ) -> Result<Option<(usize, usize, Vec<Option<(usize, usize)>>)>> {
-    let (atoms, ncaps) = parse_pattern(pat)
-        .map_err(|msg| err(span, format!("invalid pattern `{pat}`: {msg}")))?;
+    let (atoms, ncaps) =
+        parse_pattern(pat).map_err(|msg| err(span, format!("invalid pattern `{pat}`: {msg}")))?;
     let chars: Vec<char> = s.chars().collect();
-    let cap = limits.max_steps.unwrap_or(1_000_000).clamp(1_000, 1_000_000);
+    let cap = limits
+        .max_steps
+        .unwrap_or(1_000_000)
+        .clamp(1_000, 1_000_000);
     pattern_find(&chars, &atoms, ncaps, cap as usize).map_err(|msg| err(span, msg))
 }
 
@@ -485,6 +528,169 @@ pub fn rand_float() -> f64 {
 /// Uniform int in [0, n). Caller guarantees n > 0.
 pub fn rand_int_below(n: i64) -> i64 {
     ((rng_next_u64() as u128 * n as u128) >> 64) as i64
+}
+
+/// Uniform int in `[lo, hi)`; `None` when the range is empty.
+pub fn rand_range(lo: i64, hi: i64) -> Option<i64> {
+    if hi <= lo {
+        return None;
+    }
+    let span = (hi as i128 - lo as i128) as u128;
+    let r = (rng_next_u64() as u128 * span) >> 64;
+    Some((lo as i128 + r as i128) as i64)
+}
+
+/// Uniform float in `[lo, hi)`; `None` when the range is empty.
+pub fn rand_float_range(lo: f64, hi: f64) -> Option<f64> {
+    if !(hi > lo) {
+        return None;
+    }
+    Some(lo + rand_float() * (hi - lo))
+}
+
+/// Fisher-Yates shuffle with the script RNG.
+pub fn shuffle<T>(items: &mut [T]) {
+    for i in (1..items.len()).rev() {
+        let j = rand_int_below(i as i64 + 1) as usize;
+        items.swap(i, j);
+    }
+}
+
+// ---- encoding --------------------------------------------------------------
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(BASE64[(n >> 18) as usize & 63] as char);
+        out.push(BASE64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            BASE64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            BASE64[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+pub fn base64_decode(text: &str) -> std::result::Result<String, String> {
+    let mut out: Vec<u8> = Vec::with_capacity(text.len() / 4 * 3);
+    let mut acc: u32 = 0;
+    let mut bits = 0u32;
+    let mut padding = 0usize;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if c == '=' {
+            padding += 1;
+            continue;
+        }
+        if padding > 0 {
+            return Err("base64: data after padding".to_string());
+        }
+        let Some(v) = BASE64.iter().position(|&b| b as char == c) else {
+            return Err(format!("base64: invalid character `{c}`"));
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    if padding > 2 || (padding > 0 && (text.len() % 4 != 0)) {
+        return Err("base64: invalid padding".to_string());
+    }
+    String::from_utf8(out).map_err(|_| "base64: bytes are not valid UTF-8".to_string())
+}
+
+pub fn hex_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len() * 2);
+    for b in data {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+pub fn hex_decode(text: &str) -> std::result::Result<String, String> {
+    let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.len() % 2 != 0 {
+        return Err("hex: odd number of digits".to_string());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for pair in clean.chunks(2) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("hex: invalid digit `{}`", pair[0] as char))?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .ok_or_else(|| format!("hex: invalid digit `{}`", pair[1] as char))?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    String::from_utf8(out).map_err(|_| "hex: bytes are not valid UTF-8".to_string())
+}
+
+/// The text-encoding builtins: `base64_encode/decode`,
+/// `hex_encode/decode`, `utf8_bytes`, `utf8_from_bytes`.
+pub fn encoding(name: &str, args: &[Value], span: Span) -> Result<Value> {
+    let text = |what: &str| -> Result<&str> {
+        match args.first() {
+            Some(Value::Str(s)) => Ok(s),
+            _ => Err(err(span, format!("`{what}` expects a string"))),
+        }
+    };
+    let encoded = |r: std::result::Result<String, String>| -> Value {
+        Value::Result(match r {
+            Ok(s) => Ok(Box::new(Value::Str(s))),
+            Err(msg) => Err(Box::new(Value::Str(msg))),
+        })
+    };
+    match name {
+        "base64_encode" => Ok(Value::Str(base64_encode(text(name)?.as_bytes()))),
+        "base64_decode" => Ok(encoded(base64_decode(text(name)?))),
+        "hex_encode" => Ok(Value::Str(hex_encode(text(name)?.as_bytes()))),
+        "hex_decode" => Ok(encoded(hex_decode(text(name)?))),
+        "utf8_bytes" => Ok(Value::Vec(
+            text(name)?.bytes().map(|b| Value::Int(b as i64)).collect(),
+        )),
+        "utf8_from_bytes" => {
+            let Some(Value::Vec(items)) = args.first() else {
+                return Err(err(span, "`utf8_from_bytes` expects a vec<int>"));
+            };
+            let mut bytes: Vec<u8> = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::Int(n) if (0..=255).contains(n) => bytes.push(*n as u8),
+                    other => {
+                        return Err(err(
+                            span,
+                            format!("utf8_from_bytes: expected a byte, found `{other}`"),
+                        ));
+                    }
+                }
+            }
+            Ok(Value::Result(match String::from_utf8(bytes) {
+                Ok(s) => Ok(Box::new(Value::Str(s))),
+                Err(_) => Err(Box::new(Value::Str(
+                    "bytes are not valid UTF-8".to_string(),
+                ))),
+            }))
+        }
+        _ => Err(err(span, format!("unknown function `{name}`"))),
+    }
 }
 
 /// `abs min max floor ceil round sqrt pow sin cos atan2 str`
@@ -642,18 +848,22 @@ pub fn call_method(
         (Value::Str(s), "chars") => {
             check_items(s.chars().count(), span, limits)?;
             Ok(Value::Vec(
-                s.chars().map(|c| Value::Str(c.to_string().into())).collect(),
+                s.chars()
+                    .map(|c| Value::Str(c.to_string().into()))
+                    .collect(),
             ))
         }
         (Value::Str(s), "slice") => {
             let len = s.chars().count();
             let (a, b) = (clamp_index(arg_int(0)?, len), clamp_index(arg_int(1)?, len));
-            Ok(Value::Str(if a < b {
-                s.chars().skip(a).take(b - a).collect::<String>()
-            } else {
-                String::new()
-            }
-            .into()))
+            Ok(Value::Str(
+                if a < b {
+                    s.chars().skip(a).take(b - a).collect::<String>()
+                } else {
+                    String::new()
+                }
+                .into(),
+            ))
         }
         (Value::Str(s), "repeat") => {
             let n = arg_int(0)?;
@@ -672,20 +882,16 @@ pub fn call_method(
             Ok(x) if x.is_finite() => some(Value::Float(x)),
             _ => none(),
         }),
-        (Value::Str(s), "find_pat") => {
-            Ok(match pattern_match(s, arg_str(0)?, span, limits)? {
-                Some((start, _, _)) => some(Value::Int(start as i64)),
-                None => none(),
-            })
-        }
-        (Value::Str(s), "match_pat") => {
-            Ok(match pattern_match(s, arg_str(0)?, span, limits)? {
-                Some((start, end, _)) => {
-                    some(Value::Str(s.chars().skip(start).take(end - start).collect()))
-                }
-                None => none(),
-            })
-        }
+        (Value::Str(s), "find_pat") => Ok(match pattern_match(s, arg_str(0)?, span, limits)? {
+            Some((start, _, _)) => some(Value::Int(start as i64)),
+            None => none(),
+        }),
+        (Value::Str(s), "match_pat") => Ok(match pattern_match(s, arg_str(0)?, span, limits)? {
+            Some((start, end, _)) => some(Value::Str(
+                s.chars().skip(start).take(end - start).collect(),
+            )),
+            None => none(),
+        }),
         (Value::Str(s), "captures") => {
             let chars: Vec<char> = s.chars().collect();
             Ok(match pattern_match(s, arg_str(0)?, span, limits)? {
@@ -696,9 +902,7 @@ pub fn call_method(
                         Value::Vec(
                             caps.iter()
                                 .map(|c| match c {
-                                    Some((a, b)) => {
-                                        Value::Str(chars[*a..*b].iter().collect())
-                                    }
+                                    Some((a, b)) => Value::Str(chars[*a..*b].iter().collect()),
                                     None => Value::Str(String::new().into()),
                                 })
                                 .collect(),
@@ -744,6 +948,10 @@ pub fn call_method(
                 Vec::new()
             }))
         }
+        (Value::Vec(items), "choice") => Ok(match items.len() {
+            0 => none(),
+            n => some(items[rand_int_below(n as i64) as usize].clone()),
+        }),
         (Value::Vec(items), "join") => {
             let sep = arg_str(0)?;
             let mut out = String::new();
@@ -763,7 +971,10 @@ pub fn call_method(
         // ---- json objects
         (Value::Object(o), "len") => Ok(Value::Int(o.fields.len() as i64)),
         (Value::Object(o), "keys") => Ok(Value::Vec(
-            o.fields.keys().map(|k| Value::Str(k.as_str().into())).collect(),
+            o.fields
+                .keys()
+                .map(|k| Value::Str(k.as_str().into()))
+                .collect(),
         )),
         (Value::Object(o), "values") => Ok(Value::Vec(o.fields.values().cloned().collect())),
         (Value::Object(o), "has") => Ok(Value::Bool(o.fields.contains_key(arg_str(0)?))),
@@ -847,6 +1058,10 @@ pub fn mutate(
         }
         ("reverse", Value::Vec(items)) => {
             items.reverse();
+            Ok(Value::Void)
+        }
+        ("shuffle", Value::Vec(items)) => {
+            shuffle(items);
             Ok(Value::Void)
         }
         ("sort", Value::Vec(items)) => {

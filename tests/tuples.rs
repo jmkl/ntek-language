@@ -21,7 +21,10 @@ fn tuple_literals_and_access() {
         print("{}", t);
         "#,
     );
-    assert_eq!(out, ["1", "hello", "20.5", "[1, 2]", "(1, hello, 20.5, [1, 2])"]);
+    assert_eq!(
+        out,
+        ["1", "hello", "20.5", "[1, 2]", "(1, hello, 20.5, [1, 2])"]
+    );
 }
 
 #[test]
@@ -136,7 +139,10 @@ fn type_errors_are_caught() {
 
     // destructuring arity mismatch
     let e = err_of(r#"let (a, b, c) = (1, 2);"#);
-    assert!(e.contains("tuple has 2 element(s), but the pattern binds 3"), "{e}");
+    assert!(
+        e.contains("tuple has 2 element(s), but the pattern binds 3"),
+        "{e}"
+    );
 
     // out-of-range positional access
     let e = err_of(r#"let t = (1, 2); print("{}", t.5);"#);

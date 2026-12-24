@@ -233,9 +233,12 @@ impl Parser {
     fn parse_js_decl(&mut self, signature: String, body: String) -> Result<JsDecl> {
         let token_span = self.peek().span;
         self.advance(); // the JsBlock token
-        let tokens = Lexer::new(&signature)
-            .tokenize()
-            .map_err(|e| Error::parse(format!("invalid `@js` signature: {}", e.message), token_span))?;
+        let tokens = Lexer::new(&signature).tokenize().map_err(|e| {
+            Error::parse(
+                format!("invalid `@js` signature: {}", e.message),
+                token_span,
+            )
+        })?;
         let mut sub = Parser::new(tokens);
         let name = sub
             .expect_ident()
@@ -1604,9 +1607,7 @@ fn binary_op(kind: &TokenKind) -> Option<(u8, BinaryOp)> {
 /// expression, so everything after parsing only deals with plain strings.
 fn make_call(callee: Expr, mut args: Vec<Expr>, span: Span) -> Result<Expr> {
     let name = match &callee.kind {
-        ExprKind::Ident(n) if n == "print" || n == "format" || n == "fmt" => {
-            Some(n.clone())
-        }
+        ExprKind::Ident(n) if n == "print" || n == "format" || n == "fmt" => Some(n.clone()),
         _ => None,
     };
     let Some(name) = name else {
@@ -2063,4 +2064,3 @@ fn is_screaming_snake(name: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
         && name.chars().any(|c| c.is_ascii_uppercase())
 }
-

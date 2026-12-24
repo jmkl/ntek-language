@@ -1,0 +1,30 @@
+// The script side of examples/callbacks.rs.
+//
+// The host registers three functions before this runs:
+//   on(name, handler)   store a handler the host fires later
+//   each(items, f)      call `f` for every item (mid-run callback)
+//   sum_by(items, f)    sum the ints `f` returns per item
+
+// Handlers are ordinary closures; the host keeps them and calls them
+// later with an event object. Their return value travels back to Rust.
+on("key", |ev: json| {
+    if ev.key == "q" {
+        return { kind: "quit" };
+    }
+    return { kind: "status", text: format("pressed {}", ev.key) };
+});
+
+on("tick", |ev: json| {
+    return { kind: "status", text: format("tick {}", ev.n) };
+});
+
+fn demo_callbacks() {
+    // The host calls this lambda once per item, while the script runs.
+    each(["a", "bb", "ccc"], |item| print("each: {} ({})", item, item.len()));
+
+    // The host uses the lambda's return value too.
+    let total = sum_by([1, 2, 3, 4], |x: json| x.as_int().unwrap_or(0) * 2);
+    print("sum_by: {}", total);
+}
+
+demo_callbacks();

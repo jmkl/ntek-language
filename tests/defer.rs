@@ -9,12 +9,10 @@ use ntek::Value;
 
 #[test]
 fn defer_captures_without_running_the_callee() {
-    let (v, lines) = run(
-        r#"
+    let (v, lines) = run(r#"
         fn side(): int { print("RAN"); return 1; }
         return defer side();
-        "#,
-    )
+        "#)
     .unwrap();
     assert!(
         lines.is_empty(),
@@ -31,15 +29,13 @@ fn defer_captures_without_running_the_callee() {
 
 #[test]
 fn defer_evaluates_args_at_defer_time() {
-    let (v, _) = run(
-        r#"
+    let (v, _) = run(r#"
         fn double(x: int): int { return x * 2; }
         let n = 5;
         let d = defer double(n);
         n = 9;
         return d;
-        "#,
-    )
+        "#)
     .unwrap();
     // The captured arg is the value at defer time (5), not at dispatch.
     assert_eq!(
@@ -53,15 +49,11 @@ fn defer_evaluates_args_at_defer_time() {
 
 #[test]
 fn defer_targets_host_functions_too() {
-    let (v, _) = run_with(
-        r#"return defer shout("hi", 3);"#,
-        |engine| {
-            engine.register_fn(
-                "shout",
-                |s: String, n: i64| Value::Str(format!("{s}x{n}").into()),
-            );
-        },
-    )
+    let (v, _) = run_with(r#"return defer shout("hi", 3);"#, |engine| {
+        engine.register_fn("shout", |s: String, n: i64| {
+            Value::Str(format!("{s}x{n}").into())
+        });
+    })
     .unwrap();
     assert_eq!(
         v,
@@ -93,14 +85,12 @@ fn defer_type_checks_the_captured_call() {
 
 #[test]
 fn defer_flows_like_json_in_data_positions() {
-    let (_, lines) = run(
-        r#"
+    let (_, lines) = run(r#"
         fn f(x: int): int { return x; }
         let o = { action: defer f(2) };
         print(o);
         print(typeof(o));
-        "#,
-    )
+        "#)
     .unwrap();
     assert_eq!(lines[0], "{action: defer f(2)}");
     assert_eq!(lines[1], "json");
@@ -111,22 +101,17 @@ fn defer_of_imported_fn_carries_canonical_name() {
     fn loader(name: &str, _importer: &str) -> Result<String, String> {
         match name {
             "math" => Ok("fn double(x: int): int { return x * 2; }".to_string()),
-            "inner" => Ok(
-                "fn helper(x: int): int { return x + 1; }\n\
+            "inner" => Ok("fn helper(x: int): int { return x + 1; }\n\
                  fn make(): json { return { a: defer helper(4) }; }"
-                    .to_string(),
-            ),
+                .to_string()),
             other => Err(format!("no module `{other}`")),
         }
     }
     // Qualified defer from the main script: alias resolves to the
     // target module's canonical prefix.
-    let (v, _) = run_with(
-        r#"import math; return defer math::double(3);"#,
-        |engine| {
-            engine.set_module_loader(loader);
-        },
-    )
+    let (v, _) = run_with(r#"import math; return defer math::double(3);"#, |engine| {
+        engine.set_module_loader(loader);
+    })
     .unwrap();
     assert_eq!(
         v,
@@ -138,12 +123,9 @@ fn defer_of_imported_fn_carries_canonical_name() {
     // Bare defer inside an imported module: the captured name is
     // qualified with that module, so a host dispatching by name
     // (`defines_fn`/`call_fn`) finds the function.
-    let (v, _) = run_with(
-        r#"import inner; return inner::make();"#,
-        |engine| {
-            engine.set_module_loader(loader);
-        },
-    )
+    let (v, _) = run_with(r#"import inner; return inner::make();"#, |engine| {
+        engine.set_module_loader(loader);
+    })
     .unwrap();
     let Value::Object(obj) = &v else {
         panic!("expected object, got {v:?}");

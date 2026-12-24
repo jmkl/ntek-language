@@ -268,10 +268,8 @@ fn object_spread_updates_structs() {
     );
 
     // The base must be the schema being built.
-    let err = run(
-        r#"json A = { x: int }; json B = { x: int };
-           let b: B = { x: 1 }; let a: A = { ..b };"#,
-    )
+    let err = run(r#"json A = { x: int }; json B = { x: int };
+           let b: B = { x: 1 }; let a: A = { ..b };"#)
     .unwrap_err();
     assert!(err.message.contains("spread needs a `A` value"), "{err}");
 
@@ -319,19 +317,15 @@ fn methods_on_schema_types() {
     );
 
     // A method may not shadow a built-in method of its type.
-    let err = run(
-        r#"json Counter = { n: int };
-           fn Counter::len(c: Counter): str { return "custom"; }"#,
-    )
+    let err = run(r#"json Counter = { n: int };
+           fn Counter::len(c: Counter): str { return "custom"; }"#)
     .unwrap_err();
     assert!(err.message.contains("conflicts with the built-in"), "{err}");
 
     // The receiver must match the method's first parameter.
-    let err = run(
-        r#"json A = { x: int }; json B = { x: int };
+    let err = run(r#"json A = { x: int }; json B = { x: int };
            fn A::f(a: A): int { return a.x; }
-           let b: B = { x: 1 }; b.f();"#,
-    )
+           let b: B = { x: 1 }; b.f();"#)
     .unwrap_err();
     assert!(err.message.contains("no method"), "{err}");
     // Wrong argument count / type after the receiver.
@@ -422,7 +416,10 @@ fn match_block_arms_in_value_position() {
 
     // A block arm that produces no value is a type error in a value match.
     let err = run(r#"fn f(): int { return match 1 { _ => { print("x"); } }; }"#).unwrap_err();
-    assert!(err.message.contains("must return `int`") || err.message.contains("value"), "{err}");
+    assert!(
+        err.message.contains("must return `int`") || err.message.contains("value"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -442,10 +439,7 @@ fn implicit_returns_from_tail_expressions() {
         print("{}", leak());
         "#,
     );
-    assert_eq!(
-        out,
-        ["3 true ok(false) true 5", "v ran", "9"]
-    );
+    assert_eq!(out, ["3 true ok(false) true 5", "v ran", "9"]);
 
     // A non-void function that never produces its value is an error...
     let err = run(r#"fn bad(): int { print("x"); }"#).unwrap_err();
@@ -465,7 +459,11 @@ fn string_escapes_decode() {
     assert_eq!(out, ["a\nb\tc", "\u{1b}[31mred\u{1b}[0m", "AB"]);
 
     // Malformed hex escapes are lex errors, not silent truncation.
-    for src in [r#"let x = "\x1";"#, r#"let x = "\u12";"#, r#"let x = "\q";"#] {
+    for src in [
+        r#"let x = "\x1";"#,
+        r#"let x = "\u12";"#,
+        r#"let x = "\q";"#,
+    ] {
         let err = run(src).unwrap_err();
         assert_eq!(err.kind, ntek::ErrorKind::Lex, "{src}: {err}");
     }
@@ -1118,7 +1116,10 @@ fn try_expression_catches_raised_errors() {
             .unwrap();
     match v {
         Value::Result(Err(m)) => {
-            assert!(matches!(*m, Value::Str(ref s) if s.contains("zero")), "{m:?}")
+            assert!(
+                matches!(*m, Value::Str(ref s) if s.contains("zero")),
+                "{m:?}"
+            )
         }
         other => panic!("expected Err, got {other:?}"),
     }
@@ -1137,8 +1138,11 @@ fn try_expression_catches_raised_errors() {
             Err(ntek::Error::host("kaboom"))
         });
     };
-    let (v, _) =
-        run_with("fn f(): result<str, str> { return (try boom())?; } return f();", setup).unwrap();
+    let (v, _) = run_with(
+        "fn f(): result<str, str> { return (try boom())?; } return f();",
+        setup,
+    )
+    .unwrap();
     match v {
         Value::Result(Err(m)) => {
             assert!(matches!(*m, Value::Str(ref s) if s == "kaboom"), "{m:?}")
@@ -1177,7 +1181,10 @@ fn pattern_methods() {
     assert_eq!(v, Value::Option(Some(Box::new(Value::Int(6)))));
 
     let (v, _) = run(r#"return "abc123".match_pat("[a-z]+%d+");"#).unwrap();
-    assert_eq!(v, Value::Option(Some(Box::new(Value::Str("abc123".into())))));
+    assert_eq!(
+        v,
+        Value::Option(Some(Box::new(Value::Str("abc123".into()))))
+    );
 
     let (v, _) = run(r#"return "2026-12-16".captures("(%d+)-(%d+)-(%d+)");"#).unwrap();
     assert_eq!(
@@ -1298,11 +1305,17 @@ fn named_arguments_bind_by_name() {
         e.register_fn("hosty", |x: i64| x);
     };
     let e = run_with("return hosty(x: 1);", setup).unwrap_err();
-    assert!(e.message.contains("named arguments are not supported"), "{e}");
+    assert!(
+        e.message.contains("named arguments are not supported"),
+        "{e}"
+    );
     let e = run("return abs(x: 1);").unwrap_err();
     assert!(e.message.contains("not supported"), "{e}");
     let e = run("return \"hi\".to_upper(x: 1);").unwrap_err();
-    assert!(e.message.contains("methods do not accept named arguments"), "{e}");
+    assert!(
+        e.message.contains("methods do not accept named arguments"),
+        "{e}"
+    );
     let e = run("let f: fn(int) -> int = |x| x; return f(x: 1);").unwrap_err();
     assert!(e.message.contains("function values"), "{e}");
 }
@@ -1332,16 +1345,14 @@ fn trig_builtins() {
 
 #[test]
 fn rand_builtins_stay_in_range() {
-    let (v, _) = run(
-        "let ok: bool = true; \
+    let (v, _) = run("let ok: bool = true; \
          for i in 0..1000 { \
              let r: float = rand(); \
              if r < 0.0 || r >= 1.0 { ok = false; } \
              let n: int = rand_int(6); \
              if n < 0 || n >= 6 { ok = false; } \
          } \
-         return ok;",
-    )
+         return ok;")
     .unwrap();
     assert_eq!(v, Value::Bool(true));
 
@@ -1420,4 +1431,3 @@ fn lambda_break_is_not_the_enclosing_loop() {
         "{e}"
     );
 }
-

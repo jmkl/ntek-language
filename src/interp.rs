@@ -14,17 +14,17 @@ use crate::ast::{
     IfStmt, JsDecl, LambdaBody, MatchArm, ObjectField, Pat, PatKind, Pattern, Stmt, StmtKind,
     TemplatePiece, UnaryOp,
 };
-use std::sync::{Arc, Mutex};
 use crate::check::{
     COERCE_FLOAT, COERCE_NULL_NONE, COERCE_OPTION_JSON, COERCE_WRAP_OK, COERCE_WRAP_SOME,
     SOFT_BUILTINS, expr_key, resolve_type,
 };
 use crate::env::Env;
 use crate::error::{Error, Result};
-use crate::host::HostRegistry;
+use crate::host::{HostCtx, HostRegistry};
 use crate::json;
 use crate::limits::{Limits, RECOMMENDED_STACK_BYTES};
 use crate::stdlib;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::engine::ScriptInner;
@@ -103,6 +103,8 @@ pub struct RunCtx {
     host: std::sync::Arc<HostRegistry>,
     print: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
     active_threads: std::sync::atomic::AtomicUsize,
+    /// Application state (`Engine::set_state`), handed to host functions.
+    state: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 pub struct Interpreter<'a> {
@@ -134,27 +136,6 @@ fn own_key(script: &ScriptInner, file: u16, name: &str) -> String {
     }
 }
 
-/// Candidate canonical keys for a bare item referenced from
-/// `span` (own module, selective import, then bare for the root
-/// script) — mirrors the checker's resolution.
-fn item_candidates(script: &ScriptInner, span: Span, name: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(m) = script.program.modules.get(span.file as usize) {
-        if !m.prefix.is_empty() {
-            out.push(format!("{}::{name}", m.prefix));
-        }
-        if let Some(sel) = m.selective.get(name) {
-            out.push(sel.clone());
-        }
-        if m.prefix.is_empty() {
-            out.push(name.to_string());
-        }
-    } else if span.file == 0 {
-        out.push(name.to_string());
-    }
-    out
-}
-
 impl<'a> Interpreter<'a> {
     pub fn new(
         host: &'a HostRegistry,
@@ -184,6 +165,7 @@ impl<'a> Interpreter<'a> {
             host: Arc::new(host.clone()),
             print: print.clone(),
             active_threads: std::sync::atomic::AtomicUsize::new(0),
+            state: None,
         });
         Self {
             host,
@@ -215,6 +197,19 @@ impl<'a> Interpreter<'a> {
     pub fn with_globals(mut self, globals: GlobalStore) -> Self {
         if let Some(ctx) = Arc::get_mut(&mut self.ctx) {
             ctx.globals = Some(globals);
+        }
+        self
+    }
+
+    /// Share the owning engine's application state with this interpreter
+    /// (see `Engine::set_state`): host functions read it through
+    /// `HostCtx::state`.
+    pub fn with_state(
+        mut self,
+        state: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Self {
+        if let Some(ctx) = Arc::get_mut(&mut self.ctx) {
+            ctx.state = state;
         }
         self
     }
@@ -691,8 +686,26 @@ impl<'a> Interpreter<'a> {
             checked.push(v);
         }
 
+        self.init_for_call()?;
+        let result = runtime_value(self.call_user(&decl, checked, None));
+        self.finish_call(result)
+    }
+
+    /// Call a closure value from the host (a function the script handed out,
+    /// e.g. an event handler stored by the app). Top-level initialisation,
+    /// `@global` seeding and write-back behave like [`Interpreter::call_fn`].
+    /// The value must be a function (a lambda or a variable holding one).
+    pub fn call_value(&mut self, f: &Value, args: Vec<Value>) -> Result<Value> {
+        self.init_for_call()?;
+        let result = runtime_value(self.call_fn_value(f, args, Span::default()));
+        self.finish_call(result)
+    }
+
+    /// Initialise top-level `let`/`const`s and `@global`s before a host call.
+    fn init_for_call(&mut self) -> Result<()> {
         self.seed_globals()?;
         self.seed_js_names();
+        let script = self.script_arc.clone();
         for stmt in &script.program.items {
             if let StmtKind::Var(v) = &stmt.kind {
                 if v.global {
@@ -701,7 +714,11 @@ impl<'a> Interpreter<'a> {
                 let _ = flow_result(self.exec_stmt(stmt))?;
             }
         }
-        let result = runtime_value(self.call_user(&decl, checked, None));
+        Ok(())
+    }
+
+    /// Join spawned tasks and write `@global`s back after a host call.
+    fn finish_call(&mut self, result: Result<Value>) -> Result<Value> {
         let tasks = self.finish_and_refresh();
         self.flush_globals();
         match (result, tasks) {
@@ -748,7 +765,8 @@ impl<'a> Interpreter<'a> {
                         return Err(Error::runtime(
                             format!("cannot destructure a `{}` value", other.type_of()),
                             Some(span),
-                        ).into())
+                        )
+                        .into());
                     }
                 };
                 if items.len() != pats.len() {
@@ -759,7 +777,8 @@ impl<'a> Interpreter<'a> {
                             pats.len()
                         ),
                         Some(span),
-                    ).into());
+                    )
+                    .into());
                 }
                 for (p, item) in pats.iter().zip(items) {
                     self.bind_pat(p, item, mutable, span, prefix)?;
@@ -1020,7 +1039,8 @@ impl<'a> Interpreter<'a> {
             other => Err(Error::runtime(
                 format!("expected `bool`, got `{}`", other.type_of()),
                 Some(expr.span),
-            ).into()),
+            )
+            .into()),
         }
     }
 
@@ -1030,7 +1050,8 @@ impl<'a> Interpreter<'a> {
             other => Err(Error::runtime(
                 format!("expected `int`, got `{}`", other.type_of()),
                 Some(expr.span),
-            ).into()),
+            )
+            .into()),
         }
     }
 
@@ -1051,10 +1072,9 @@ impl<'a> Interpreter<'a> {
                     "float" => Ok(Value::Type(Type::Float)),
                     "bool" => Ok(Value::Type(Type::Bool)),
                     "str" => Ok(Value::Type(Type::Str)),
-                    _ => Err(Error::runtime(
-                        format!("undefined variable `{name}`"),
-                        Some(e.span),
-                    ).into()),
+                    _ => Err(
+                        Error::runtime(format!("undefined variable `{name}`"), Some(e.span)).into(),
+                    ),
                 }
             }
             ExprKind::Array(items) => {
@@ -1096,13 +1116,10 @@ impl<'a> Interpreter<'a> {
                             Value::Object(o) => base_fields = Some(o.fields),
                             other => {
                                 return Err(Error::runtime(
-                                    format!(
-                                        "cannot spread `{}` into an object",
-                                        other.type_of()
-                                    ),
+                                    format!("cannot spread `{}` into an object", other.type_of()),
                                     Some(base.span),
                                 )
-                                .into())
+                                .into());
                             }
                         },
                     }
@@ -1140,15 +1157,17 @@ impl<'a> Interpreter<'a> {
                 let v = self.eval_expr(expr)?;
                 match (op, v) {
                     (UnaryOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
-                    (UnaryOp::Neg, Value::Int(n)) => n
-                        .checked_neg()
-                        .map(Value::Int)
-                        .ok_or_else(|| EvalError::Runtime(Error::runtime("integer overflow", Some(e.span)))),
+                    (UnaryOp::Neg, Value::Int(n)) => {
+                        n.checked_neg().map(Value::Int).ok_or_else(|| {
+                            EvalError::Runtime(Error::runtime("integer overflow", Some(e.span)))
+                        })
+                    }
                     (UnaryOp::Neg, Value::Float(x)) => Ok(Value::Float(-x)),
                     (_, other) => Err(Error::runtime(
                         format!("invalid operand of type `{}`", other.type_of()),
                         Some(e.span),
-                    ).into()),
+                    )
+                    .into()),
                 }
             }
             ExprKind::Binary { op, lhs, rhs } => match op {
@@ -1253,17 +1272,22 @@ impl<'a> Interpreter<'a> {
                     return Err(Error::runtime(
                         "internal error: missing decode type",
                         Some(e.span),
-                    ).into());
+                    )
+                    .into());
                 };
                 let input = self.eval_expr(arg)?;
                 let tree = if *from_text {
                     let Value::Str(text) = &input else {
-                        return Err(Error::runtime("deserialize expects a string", Some(e.span)).into());
+                        return Err(
+                            Error::runtime("deserialize expects a string", Some(e.span)).into()
+                        );
                     };
                     match json::parse(text) {
                         Ok(v) => v,
                         Err(err) => {
-                            return Ok(Value::Result(Err(Box::new(Value::Str(err.message.into())))));
+                            return Ok(Value::Result(Err(Box::new(Value::Str(
+                                err.message.into(),
+                            )))));
                         }
                     }
                 } else {
@@ -1460,31 +1484,36 @@ impl<'a> Interpreter<'a> {
                 Some(_) => Err(Error::runtime(
                     format!("cannot modify constant `{name}`"),
                     Some(expr.span),
-                ).into()),
+                )
+                .into()),
                 None => Err(Error::runtime(
                     format!("undefined variable `{name}`"),
                     Some(expr.span),
-                ).into()),
+                )
+                .into()),
             },
             ExprKind::Field { target, name } => {
                 let span = expr.span;
                 let base = self.place_mut(target, false)?;
                 match base {
-                    Value::Object(obj) => {
-                        object_slot_mut(obj, &name.name, create, max_len, span)
-                            .map_err(EvalError::from)
-                    }
+                    Value::Object(obj) => object_slot_mut(obj, &name.name, create, max_len, span)
+                        .map_err(EvalError::from),
                     // Positional assignment on a tuple: `pair.0 = x`.
                     Value::Tuple(items) => match name.name.parse::<usize>() {
                         Ok(i) if i < items.len() => Ok(&mut items[i]),
                         Ok(i) => Err(Error::runtime(
-                            format!("index {i} out of range (tuple has {} element(s))", items.len()),
+                            format!(
+                                "index {i} out of range (tuple has {} element(s))",
+                                items.len()
+                            ),
                             Some(span),
-                        ).into()),
+                        )
+                        .into()),
                         Err(_) => Err(Error::runtime(
                             format!("cannot assign field `{}` on a tuple", name.name),
                             Some(span),
-                        ).into()),
+                        )
+                        .into()),
                     },
                     other => Err(Error::runtime(
                         format!(
@@ -1493,7 +1522,8 @@ impl<'a> Interpreter<'a> {
                             other.type_of()
                         ),
                         Some(span),
-                    ).into()),
+                    )
+                    .into()),
                 }
             }
             ExprKind::Index { target, index } => {
@@ -1502,8 +1532,7 @@ impl<'a> Interpreter<'a> {
                 let base = self.place_mut(target, false)?;
                 match (base, idx) {
                     (Value::Object(obj), Value::Str(key)) => {
-                        object_slot_mut(obj, &key, create, max_len, span)
-                            .map_err(EvalError::from)
+                        object_slot_mut(obj, &key, create, max_len, span).map_err(EvalError::from)
                     }
                     (Value::Vec(items) | Value::Tuple(items), Value::Int(i)) => {
                         let len = items.len();
@@ -1511,7 +1540,8 @@ impl<'a> Interpreter<'a> {
                             Err(Error::runtime(
                                 format!("index {i} out of range (length {len})"),
                                 Some(span),
-                            ).into())
+                            )
+                            .into())
                         } else {
                             Ok(&mut items[i as usize])
                         }
@@ -1519,10 +1549,7 @@ impl<'a> Interpreter<'a> {
                     _ => Err(Error::runtime("invalid index operation", Some(span)).into()),
                 }
             }
-            _ => Err(Error::runtime(
-                "expression is not assignable",
-                Some(expr.span),
-            ).into()),
+            _ => Err(Error::runtime("expression is not assignable", Some(expr.span)).into()),
         }
     }
 
@@ -1569,7 +1596,7 @@ impl<'a> Interpreter<'a> {
                     if let Some(f) = self.env.get(&key).cloned() {
                         match f {
                             Value::Function(_) | Value::Js(_) => {
-                                return self.call_fn_value(&f, values, e.span)
+                                return self.call_fn_value(&f, values, e.span);
                             }
                             _ => {}
                         }
@@ -1586,11 +1613,7 @@ impl<'a> Interpreter<'a> {
                 return self.call_aligned(e, decl, values);
             }
         }
-        Err(Error::runtime(
-            format!("unknown function `{display}`"),
-            Some(e.span),
-        )
-        .into())
+        Err(Error::runtime(format!("unknown function `{display}`"), Some(e.span)).into())
     }
 
     /// Call a script function with the source-order argument values,
@@ -1678,11 +1701,7 @@ impl<'a> Interpreter<'a> {
                 .active_threads
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             inner.complete(Err(format!("failed to spawn thread: {e}")));
-            return Err(Error::runtime(
-                format!("failed to spawn thread: {e}"),
-                Some(span),
-            )
-            .into());
+            return Err(Error::runtime(format!("failed to spawn thread: {e}"), Some(span)).into());
         }
         Ok(Value::Task(inner))
     }
@@ -1778,11 +1797,7 @@ impl<'a> Interpreter<'a> {
     /// (`abort`) and the wall-clock limit interrupt promptly.
     /// Negative values clamp to zero, like the IO host function
     /// this replaces.
-    fn sleep_ms(
-        &self,
-        values: &[Value],
-        span: Span,
-    ) -> std::result::Result<Value, EvalError> {
+    fn sleep_ms(&self, values: &[Value], span: Span) -> std::result::Result<Value, EvalError> {
         let ms = match values.first() {
             Some(Value::Int(n)) => *n,
             _ => {
@@ -1790,7 +1805,7 @@ impl<'a> Interpreter<'a> {
                     "`sleep_ms` expects an int millisecond count",
                     Some(span),
                 )
-                .into())
+                .into());
             }
         };
         let mut remaining = std::time::Duration::from_millis(ms.max(0) as u64);
@@ -1815,7 +1830,12 @@ impl<'a> Interpreter<'a> {
         Ok(Value::Void)
     }
 
-    fn eval_named_call(&mut self, e: &Expr, name: &str, args: &[Expr]) -> std::result::Result<Value, EvalError> {
+    fn eval_named_call(
+        &mut self,
+        e: &Expr,
+        name: &str,
+        args: &[Expr],
+    ) -> std::result::Result<Value, EvalError> {
         let mut values = Vec::with_capacity(args.len());
         for a in args {
             values.push(self.eval_expr(a)?);
@@ -1836,7 +1856,9 @@ impl<'a> Interpreter<'a> {
 
         match name {
             "abs" | "min" | "max" | "floor" | "ceil" | "round" | "sqrt" | "pow" | "sin" | "cos"
-            | "atan2" if !overridden => {
+            | "atan2"
+                if !overridden =>
+            {
                 return stdlib::math(name, &values, e.span, &self.limits).map_err(EvalError::from);
             }
             "map" | "filter" | "fold" | "sort_by" if !overridden => {
@@ -1853,24 +1875,58 @@ impl<'a> Interpreter<'a> {
             }
             "rand_int" if !overridden => {
                 return match values.first() {
-                    Some(Value::Int(n)) if *n > 0 => {
-                        Ok(Value::Int(stdlib::rand_int_below(*n)))
-                    }
+                    Some(Value::Int(n)) if *n > 0 => Ok(Value::Int(stdlib::rand_int_below(*n))),
                     Some(Value::Int(n)) => Err(Error::runtime(
                         format!("`rand_int` expects a positive max, found {n}"),
                         Some(e.span),
                     )
                     .into()),
-                    _ => Err(Error::runtime(
-                        "`rand_int` expects an int max",
-                        Some(e.span),
-                    )
-                    .into()),
+                    _ => Err(Error::runtime("`rand_int` expects an int max", Some(e.span)).into()),
                 };
             }
+            "rand_range" if !overridden => {
+                return match (values.first(), values.get(1)) {
+                    (Some(Value::Int(a)), Some(Value::Int(b))) => {
+                        match stdlib::rand_range(*a, *b) {
+                            Some(n) => Ok(Value::Int(n)),
+                            None => Err(Error::runtime(
+                                format!("`rand_range` needs min < max, got {a}..{b}"),
+                                Some(e.span),
+                            )
+                            .into()),
+                        }
+                    }
+                    _ => Err(Error::runtime("`rand_range` expects two ints", Some(e.span)).into()),
+                };
+            }
+            "rand_float" if !overridden => {
+                let as_f = |v: Option<&Value>| match v {
+                    Some(Value::Int(n)) => Some(*n as f64),
+                    Some(Value::Float(x)) => Some(*x),
+                    _ => None,
+                };
+                return match (as_f(values.first()), as_f(values.get(1))) {
+                    (Some(a), Some(b)) => match stdlib::rand_float_range(a, b) {
+                        Some(x) => Ok(Value::Float(x)),
+                        None => Err(Error::runtime(
+                            format!("`rand_float` needs min < max, got {a}..{b}"),
+                            Some(e.span),
+                        )
+                        .into()),
+                    },
+                    _ => {
+                        Err(Error::runtime("`rand_float` expects two numbers", Some(e.span)).into())
+                    }
+                };
+            }
+            "base64_encode" | "base64_decode" | "hex_encode" | "hex_decode" | "utf8_bytes"
+            | "utf8_from_bytes"
+                if !overridden =>
+            {
+                return stdlib::encoding(name, &values, e.span).map_err(EvalError::from);
+            }
             "str" => {
-                return stdlib::math("str", &values, e.span, &self.limits)
-                    .map_err(EvalError::from);
+                return stdlib::math("str", &values, e.span, &self.limits).map_err(EvalError::from);
             }
             "print" => {
                 // String literals with `{}` placeholders were already turned
@@ -1895,7 +1951,8 @@ impl<'a> Interpreter<'a> {
                             self.limits.max_output_bytes
                         ),
                         Some(e.span),
-                    ).into());
+                    )
+                    .into());
                 }
                 (self.print)(&line);
                 return Ok(Value::Void);
@@ -1969,12 +2026,32 @@ impl<'a> Interpreter<'a> {
         }
         let host: &'a HostRegistry = self.host;
         if let Some(f) = host.get(name) {
-            return f.call(&values).map_err(|err| EvalError::Runtime(at(err, e.span)));
+            let f = f.clone();
+            let span = e.span;
+            // Callback host functions may call script closures: the
+            // context's `call` re-enters this interpreter (so limits,
+            // abort and `@global` still apply). Plain functions just
+            // ignore it.
+            let state = self.ctx.state.clone();
+            let mut call =
+                |callee: &Value, args: Vec<Value>| self.call_fn_value_from_host(callee, args, span);
+            let mut ctx = HostCtx::new(&mut call, span, state);
+            return f
+                .call_with_ctx(&mut ctx, &values)
+                .map_err(|err| EvalError::Runtime(at(err, span)));
         }
-        Err(Error::runtime(
-            format!("unknown function `{name}`"),
-            Some(e.span),
-        ).into())
+        Err(Error::runtime(format!("unknown function `{name}`"), Some(e.span)).into())
+    }
+
+    /// Call a script function value on behalf of a host callback,
+    /// converting the internal early-return channel to its value.
+    pub(crate) fn call_fn_value_from_host(
+        &mut self,
+        f: &Value,
+        args: Vec<Value>,
+        span: Span,
+    ) -> Result<Value> {
+        runtime_value(self.call_fn_value(f, args, span))
     }
 
     // ---- match ------------------------------------------------------------------
@@ -1994,13 +2071,15 @@ impl<'a> Interpreter<'a> {
                 return Ok((arm, bindings));
             }
         }
-        Err(Error::runtime(
-            "no arm of the `match` matched the value",
-            Some(span),
-        ).into())
+        Err(Error::runtime("no arm of the `match` matched the value", Some(span)).into())
     }
 
-    fn exec_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> std::result::Result<Flow, EvalError> {
+    fn exec_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        span: Span,
+    ) -> std::result::Result<Flow, EvalError> {
         let (arm, bindings) = self.select_arm(scrutinee, arms, span)?;
         match &arm.body {
             ArmBody::Block(b) => self.exec_block_with(b, bindings),
@@ -2016,7 +2095,12 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn eval_match(&mut self, scrutinee: &Expr, arms: &[MatchArm], span: Span) -> std::result::Result<Value, EvalError> {
+    fn eval_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        span: Span,
+    ) -> std::result::Result<Value, EvalError> {
         let (arm, bindings) = self.select_arm(scrutinee, arms, span)?;
         match &arm.body {
             ArmBody::Expr(body) => {
@@ -2098,24 +2182,16 @@ impl<'a> Interpreter<'a> {
         // A call the checker resolved to a schema method (`fn Point::len`):
         // the receiver becomes the first argument. Values are copies, so a
         // method cannot mutate the caller's receiver in place.
-        if let Some(key) = self
-            .script()
-            .info
-            .method_calls
-            .get(&expr_key(e))
-            .cloned()
-        {
+        if let Some(key) = self.script().info.method_calls.get(&expr_key(e)).cloned() {
             let recv = if is_place(target) {
                 self.place_ref(target)?.clone()
             } else {
                 self.eval_expr(target)?
             };
             let Some(decl) = self.fns.get(&key).cloned() else {
-                return Err(Error::runtime(
-                    format!("no function named `{key}`"),
-                    Some(e.span),
-                )
-                .into());
+                return Err(
+                    Error::runtime(format!("no function named `{key}`"), Some(e.span)).into(),
+                );
             };
             let mut argv = Vec::with_capacity(values.len() + 1);
             argv.push(Some(recv));
@@ -2189,7 +2265,8 @@ impl<'a> Interpreter<'a> {
                 return self.eval_higher_order(name, all, e.span);
             }
             // Methods that change the receiver (see `stdlib::mutate`).
-            "push" | "pop" | "insert" | "remove" | "reverse" | "sort" | "extend" | "clear" => {
+            "push" | "pop" | "insert" | "remove" | "reverse" | "sort" | "extend" | "clear"
+            | "shuffle" => {
                 for v in &values {
                     if is_container(v) {
                         self.check_depth(v, e.span)?;
@@ -2376,11 +2453,21 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn call_user(&mut self, decl: &FnDecl, args: Vec<Value>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
+    fn call_user(
+        &mut self,
+        decl: &FnDecl,
+        args: Vec<Value>,
+        span: Option<Span>,
+    ) -> std::result::Result<Value, EvalError> {
         self.call_user_aligned(&decl, args.into_iter().map(Some).collect(), span)
     }
 
-    fn call_user_aligned(&mut self, decl: &FnDecl, args: Vec<Option<Value>>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
+    fn call_user_aligned(
+        &mut self,
+        decl: &FnDecl,
+        args: Vec<Option<Value>>,
+        span: Option<Span>,
+    ) -> std::result::Result<Value, EvalError> {
         if self.depth >= self.limits.max_call_depth {
             return Err(Error::runtime(
                 format!(
@@ -2388,7 +2475,8 @@ impl<'a> Interpreter<'a> {
                     self.limits.max_call_depth
                 ),
                 span,
-            ).into());
+            )
+            .into());
         }
         self.depth += 1;
         self.env.enter_frame();
@@ -2403,7 +2491,12 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn run_fn(&mut self, decl: &FnDecl, args: Vec<Option<Value>>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
+    fn run_fn(
+        &mut self,
+        decl: &FnDecl,
+        args: Vec<Option<Value>>,
+        span: Option<Span>,
+    ) -> std::result::Result<Value, EvalError> {
         let key = own_key(self.script(), decl.name.span.file, &decl.name.name);
         let ret = self
             .script()
@@ -2422,7 +2515,12 @@ impl<'a> Interpreter<'a> {
         result
     }
 
-    fn run_fn_inner(&mut self, decl: &FnDecl, args: Vec<Option<Value>>, span: Option<Span>) -> std::result::Result<Value, EvalError> {
+    fn run_fn_inner(
+        &mut self,
+        decl: &FnDecl,
+        args: Vec<Option<Value>>,
+        span: Option<Span>,
+    ) -> std::result::Result<Value, EvalError> {
         // Defaults are evaluated now (call time), before any parameter is
         // visible, so they only see globals. `None` slots are unbound
         // parameters (named-argument calls may skip defaulted ones).
@@ -2437,7 +2535,8 @@ impl<'a> Interpreter<'a> {
                         return Err(Error::runtime(
                             format!("missing argument `{}`", p.name.name),
                             span,
-                        ).into());
+                        )
+                        .into());
                     }
                 },
             };
@@ -2517,7 +2616,10 @@ fn field_ref<'v>(base: &'v Value, name: &str, span: Span) -> Result<&'v Value> {
         Value::Tuple(items) => match name.parse::<usize>() {
             Ok(i) if i < items.len() => Ok(&items[i]),
             Ok(i) => Err(Error::runtime(
-                format!("index {i} out of range (tuple has {} element(s))", items.len()),
+                format!(
+                    "index {i} out of range (tuple has {} element(s))",
+                    items.len()
+                ),
                 Some(span),
             )),
             Err(_) => Err(Error::runtime(

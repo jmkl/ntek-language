@@ -10,10 +10,118 @@ use std::sync::Arc;
 
 use crate::convert::{FromValue, IntoValue, Typed};
 use crate::error::{Error, Result};
+use crate::span::Span;
 use crate::types::Type;
 use crate::value::Value;
 
 pub type HostCallback = Arc<dyn Fn(&[Value]) -> Result<Value> + Send + Sync>;
+
+/// Context handed to host functions registered with
+/// [`Engine::register_callback_fn`](crate::Engine::register_callback_fn):
+/// they may call script closures (callbacks) while the interpreter runs,
+/// and read the application state set with
+/// [`Engine::set_state`](crate::Engine::set_state).
+pub struct HostCtx<'a> {
+    call: &'a mut dyn FnMut(&Value, Vec<Value>) -> Result<Value>,
+    span: Span,
+    state: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl<'a> HostCtx<'a> {
+    pub(crate) fn new(
+        call: &'a mut dyn FnMut(&Value, Vec<Value>) -> Result<Value>,
+        span: Span,
+        state: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Self {
+        Self { call, span, state }
+    }
+
+    /// The application state set with `Engine::set_state`, as a shared
+    /// [`State`] handle, if it is a `T`. The handle is an `Arc` clone, so it
+    /// may be held while a [`Callback`] is used, or stored for later.
+    pub fn state<T: Send + Sync + 'static>(&self) -> Option<State<T>> {
+        let arc: std::sync::Arc<dyn std::any::Any + Send + Sync> = self.state.clone()?;
+        match arc.downcast::<T>() {
+            Ok(value) => Some(State(value)),
+            Err(_) => None,
+        }
+    }
+
+    /// Call a script closure (e.g. a callback argument) with arguments,
+    /// returning its result. The call runs inside the current interpreter
+    /// context, so limits, abort and `@global` all apply.
+    pub fn call(&mut self, f: &Value, args: Vec<Value>) -> Result<Value> {
+        (self.call)(f, args)
+    }
+
+    /// Where the host function was called from.
+    pub fn span(&self) -> Span {
+        self.span
+    }
+
+    /// Wrap a script closure argument so the function body can call it
+    /// (see [`Callback`]). The handle borrows this context, so one
+    /// callback at a time per host function.
+    pub fn callback(&mut self, value: Value) -> Callback<'_> {
+        Callback {
+            value,
+            call: &mut *self.call,
+        }
+    }
+}
+
+/// A script closure passed as an argument to a host function, callable from
+/// the function body (built by [`HostCtx::callback`]). Calls share the run's
+/// limits, abort flag and `@global` store.
+pub struct Callback<'a> {
+    value: Value,
+    call: &'a mut dyn FnMut(&Value, Vec<Value>) -> Result<Value>,
+}
+
+impl Callback<'_> {
+    /// Call the script function with arguments.
+    pub fn call(&mut self, args: Vec<Value>) -> Result<Value> {
+        (self.call)(&self.value, args)
+    }
+}
+
+/// A shared handle to the application state, injected into `#[ntek_fn]`
+/// functions that take a `State<T>` parameter (Tauri-style). Derefs to `T`,
+/// clones cheaply, and may be stored.
+pub struct State<T: 'static>(std::sync::Arc<T>);
+
+impl<T: 'static> State<T> {
+    /// Share the state behind an existing `Arc`.
+    pub fn new(value: std::sync::Arc<T>) -> Self {
+        Self(value)
+    }
+}
+
+impl<T: 'static> Clone for State<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T: 'static> std::ops::Deref for State<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// A host function that receives a [`HostCtx`].
+pub type CtxCallback = Arc<dyn Fn(&mut HostCtx<'_>, &[Value]) -> Result<Value> + Send + Sync>;
+
+/// How a host function is implemented.
+#[derive(Clone)]
+pub enum HostCallbackKind {
+    /// Plain Rust function over argument values.
+    Plain(HostCallback),
+    /// Function that gets a [`HostCtx`] and may call back into the script.
+    WithCtx(CtxCallback),
+}
 
 #[derive(Clone)]
 pub struct HostFunction {
@@ -24,11 +132,11 @@ pub struct HostFunction {
     /// hover (set via `Engine::set_host_doc`); rides along in
     /// `host_signatures` / dump-hosts output as the `doc` field.
     pub doc: Option<String>,
-    pub callback: HostCallback,
+    pub callback: HostCallbackKind,
 }
 
 impl HostFunction {
-    pub fn call(&self, args: &[Value]) -> Result<Value> {
+    fn check_arity(&self, args: &[Value]) -> Result<()> {
         if args.len() != self.params.len() {
             return Err(Error::host(format!(
                 "`{}` expects {} argument(s), got {}",
@@ -37,7 +145,27 @@ impl HostFunction {
                 args.len()
             )));
         }
-        (self.callback)(args)
+        Ok(())
+    }
+
+    pub fn call(&self, args: &[Value]) -> Result<Value> {
+        self.check_arity(args)?;
+        match &self.callback {
+            HostCallbackKind::Plain(cb) => cb(args),
+            HostCallbackKind::WithCtx(_) => Err(Error::host(format!(
+                "`{}` calls back into the script and needs a running interpreter",
+                self.name
+            ))),
+        }
+    }
+
+    /// Run the function with a callback context (from the interpreter).
+    pub(crate) fn call_with_ctx(&self, ctx: &mut HostCtx<'_>, args: &[Value]) -> Result<Value> {
+        self.check_arity(args)?;
+        match &self.callback {
+            HostCallbackKind::Plain(cb) => cb(args),
+            HostCallbackKind::WithCtx(cb) => cb(ctx, args),
+        }
     }
 }
 
@@ -107,7 +235,16 @@ fn is_valid_host_type_name(name: &str) -> bool {
     }
     !matches!(
         name,
-        "int" | "float" | "bool" | "str" | "void" | "json" | "vec" | "option" | "result" | "fn"
+        "int"
+            | "float"
+            | "bool"
+            | "str"
+            | "void"
+            | "json"
+            | "vec"
+            | "option"
+            | "result"
+            | "fn"
             | "type"
     )
 }

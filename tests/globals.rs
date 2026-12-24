@@ -35,7 +35,10 @@ fn global_survives_call_fn_but_plain_let_reinitialises() {
         )
         .unwrap();
     for want in [101, 201, 301] {
-        assert_eq!(e.call_fn(&script, "bump", vec![]).unwrap(), Value::Int(want));
+        assert_eq!(
+            e.call_fn(&script, "bump", vec![]).unwrap(),
+            Value::Int(want)
+        );
     }
 }
 
@@ -65,9 +68,15 @@ fn global_mutation_before_an_error_persists() {
              fn boom(): void { SHOW = !SHOW; let z: int = 1 / 0; }",
         )
         .unwrap();
-    assert_eq!(e.call_fn(&script, "flip", vec![]).unwrap(), Value::Bool(true));
+    assert_eq!(
+        e.call_fn(&script, "flip", vec![]).unwrap(),
+        Value::Bool(true)
+    );
     assert!(e.call_fn(&script, "boom", vec![]).is_err());
-    assert_eq!(e.call_fn(&script, "flip", vec![]).unwrap(), Value::Bool(true));
+    assert_eq!(
+        e.call_fn(&script, "flip", vec![]).unwrap(),
+        Value::Bool(true)
+    );
 }
 
 #[test]
@@ -79,16 +88,25 @@ fn globals_handle_clear_and_remove() {
              fn flip(): bool { SHOW = !SHOW; return SHOW; }",
         )
         .unwrap();
-    assert_eq!(e.call_fn(&script, "flip", vec![]).unwrap(), Value::Bool(true));
+    assert_eq!(
+        e.call_fn(&script, "flip", vec![]).unwrap(),
+        Value::Bool(true)
+    );
 
     let handle = e.globals_handle();
     assert!(handle.remove("SHOW"));
     assert!(!handle.remove("SHOW"));
     // Stored value gone: initializer applies again.
-    assert_eq!(e.call_fn(&script, "flip", vec![]).unwrap(), Value::Bool(true));
+    assert_eq!(
+        e.call_fn(&script, "flip", vec![]).unwrap(),
+        Value::Bool(true)
+    );
 
     handle.clear();
-    assert_eq!(e.call_fn(&script, "flip", vec![]).unwrap(), Value::Bool(true));
+    assert_eq!(
+        e.call_fn(&script, "flip", vec![]).unwrap(),
+        Value::Bool(true)
+    );
 }
 
 #[test]
@@ -117,16 +135,16 @@ fn global_name_must_be_uppercase() {
 #[test]
 fn global_only_at_top_level() {
     let e = quiet_engine();
-    let in_fn = e
-        .compile("fn f() { @global X = 1; }")
-        .unwrap_err();
+    let in_fn = e.compile("fn f() { @global X = 1; }").unwrap_err();
     assert!(
         in_fn.to_string().contains("only allowed at the top level"),
         "unexpected error: {in_fn}"
     );
     let in_block = e.compile("{ @global X = 1; }").unwrap_err();
     assert!(
-        in_block.to_string().contains("only allowed at the top level"),
+        in_block
+            .to_string()
+            .contains("only allowed at the top level"),
         "unexpected error: {in_block}"
     );
 }

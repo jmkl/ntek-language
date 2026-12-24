@@ -136,7 +136,11 @@ fn step_budget_is_shared_across_threads() {
     // Each task alone would fit in the budget several times over;
     // spawned together they must share it and fail.
     let src = (0..6)
-        .map(|i| format!("let t{i} = spawn(|| {{ let s = 0; for j in 0..100000 {{ s += j; }} return s; }});"))
+        .map(|i| {
+            format!(
+                "let t{i} = spawn(|| {{ let s = 0; for j in 0..100000 {{ s += j; }} return s; }});"
+            )
+        })
         .collect::<String>()
         + "print(\"done\");";
     let err = e.run(&src).unwrap_err();

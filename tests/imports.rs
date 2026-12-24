@@ -215,12 +215,23 @@ fn global_module_dir_is_the_fallback_after_the_script_dir() {
     std::fs::create_dir_all(&script_dir).unwrap();
     std::fs::create_dir_all(&global_dir).unwrap();
 
-    let write = |dir: &PathBuf, name: &str, text: &str| {
-        std::fs::write(dir.join(name), text).unwrap()
-    };
-    write(&global_dir, "globonly.ntek", "fn glob_val(): int { return 7; }\n");
-    write(&script_dir, "shadow.ntek", "fn shadow_val(): int { return 1; }\n");
-    write(&global_dir, "shadow.ntek", "fn shadow_val(): int { return 2; }\n");
+    let write =
+        |dir: &PathBuf, name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write(
+        &global_dir,
+        "globonly.ntek",
+        "fn glob_val(): int { return 7; }\n",
+    );
+    write(
+        &script_dir,
+        "shadow.ntek",
+        "fn shadow_val(): int { return 1; }\n",
+    );
+    write(
+        &global_dir,
+        "shadow.ntek",
+        "fn shadow_val(): int { return 2; }\n",
+    );
     write(
         &script_dir,
         "main.ntek",
@@ -259,7 +270,9 @@ fn selective_import_brings_bare_names() {
     assert_eq!(out, ["42", "10", "10"]);
 
     // The module alias itself is not bound by a selective import.
-    let e = engine().compile("import math::{double}; math::double(1);").unwrap_err();
+    let e = engine()
+        .compile("import math::{double}; math::double(1);")
+        .unwrap_err();
     assert!(e.message.contains("unknown function"), "{e}");
 }
 
@@ -267,7 +280,10 @@ fn selective_import_brings_bare_names() {
 fn selective_import_errors_are_reported_at_the_import() {
     // Unknown item in the target module.
     let e = engine().compile("import math::{nope};").unwrap_err();
-    assert!(e.message.contains("module `math` has no item `nope`"), "{e}");
+    assert!(
+        e.message.contains("module `math` has no item `nope`"),
+        "{e}"
+    );
     // A name the importing file declares itself cannot be shadowed.
     let e = engine()
         .compile("import math::{double}; fn double(x: int): int { return x; }")
@@ -324,7 +340,9 @@ fn selective_import_of_an_already_loaded_module() {
 fn transitive_imports_are_not_visible_to_the_importer() {
     // util::strings imports math internally; main must not see BASE
     // through it (it never imported math itself).
-    let e = engine().compile("import util::strings; print(BASE);").unwrap_err();
+    let e = engine()
+        .compile("import util::strings; print(BASE);")
+        .unwrap_err();
     assert!(e.message.contains("undefined variable `BASE`"), "{e}");
 }
 

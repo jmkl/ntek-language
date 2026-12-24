@@ -71,8 +71,7 @@ fn canonical_name(program: &Program, file: u16, name: &str) -> String {
 /// Finds the source of `import a::b;` given the module path `"a::b"` and
 /// the module path of the file the `import` sits in (`""` for the root
 /// script), so nested imports resolve relative to the importing file.
-type ModuleLoader =
-    Arc<dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync>;
+type ModuleLoader = Arc<dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync>;
 
 /// At most this many imported modules per script.
 const MAX_MODULES: usize = 256;
@@ -122,6 +121,8 @@ pub struct Engine {
     /// Extra `import` resolution directories for disk loading
     /// ([`Engine::compile_file`]), after the script's own directory.
     module_fallback_dirs: Vec<PathBuf>,
+    /// Application state shared with host functions (`HostCtx::state`).
+    state: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl Default for Engine {
@@ -140,7 +141,22 @@ impl Engine {
             abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             globals: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             module_fallback_dirs: global_module_dir().into_iter().collect(),
+            state: None,
         }
+    }
+
+    /// Share an application state value with host functions: a
+    /// `#[ntek_fn]` (or `register_callback_fn`) function with a
+    /// `State<T>` parameter receives it as a shared handle. One value per
+    /// engine; setting a new one replaces it.
+    pub fn set_state<T: Send + Sync + 'static>(&mut self, state: T) -> &mut Self {
+        self.state = Some(Arc::new(state));
+        self
+    }
+
+    /// The application state, if it is a `T` (see [`Engine::set_state`]).
+    pub fn state<T: 'static>(&self) -> Option<&T> {
+        self.state.as_ref()?.downcast_ref::<T>()
     }
 
     /// Decide where `import a::b;` finds its source (for scripts compiled with
@@ -217,7 +233,57 @@ impl Engine {
             params: <F as IntoHostFn<Args>>::param_types(),
             ret: <F as IntoHostFn<Args>>::ret_type(),
             doc: None,
-            callback: f.into_callback(),
+            callback: crate::host::HostCallbackKind::Plain(f.into_callback()),
+        });
+        self
+    }
+
+    /// Builder step: register a set of host functions collected with
+    /// `ntek::reg![..]`, returning the engine for chaining.
+    ///
+    /// ```ignore
+    /// let mut engine = Engine::new();
+    /// engine
+    ///     .register(ntek::reg![sum_doubled, each])
+    ///     .register(ntek::reg![other_stuff]);
+    /// ```
+    pub fn register(&mut self, regs: Vec<fn(&mut Engine)>) -> &mut Self {
+        for f in regs {
+            f(self);
+        }
+        self
+    }
+
+    /// Register a host function that may call back into the script: its
+    /// callback receives a [`HostCtx`] whose [`HostCtx::call`] invokes a
+    /// script closure (a callback argument, a stored handler, ...) with
+    /// full limit/abort/`@global` accounting.
+    ///
+    /// ```ignore
+    /// engine.register_callback_fn(
+    ///     "each",
+    ///     vec![Type::Vec(Box::new(Type::Json)), Type::Function(vec![Type::Json], Box::new(Type::Void))],
+    ///     Type::Void,
+    ///     |ctx, args| {
+    ///         let Value::Vec(items) = &args[0] else { return Err(Error::host("each expects a vec")) };
+    ///         for item in items { ctx.call(&args[1], vec![item.clone()])?; }
+    ///         Ok(Value::Void)
+    ///     },
+    /// );
+    /// ```
+    pub fn register_callback_fn(
+        &mut self,
+        name: &str,
+        params: Vec<Type>,
+        ret: Type,
+        f: impl Fn(&mut crate::host::HostCtx<'_>, &[Value]) -> Result<Value> + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.host.insert(HostFunction {
+            name: name.to_string(),
+            params,
+            ret,
+            doc: None,
+            callback: crate::host::HostCallbackKind::WithCtx(std::sync::Arc::new(f)),
         });
         self
     }
@@ -232,11 +298,13 @@ impl Engine {
             params,
             ret,
             doc: None,
-            callback: Arc::new(move |_args: &[Value]| -> Result<Value> {
-                Err(Error::host(format!(
-                    "host function `{label}` is declared but not implemented"
-                )))
-            }),
+            callback: crate::host::HostCallbackKind::Plain(Arc::new(
+                move |_args: &[Value]| -> Result<Value> {
+                    Err(Error::host(format!(
+                        "host function `{label}` is declared but not implemented"
+                    )))
+                },
+            )),
         });
         self
     }
@@ -257,7 +325,7 @@ impl Engine {
             params,
             ret,
             doc: None,
-            callback: Arc::new(f),
+            callback: crate::host::HostCallbackKind::Plain(Arc::new(f)),
         });
         self
     }
@@ -285,6 +353,61 @@ impl Engine {
         let mut out: Vec<HostFunction> = self.host.iter().cloned().collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    /// The host-function declarations as a json array:
+    /// `[{"name", "params", "ret", "doc"?}, ...]` (the shape
+    /// `hostFunctions` holds and `hostFunctionsCommand` may print).
+    pub fn host_signatures_value(&self) -> Value {
+        Value::Vec(
+            self.host_signatures()
+                .iter()
+                .map(|hf| {
+                    let mut pairs = vec![
+                        ("name", Value::Str(hf.name.as_str().into())),
+                        (
+                            "params",
+                            Value::Vec(
+                                hf.params
+                                    .iter()
+                                    .map(|t| Value::Str(t.to_string().into()))
+                                    .collect(),
+                            ),
+                        ),
+                        ("ret", Value::Str(hf.ret.to_string().into())),
+                    ];
+                    if let Some(doc) = &hf.doc {
+                        pairs.push(("doc", Value::Str(doc.as_str().into())));
+                    }
+                    Value::json_object(pairs)
+                })
+                .collect(),
+        )
+    }
+
+    /// The host-function declarations as an LSP manifest fragment:
+    /// `{"hostFunctions": [{"name", "params", "ret", "doc"?}, ...]}`
+    /// (pretty JSON) — exactly what `ntek-lsp.json` accepts inline.
+    pub fn host_manifest_json(&self) -> String {
+        Value::json_object([("hostFunctions", self.host_signatures_value())])
+            .to_json_pretty()
+            .unwrap_or_default()
+    }
+
+    /// Write [`Engine::host_manifest_json`] to `path` (creating its
+    /// directory), atomically via a temporary file + rename, so a running
+    /// editor never reads a half-written manifest. A host calls this once
+    /// at startup, e.g. `engine.write_host_manifest(&dir.join(".ntek/
+    /// ntek-lsp.json"))`; the language server then discovers it by walking
+    /// up from any script under `dir`.
+    pub fn write_host_manifest(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        std::fs::write(&tmp, self.host_manifest_json())?;
+        // `rename` replaces an existing file on both Unix and Windows.
+        std::fs::rename(&tmp, path)
     }
 
     /// Call a registered host function directly (handy for host-side tests).
@@ -367,7 +490,10 @@ impl Engine {
     ) -> Vec<Error> {
         let mut files: Vec<(String, String)> = vec![(name.to_string(), source.to_string())];
         match self.prepare(&mut files, loader) {
-            Ok((_, _, errors)) => errors.into_iter().map(|e| Self::attribute(e, &files)).collect(),
+            Ok((_, _, errors)) => errors
+                .into_iter()
+                .map(|e| Self::attribute(e, &files))
+                .collect(),
             Err(e) => vec![Self::attribute(e, &files)],
         }
     }
@@ -543,7 +669,9 @@ impl Engine {
                         let info = &mut modules[file_id as usize];
                         if info.bindings.contains_key(&alias) {
                             return Err(Error::parse(
-                                format!("module binding `{alias}` is already imported in this file"),
+                                format!(
+                                    "module binding `{alias}` is already imported in this file"
+                                ),
                                 span,
                             ));
                         }
@@ -669,9 +797,8 @@ impl Engine {
                 span,
             ));
         };
-        let source = load(name, importer).map_err(|msg| {
-            Error::parse(format!("cannot import `{name}`: {msg}"), span)
-        })?;
+        let source = load(name, importer)
+            .map_err(|msg| Error::parse(format!("cannot import `{name}`: {msg}"), span))?;
         self.check_source_len(&source).map_err(|mut e| {
             e.message = format!("module `{name}`: {}", e.message);
             e.span = Some(span);
@@ -730,10 +857,16 @@ impl Engine {
 
     /// Execute an already-compiled script.
     pub fn execute(&self, script: &Script) -> Result<Value> {
-        Interpreter::new(&self.host, self.print.clone(), script.inner.clone(), self.limits)
-            .with_abort(self.abort.clone())
-            .with_globals(self.globals.clone())
-            .run()
+        Interpreter::new(
+            &self.host,
+            self.print.clone(),
+            script.inner.clone(),
+            self.limits,
+        )
+        .with_state(self.state.clone())
+        .with_abort(self.abort.clone())
+        .with_globals(self.globals.clone())
+        .run()
     }
 
     /// Compile and execute in one step.
@@ -748,10 +881,39 @@ impl Engine {
     /// store instead of their initializers (see
     /// [`Engine::globals_handle`]).
     pub fn call_fn(&self, script: &Script, name: &str, args: Vec<Value>) -> Result<Value> {
-        Interpreter::new(&self.host, self.print.clone(), script.inner.clone(), self.limits)
-            .with_abort(self.abort.clone())
-            .with_globals(self.globals.clone())
-            .call_fn(name, args)
+        Interpreter::new(
+            &self.host,
+            self.print.clone(),
+            script.inner.clone(),
+            self.limits,
+        )
+        .with_state(self.state.clone())
+        .with_abort(self.abort.clone())
+        .with_globals(self.globals.clone())
+        .call_fn(name, args)
+    }
+
+    /// Call a closure value from Rust: a function the script produced and
+    /// handed to the host (an event handler, a comparator, ...), usually
+    /// stored by a host function and invoked later. Behaves like
+    /// [`Engine::call_fn`] regarding top-level initialisation and
+    /// `@global` persistence; `f` must be a `Value::Function`.
+    ///
+    /// ```ignore
+    /// // the app stored `handler` earlier (a `Value::Function`)
+    /// let reply = engine.call_value(&script, &handler, vec![Value::Str("key".into())])?;
+    /// ```
+    pub fn call_value(&self, script: &Script, f: &Value, args: Vec<Value>) -> Result<Value> {
+        Interpreter::new(
+            &self.host,
+            self.print.clone(),
+            script.inner.clone(),
+            self.limits,
+        )
+        .with_state(self.state.clone())
+        .with_abort(self.abort.clone())
+        .with_globals(self.globals.clone())
+        .call_value(f, args)
     }
 }
 
@@ -799,7 +961,6 @@ impl GlobalsHandle {
             .is_some()
     }
 }
-
 
 /// Bare top-level declaration names of a parsed file (`fn`, `json`,
 /// `enum`, `let`/`const`/`@global` patterns, `@js`).
@@ -868,6 +1029,146 @@ mod tests {
     }
 
     #[test]
+    fn host_manifest_is_written_and_parsable() {
+        let dir = std::env::temp_dir().join(format!("ntek-manifest-{}", std::process::id()));
+        let path = dir.join(".ntek").join("ntek-lsp.json");
+        let mut engine = Engine::new();
+        engine.register_fn("add", |a: i64, b: i64| a + b);
+        engine.register_callback_fn("each", vec![Type::Json], Type::Void, |_ctx, _args| {
+            Ok(Value::Void)
+        });
+        engine.set_host_doc("add", "Adds two ints.");
+        engine.write_host_manifest(&path).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v = Value::from_json(&text).unwrap();
+        let items = v
+            .get("hostFunctions")
+            .and_then(Value::as_array)
+            .expect("hostFunctions array");
+        let add = items
+            .iter()
+            .find(|i| i.get("name").and_then(Value::as_str) == Some("add"))
+            .expect("add listed");
+        assert_eq!(
+            add.get("doc").and_then(Value::as_str),
+            Some("Adds two ints.")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.get("name").and_then(Value::as_str) == Some("each"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_can_call_a_stored_closure() {
+        use std::sync::{Arc, Mutex};
+        let stored: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let sink = stored.clone();
+        let mut engine = Engine::new();
+        // The app stores the handler the script hands over...
+        engine.register_fn("set_handler", move |f: Value| {
+            *sink.lock().expect("handler slot") = Some(f);
+        });
+        let script = engine
+            .compile(
+                "fn install() {
+                     set_handler(|x: int| x * 2);
+                 }",
+            )
+            .unwrap();
+        engine.call_fn(&script, "install", vec![]).unwrap();
+        // ...and calls it later, from Rust.
+        let handler = stored.lock().unwrap().clone().expect("handler stored");
+        assert_eq!(
+            engine
+                .call_value(&script, &handler, vec![Value::Int(21)])
+                .unwrap(),
+            Value::Int(42)
+        );
+        // A non-function value is a normal error, not a panic.
+        let err = engine
+            .call_value(&script, &Value::Int(1), vec![])
+            .unwrap_err();
+        assert!(err.message.contains("not callable"), "{err}");
+    }
+
+    #[test]
+    fn host_fn_can_call_back_into_a_closure() {
+        use std::sync::{Arc, Mutex};
+        let mut engine = Engine::new();
+        engine.register_callback_fn(
+            "each",
+            vec![
+                Type::Vec(Box::new(Type::Json)),
+                Type::Function(vec![Type::Json], Box::new(Type::Void)),
+            ],
+            Type::Void,
+            |ctx, args| {
+                let Value::Vec(items) = &args[0] else {
+                    return Err(Error::host("each expects a vec"));
+                };
+                let f = args[1].clone();
+                for item in items {
+                    ctx.call(&f, vec![item.clone()])?;
+                }
+                Ok(Value::Void)
+            },
+        );
+        engine.register_callback_fn(
+            "int_sum_by",
+            vec![
+                Type::Vec(Box::new(Type::Json)),
+                Type::Function(vec![Type::Json], Box::new(Type::Int)),
+            ],
+            Type::Int,
+            |ctx, args| {
+                let Value::Vec(items) = &args[0] else {
+                    return Err(Error::host("int_sum_by expects a vec"));
+                };
+                let f = args[1].clone();
+                let mut total = 0i64;
+                for item in items {
+                    match ctx.call(&f, vec![item.clone()])? {
+                        Value::Int(n) => total += n,
+                        other => {
+                            return Err(Error::host(format!(
+                                "key must be int, got {}",
+                                other.type_of()
+                            )));
+                        }
+                    }
+                }
+                Ok(Value::Int(total))
+            },
+        );
+        let out = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = out.clone();
+        engine.on_print(move |line| sink.lock().unwrap().push(line.to_string()));
+        engine
+            .run(
+                r#"
+                each([1, 2, 3], |x: json| { print("item {}", x.as_int().unwrap_or(0) * 10); });
+                each([9], |x: json| print("expr {}", x));
+                print("{}", int_sum_by([1, 2, 3], |x: json| x.as_int().unwrap_or(0) * 2));
+                "#,
+            )
+            .unwrap();
+        assert_eq!(
+            *out.lock().unwrap(),
+            ["item 10", "item 20", "item 30", "expr 9", "12"]
+        );
+
+        // A callback host function can't run without an interpreter.
+        let err = engine
+            .call_host_fn("each", &[Value::Vec(vec![]), Value::Void])
+            .unwrap_err();
+        assert!(err.message.contains("running interpreter"), "{err}");
+    }
+
+    #[test]
     fn engine_and_script_are_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Engine>();
@@ -879,7 +1180,9 @@ mod tests {
         let mut engine = Engine::new();
         engine.register_fn("add", |a: i64, b: i64| a + b);
         let engine = std::sync::Arc::new(engine);
-        let script = engine.compile("fn get(a: int): int { return add(a, 1); }").unwrap();
+        let script = engine
+            .compile("fn get(a: int): int { return add(a, 1); }")
+            .unwrap();
         std::thread::scope(|scope| {
             for n in 0..8 {
                 let engine = std::sync::Arc::clone(&engine);

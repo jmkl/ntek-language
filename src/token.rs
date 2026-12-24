@@ -29,7 +29,10 @@ pub enum TokenKind {
     /// A whole `@js name(params) { raw body }@` block, captured verbatim
     /// by the lexer (signature text + raw body); the parser sub-parses
     /// the signature, the body is never tokenized.
-    JsBlock { signature: String, body: String },
+    JsBlock {
+        signature: String,
+        body: String,
+    },
     Fn,
     Return,
     Try,

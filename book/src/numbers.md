@@ -51,6 +51,18 @@ print("{}", roll);
 
 Neither is cryptographic, and neither repeats across runs.
 
+More random helpers: `rand_range(min, max)` gives an int and
+`rand_float(min, max)` a float in `[min, max)`, and vectors have
+`v.choice()` (a random item as an `option`) and `v.shuffle()` (reorder
+in place):
+
+```ntek
+let dice: int = rand_range(1, 7);   // 1..=6
+let v = [1, 2, 3, 4];
+v.shuffle();
+print("{} {}", dice, v.choice());
+```
+
 ## Either/or values
 
 For a quick either/or based on a test, use the ternary form

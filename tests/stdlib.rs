@@ -182,6 +182,60 @@ fn math_names_can_be_shadowed_but_core_names_cannot() {
 }
 
 #[test]
+fn encoding_and_random_helpers() {
+    let out = lines(
+        r#"
+        print(base64_encode("hello"));
+        print(base64_decode("aGVsbG8="));
+        print(base64_decode("!!"));
+        print(hex_encode("hi"));
+        print(hex_decode("6869"));
+        print(hex_decode("686"));
+        print(utf8_bytes("hé"));
+        print(utf8_from_bytes([104, 105]));
+        print(utf8_from_bytes([255]));
+
+        let v = [3, 1, 2];
+        v.shuffle();
+        v.sort();
+        print(v);
+        let c = v.choice();
+        print(match c { some(_) => true, none => false });
+        let empty: vec<int> = [];
+        print(empty.choice());
+
+        let n = rand_range(10, 20);
+        print(n >= 10 && n < 20);
+        let f = rand_float(0.0, 1.0);
+        print(f >= 0.0 && f < 1.0);
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "aGVsbG8=",
+            "ok(hello)",
+            "err(base64: invalid character `!`)",
+            "6869",
+            "ok(hi)",
+            "err(hex: odd number of digits)",
+            "[104, 195, 169]",
+            "ok(hi)",
+            "err(bytes are not valid UTF-8)",
+            "[1, 2, 3]",
+            "true",
+            "none",
+            "true",
+            "true",
+        ]
+    );
+
+    // An empty range is a runtime error, not a panic.
+    let err = run(r#"rand_range(5, 5);"#).unwrap_err();
+    assert!(err.message.contains("min < max"), "{err}");
+}
+
+#[test]
 fn type_errors() {
     let engine = Engine::new();
     for (src, needle) in [

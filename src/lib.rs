@@ -50,6 +50,6 @@ pub use json::wrap_field_error;
 pub use json::{FromJsonValue, ToJsonValue};
 pub use limits::Limits;
 #[cfg(feature = "derive")]
-pub use ntek_derive::{FromJsonValue, ToJsonValue};
+pub use ntek_derive::{FromJsonValue, IntoValue, ToJsonValue, ntek_fn, reg, register_all};
 pub use types::Type;
 pub use value::{Closure, HostValue, JsValue, TaskInner, Value};

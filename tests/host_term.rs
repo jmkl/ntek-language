@@ -31,6 +31,9 @@ fn terminal_fns_follow_the_feature_flag() {
     }
     #[cfg(not(feature = "terminal"))]
     {
-        assert!(!engine.has_fn("key_in"), "terminal fns must stay out of default builds");
+        assert!(
+            !engine.has_fn("key_in"),
+            "terminal fns must stay out of default builds"
+        );
     }
 }

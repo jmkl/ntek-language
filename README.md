@@ -7,13 +7,13 @@
 A small, statically typed, Rust-inspired scripting language for embedding in
 Rust applications, built around **producing and consuming JSON**: a first-class
 `json` type, typed schemas with serialize/deserialize, and template strings for
-building payloads. Tree-walking interpreter, zero dependencies, Rust 2024.
+building payloads. Tree-walking interpreter with a dependency-free core
+(performance features are opt-in Cargo features), Rust 2024.
 
-> **Status:** working end to end. Lexer, parser, type checker, tree-walking
-> interpreter, host-function bridge and CLI are implemented, and
-> `examples/spec_example.ntek` (the spec's §19 program) runs. Nothing has been
-> compiled by the author yet, so expect to fix a few compiler errors on the
-> first `cargo test`.
+> **Status:** working end to end and tested: lexer, parser, type checker,
+> tree-walking interpreter, host-function bridge, CLI, language server,
+> tree-sitter grammar and an mdBook guide. `examples/spec_example.ntek` (the
+> spec's §19 program) runs, and `cargo test` is green.
 
 Language spec: [`docs/language-specification.md`](docs/language-specification.md)
 
@@ -42,6 +42,14 @@ Host functions can take/return `i64`, `f64`, `bool`, `String`, `Vec<T>`,
 `Value`. Errors are structured (`ntek::Error`), never panics. See
 `examples/embed.rs`.
 
+The host can also call script closures: `engine.call_value(&script, &handler, args)`
+for a function the script handed over, and `register_callback_fn(..)` for host
+functions that receive a `HostCtx` and may call script callbacks mid-run.
+
+With the `derive` feature, `#[ntek_fn]` on a Rust function generates its
+`register_<name>(engine)` registration (typed parameters, `Callback`
+arguments, `&mut HostCtx`, `///` docs) — see `examples/ntek_fn.rs`.
+
 ## CLI
 
 ```text
@@ -50,35 +58,64 @@ ntek check script.ntek    # type-check only
 ntek help                 # every built-in and host function, with docs
 ntek help io              # one category: functions | methods | io | term | all
 ntek help --write         # dump the reference to %APPDATA%/ntek/builtins.md
+ntek dump-hosts           # the IO host-function declarations as JSON
+ntek associate            # register the .ntek file association (Windows)
 ```
+
+`run` and `check` accept limit flags: `--untrusted` (small budgets, 1 s
+timeout), `--unlimited`, `--max-steps N`, `--timeout-ms N` (see
+[Limits and safety](#limits-and-safety)). Arguments after the file (or after
+`--`) reach the script through `args()`.
 
 ## Layout
 
 ```text
 src/
-  lib.rs       crate root + re-exports
-  engine.rs    Engine / Script: the public embedding API       (§15)
-  host.rs      register_fn machinery (arity 0-4)               (§15)
-  convert.rs   FromValue / IntoValue / Typed for Rust types    (§15)
-  span.rs      source locations                                (§14)
-  error.rs     Error, ErrorKind, rendering with caret          (§14)
-  token.rs     TokenKind, template parts                       (§2)
-  lexer.rs     source -> tokens                      [done]    (§2, §8)
-  ast.rs       syntax tree mirroring the EBNF                  (§16)
-  parser.rs    tokens -> AST                         [done]    (§16)
-  types.rs     Type, ObjectSchema, FnSig                       (§3)
-  check.rs     static type checker                   [done]    (§13)
-  value.rs     runtime Value                                   (§3)
-  json.rs      JSON parse / write (compact, spaced, pretty) and typed decode
-  limits.rs    Limits: step / time / size budgets
-  stdlib.rs    str / vec / json methods and math functions
-  lsp.rs       language-server logic (bin: ntek-lsp, src/bin/ntek-lsp.rs)
-  env.rs       scope stack                                     (§12)
-  interp.rs    tree-walking evaluator                [done]    (§1)
-tests/         inference, stdlib, hardening, fuzz, lexer, parser, checker, interpreter, json, templates, typed json, lsp,
-               for-each, builtins, types, host bridge
-examples/      embed.rs (JSON in/out of an app), payload.ntek, spec_example.ntek
+  lib.rs          crate root + re-exports
+  main.rs         the `ntek` CLI (run / check / help / dump-hosts / associate)
+  engine.rs       Engine / Script: the public embedding API    (§15)
+  host.rs         register_fn machinery (arity 0-4)            (§15)
+  convert.rs      FromValue / IntoValue / Typed for Rust types (§15)
+  span.rs         source locations                             (§14)
+  error.rs        Error, ErrorKind, rendering with caret       (§14)
+  token.rs        TokenKind, template parts                    (§2)
+  lexer.rs        source -> tokens                             (§2, §8)
+  ast.rs          syntax tree mirroring the EBNF               (§16)
+  parser.rs       tokens -> AST                                (§16)
+  types.rs        Type, ObjectSchema, FnSig                    (§3)
+  check.rs        static type checker                          (§13)
+  value.rs        runtime Value                                (§3)
+  json.rs         JSON parse / write (compact, spaced, pretty) and typed decode
+  limits.rs       Limits: step / time / size / thread budgets
+  stdlib.rs       str / vec / json methods, math, random, encoding
+  format.rs       token-based formatter (used by the LSP)
+  builtin_docs.rs docs for built-ins (shared by `ntek help` and the LSP)
+  env.rs          scope stack                                  (§12)
+  interp.rs       tree-walking evaluator                       (§1)
+  host_io.rs      the IO host library (files, env, process, ...)
+  host_term.rs    the terminal host library (menus, TUI helpers)
+crates/
+  ntek-derive/    proc macros: #[derive(ToJsonValue, FromJsonValue)]
+  ntek-lsp/       the language server (LSP over stdio)
+tree-sitter-ntek/ editor grammar (git submodule)
+book/             the mdBook guide
+docs/             language specification + Lua comparison
+tests/            inference, stdlib, hardening, fuzz, lexer, parser, checker,
+                  interpreter, json, templates, typed json, lsp, for-each,
+                  builtins, types, host bridge, host io, imports, threading,
+                  defer, examples, globals
+examples/         tour.ntek (every language feature in one file),
+                  embed_tour.rs (every host API in one file),
+                  embed.rs, payload.ntek, spec_example.ntek, io.ntek,
+                  menu.ntek, snake.ntek, doom_tui.ntek, life.ntek, donut.ntek,
+                  config.rs, callbacks.rs + callbacks.ntek (host <-> script
+                  callbacks), ntek_fn.rs + ntek_fn.ntek (#[ntek_fn]), modules/
 ```
+
+The specification is [`docs/language-specification.md`](docs/language-specification.md),
+the guide is [`book/`](book/) (build with `mdbook build book`), and
+[`docs/lua-comparison.md`](docs/lua-comparison.md) compares ntek with Lua
+(features and benchmarks).
 
 ## The `json` type
 
@@ -402,8 +439,10 @@ are optional (`void` when omitted).
 ## Standard library
 
 **Numbers:** `abs min max floor ceil round sqrt pow`, `int(x)`, `float(x)`,
-`str(x)` (any value to text). The math names can be shadowed by your own
-functions or host functions; `int float str print typeof` cannot.
+`str(x)` (any value to text). **Random:** `rand() rand_int(n) rand_range(lo, hi) rand_float(lo, hi)`
+plus `v.choice()` / `v.shuffle()` on vectors. **Encoding:** `base64_encode/decode`,
+`hex_encode/decode`, `utf8_bytes`, `utf8_from_bytes`. The math, random and encoding
+names can be shadowed by your own functions or host functions; `int float str print typeof` cannot.
 
 **`str`** (lengths and indexes count characters; nothing mutates a string):
 
@@ -418,6 +457,7 @@ functions or host functions; `int float str print typeof` cannot.
 | `slice(start, end)`                                            | `str` (indexes are clamped, never an error) |
 | `repeat(n)`                                                    | `str`                                       |
 | `to_int()` `to_float()`                                        | `option<int>` / `option<float>`             |
+| `find_pat(p)` `match_pat(p)` `captures(p)` `matches(p)`         | Lua-style patterns (see the book)            |
 
 **`vec<T>`:**
 
@@ -431,6 +471,7 @@ functions or host functions; `int float str print typeof` cannot.
 | `first()` `last()` `get(i)`              | `option<T>`                                     |
 | `slice(start, end)`                      | `vec<T>` (clamped)                              |
 | `join(sep)`                              | `str`                                           |
+| `choice()` `shuffle()`                   | random element (`option<T>`) / reorder in place |
 | `map(f)` `filter(f)` `fold(init, f)`     | higher-order helpers, chainable (same as the    |
 | `sort_by(f)`                             | free `map(v, f)` / `filter(v, f)` / ... forms)   |
 
@@ -509,7 +550,17 @@ not panics.
   (new fields may be added by assignment).
 - `vec<T>` with indexing, `push`, `len`; `option<T>` / `result<T, E>` values
   (`some(..)`/`ok(..)`/`err(..)` constructors, `unwrap_or(fallback)`; `null`
-  becomes `none` where an `option<T>` is expected).
+  becomes `none` where an `option<T>` is expected), `?` propagation and the
+  `try` expression.
+- `defer name(args)`: capture a call as data (`Value::Deferred`) for the host
+  to run later. `@global` values persist on the engine across runs; `@js`
+  declarations render JavaScript for the host.
+- Structured threads: `spawn(closure)` returns `task<T>`; `task.join()` waits
+  and gives `result<T, str>`; `sleep_ms(ms)` (also `thread::spawn` /
+  `thread::sleep_ms`). Captures are copies, so tasks share no mutable data
+  except `@global`.
+- Qualified module namespaces: `import m;` then `m::f()`, `m::Type`,
+  `m::Enum::Variant`; selective `import m::{f, X};`.
 - Built-ins: `print("{} {}", a, b)` and `format(..)` (placeholders checked at compile time), `typeof(x)`, `int(x)`, `float(x)`, and the type names
   `int` / `float` / `bool` / `str` as values (`typeof(x) == int`).
 - Runtime errors (never panics): division by zero, integer overflow, index out
@@ -519,9 +570,10 @@ not panics.
 
 - **Values are copied** on assignment and when passed to functions (no
   aliasing). Simple, but indexing/reading clones containers; see `src/value.rs`.
-- `fn` and `json` declarations are only allowed at the top level (the parser
-  accepts them nested; the checker rejects them).
-- The checker reports the first error only.
+- `fn`, `json` and `enum` declarations are only allowed at the top level (the
+  parser accepts them nested; the checker rejects them).
+- `compile()` reports the first error; `check_all()` (the CLI `check` and the
+  LSP) collects one error per broken top-level declaration instead.
 - `main()` is not called automatically; the example calls it explicitly.
 - A top-level `return expr;` becomes the script's result (`Engine::run`).
 - `Engine::call_fn` re-initialises top-level `let`/`const` declarations, then
@@ -531,13 +583,18 @@ not panics.
 
 1. [x] Lexer, parser (spec §2, §16)
 2. [x] Type checker, interpreter, builtins, host bridge
-3. [ ] Collect multiple diagnostics instead of failing on the first
+3. [x] Collect multiple diagnostics instead of failing on the first (`check_all`; the LSP shows all)
 4. [x] Execution limits (step budget / timeout / size limits) for untrusted scripts
-5. [ ] Nested functions / closures; `break` / `continue`;
-6. [ ] `some(..)` / `ok(..)` / `err(..)` constructors; casting `json` into a typed schema
-7. [ ] Host-defined types and objects, host -> script callbacks
-8. [ ] Shared (reference) semantics for `vec` / objects, if wanted
-9. [ ] REPL, formatter, `serde_json` interop behind a feature flag
+5. [x] Closures/lambdas, `break` / `continue`, `for` over ranges and collections
+6. [x] `some(..)` / `ok(..)` / `err(..)` constructors; `decode<T>` casts json into a typed schema
+7. [x] Host-defined types and objects
+8. [x] Host -> script callbacks between runs (`Engine::call_value`)
+9. [x] Re-entrant callbacks (`register_callback_fn` + `HostCtx::call`)
+10. [ ] Shared (reference) semantics for `vec` / objects (copy-on-write is also the main
+       remaining performance lever; see `docs/lua-comparison.md`)
+11. [x] Formatter (in the LSP)
+12. [ ] REPL; `serde_json` interop behind a feature flag
+13. [ ] Networking / crypto host libraries behind Cargo features
 
 ## Spec notes
 

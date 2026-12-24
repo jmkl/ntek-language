@@ -43,7 +43,10 @@ fn serialize_bare_name_renders_definition_only() {
     let Value::Str(text) = e.run(&src).unwrap() else {
         panic!("expected str");
     };
-    assert!(text.starts_with("async function toggleLayer(value) {"), "{text}");
+    assert!(
+        text.starts_with("async function toggleLayer(value) {"),
+        "{text}"
+    );
     assert!(!text.contains("toggleLayer(true)"), "{text}");
     assert!(text.ends_with("}\n"), "{text}");
 }
@@ -91,7 +94,8 @@ fn named_arguments_are_rejected() {
     let src = format!("{TOGGLE}\nreturn toggleLayer(value: true);");
     let err = e.compile(&src).unwrap_err();
     assert!(
-        err.to_string().contains("named arguments are not supported"),
+        err.to_string()
+            .contains("named arguments are not supported"),
         "unexpected error: {err}"
     );
 }
@@ -99,7 +103,8 @@ fn named_arguments_are_rejected() {
 #[test]
 fn js_values_refuse_json_serialization() {
     let e = quiet_engine();
-    let src = format!("{TOGGLE}\nlet data: json = {{code: toggleLayer(true)}};\nreturn serialize(data);");
+    let src =
+        format!("{TOGGLE}\nlet data: json = {{code: toggleLayer(true)}};\nreturn serialize(data);");
     let err = e.run(&src).unwrap_err();
     assert!(
         err.to_string().contains("cannot be serialized to JSON"),
@@ -184,4 +189,3 @@ fn signature_error_spans_point_into_the_main_source() {
     assert_eq!(span.col, 10);
     assert_eq!(span.line, 1);
 }
-

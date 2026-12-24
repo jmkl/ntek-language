@@ -1008,9 +1008,7 @@ fn decode_at(
         | Type::Function(..)
         | Type::Task(..)
         | Type::Host(..)
-        | Type::Js => {
-            Err(format!("{path}: cannot decode into `{ty}`"))
-        }
+        | Type::Js => Err(format!("{path}: cannot decode into `{ty}`")),
     }
 }
 

@@ -7,11 +7,13 @@
 //! `allow_exec`/`allow_exit` off. Fallible functions return
 //! `result<_, str>`, so scripts handle failures with `?`.
 
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use crate::engine::Engine;
+use crate::error::Error;
+use crate::types::Type;
 use crate::value::Value;
 
 /// Options for [`register_io_fns`].
@@ -34,7 +36,9 @@ struct IoState {
 
 impl IoState {
     fn new(root: Option<PathBuf>) -> Self {
-        Self { root: root.map(|r| normalize_lexical(&r)) }
+        Self {
+            root: root.map(|r| normalize_lexical(&r)),
+        }
     }
 
     fn resolve(&self, path: &str) -> Result<PathBuf, String> {
@@ -124,13 +128,11 @@ fn copy_files(
     if files.len() < 64 {
         return copy_files_seq(files, display);
     }
-    files
-        .par_iter()
-        .try_for_each(|(source, target)| {
-            std::fs::copy(source, target)
-                .map(|_| ())
-                .map_err(|e| io_err(display, &e))
-        })
+    files.par_iter().try_for_each(|(source, target)| {
+        std::fs::copy(source, target)
+            .map(|_| ())
+            .map_err(|e| io_err(display, &e))
+    })
 }
 
 #[cfg(not(feature = "parallel"))]
@@ -172,14 +174,20 @@ fn which_program(state: &IoState, program: &str) -> Option<String> {
     let has_separator = program.contains('/') || program.contains('\\');
     if has_separator || Path::new(program).is_absolute() {
         let resolved = state.resolve(program).ok()?;
-        return resolved.is_file().then(|| resolved.to_string_lossy().into_owned());
+        return resolved
+            .is_file()
+            .then(|| resolved.to_string_lossy().into_owned());
     }
 
     let path_var = std::env::var_os("PATH")?;
     let extensions: Vec<String> = if cfg!(windows) {
         let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
         let mut exts = vec![String::new()];
-        exts.extend(raw.split(';').filter(|ext| !ext.is_empty()).map(str::to_string));
+        exts.extend(
+            raw.split(';')
+                .filter(|ext| !ext.is_empty())
+                .map(str::to_string),
+        );
         exts
     } else {
         vec![String::new()]
@@ -232,9 +240,7 @@ fn run_exec(
     });
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("exec {program}: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("exec {program}: {e}"))?;
     if let Some(data) = &stdin_data {
         use std::io::Write as _;
         if let Some(mut sin) = child.stdin.take() {
@@ -469,7 +475,16 @@ fn glob_walk(
     }
     let seg = segs[idx];
     if seg == "**" {
-        glob_walk(dir, display, segs, idx + 1, out, budget, depth, leading_slash);
+        glob_walk(
+            dir,
+            display,
+            segs,
+            idx + 1,
+            out,
+            budget,
+            depth,
+            leading_slash,
+        );
         if let Ok(rd) = std::fs::read_dir(dir) {
             for entry in rd.flatten() {
                 if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -477,7 +492,16 @@ fn glob_walk(
                 }
                 *budget = budget.saturating_sub(1);
                 display.push(entry.file_name().to_string_lossy().into_owned());
-                glob_walk(&entry.path(), display, segs, idx, out, budget, depth + 1, leading_slash);
+                glob_walk(
+                    &entry.path(),
+                    display,
+                    segs,
+                    idx,
+                    out,
+                    budget,
+                    depth + 1,
+                    leading_slash,
+                );
                 display.pop();
                 if *budget == 0 {
                     return;
@@ -490,7 +514,16 @@ fn glob_walk(
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if segment_matches(seg, &name) {
                     display.push(name);
-                    glob_walk(&entry.path(), display, segs, idx + 1, out, budget, depth + 1, leading_slash);
+                    glob_walk(
+                        &entry.path(),
+                        display,
+                        segs,
+                        idx + 1,
+                        out,
+                        budget,
+                        depth + 1,
+                        leading_slash,
+                    );
                     display.pop();
                 }
                 *budget = budget.saturating_sub(1);
@@ -501,7 +534,16 @@ fn glob_walk(
         }
     } else {
         display.push(seg.to_string());
-        glob_walk(&dir.join(seg), display, segs, idx + 1, out, budget, depth + 1, leading_slash);
+        glob_walk(
+            &dir.join(seg),
+            display,
+            segs,
+            idx + 1,
+            out,
+            budget,
+            depth + 1,
+            leading_slash,
+        );
         display.pop();
     }
 }
@@ -521,9 +563,7 @@ fn glob_impl(state: &IoState, pattern: &str) -> IoResult<Vec<String>> {
         return Ok(Vec::new());
     }
     let mut split = 0;
-    while split < segments.len()
-        && !segments[split].contains('*')
-        && !segments[split].contains('?')
+    while split < segments.len() && !segments[split].contains('*') && !segments[split].contains('?')
     {
         split += 1;
     }
@@ -536,7 +576,16 @@ fn glob_impl(state: &IoState, pattern: &str) -> IoResult<Vec<String>> {
     };
     let mut out: Vec<String> = Vec::new();
     let mut budget = 100_000usize;
-    glob_walk(&fs_base, &mut display, &segments, split, &mut out, &mut budget, 0, leading_slash);
+    glob_walk(
+        &fs_base,
+        &mut display,
+        &segments,
+        split,
+        &mut out,
+        &mut budget,
+        0,
+        leading_slash,
+    );
     out.sort();
     out.dedup();
     Ok(out)
@@ -721,33 +770,40 @@ pub fn register_io_fns(engine: &mut Engine, options: IoOptions) -> &mut Engine {
     }
     {
         let st = Arc::clone(&state);
-        engine.register_fn("write_file", move |path: String, content: String| -> IoResult<()> {
-            let resolved = st.resolve(&path)?;
-            if let Some(parent) = resolved.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent).map_err(|e| io_err(&path, &e))?;
+        engine.register_fn(
+            "write_file",
+            move |path: String, content: String| -> IoResult<()> {
+                let resolved = st.resolve(&path)?;
+                if let Some(parent) = resolved.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| io_err(&path, &e))?;
+                    }
                 }
-            }
-            std::fs::write(&resolved, content).map_err(|e| io_err(&path, &e))
-        });
+                std::fs::write(&resolved, content).map_err(|e| io_err(&path, &e))
+            },
+        );
     }
     {
         let st = Arc::clone(&state);
-        engine.register_fn("append_file", move |path: String, content: String| -> IoResult<()> {
-            let resolved = st.resolve(&path)?;
-            if let Some(parent) = resolved.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent).map_err(|e| io_err(&path, &e))?;
+        engine.register_fn(
+            "append_file",
+            move |path: String, content: String| -> IoResult<()> {
+                let resolved = st.resolve(&path)?;
+                if let Some(parent) = resolved.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| io_err(&path, &e))?;
+                    }
                 }
-            }
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&resolved)
-                .map_err(|e| io_err(&path, &e))?;
-            f.write_all(content.as_bytes()).map_err(|e| io_err(&path, &e))
-        });
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&resolved)
+                    .map_err(|e| io_err(&path, &e))?;
+                f.write_all(content.as_bytes())
+                    .map_err(|e| io_err(&path, &e))
+            },
+        );
     }
     {
         let st = Arc::clone(&state);
@@ -806,32 +862,40 @@ pub fn register_io_fns(engine: &mut Engine, options: IoOptions) -> &mut Engine {
     }
     {
         let st = Arc::clone(&state);
-        engine.register_fn("move_path", move |src: String, dst: String| -> IoResult<()> {
-            let source = st.resolve(&src)?;
-            let target = st.resolve(&dst)?;
-            ensure_parent(&target, &dst)?;
-            std::fs::rename(&source, &target)
-                .map_err(|e| format!("{src} -> {dst}: {e}"))
-        });
+        engine.register_fn(
+            "move_path",
+            move |src: String, dst: String| -> IoResult<()> {
+                let source = st.resolve(&src)?;
+                let target = st.resolve(&dst)?;
+                ensure_parent(&target, &dst)?;
+                std::fs::rename(&source, &target).map_err(|e| format!("{src} -> {dst}: {e}"))
+            },
+        );
     }
     {
         let st = Arc::clone(&state);
-        engine.register_fn("copy_file", move |src: String, dst: String| -> IoResult<()> {
-            let source = st.resolve(&src)?;
-            let target = st.resolve(&dst)?;
-            ensure_parent(&target, &dst)?;
-            std::fs::copy(&source, &target)
-                .map(|_| ())
-                .map_err(|e| format!("{src} -> {dst}: {e}"))
-        });
+        engine.register_fn(
+            "copy_file",
+            move |src: String, dst: String| -> IoResult<()> {
+                let source = st.resolve(&src)?;
+                let target = st.resolve(&dst)?;
+                ensure_parent(&target, &dst)?;
+                std::fs::copy(&source, &target)
+                    .map(|_| ())
+                    .map_err(|e| format!("{src} -> {dst}: {e}"))
+            },
+        );
     }
     {
         let st = Arc::clone(&state);
-        engine.register_fn("copy_dir", move |src: String, dst: String| -> IoResult<()> {
-            let source = st.resolve(&src)?;
-            let target = st.resolve(&dst)?;
-            copy_dir_recursive(&source, &target, &src)
-        });
+        engine.register_fn(
+            "copy_dir",
+            move |src: String, dst: String| -> IoResult<()> {
+                let source = st.resolve(&src)?;
+                let target = st.resolve(&dst)?;
+                copy_dir_recursive(&source, &target, &src)
+            },
+        );
     }
     {
         let st = Arc::clone(&state);
@@ -917,7 +981,9 @@ pub fn register_io_fns(engine: &mut Engine, options: IoOptions) -> &mut Engine {
         });
     }
 
-    engine.register_fn("env", |name: String| -> Option<String> { std::env::var(name).ok() });
+    engine.register_fn("env", |name: String| -> Option<String> {
+        std::env::var(name).ok()
+    });
     engine.register_fn("cwd", || -> IoResult<String> {
         std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
@@ -963,8 +1029,12 @@ pub fn register_io_fns(engine: &mut Engine, options: IoOptions) -> &mut Engine {
     engine.register_fn("path_join", |parts: Vec<String>| -> String {
         path_join_impl(&parts)
     });
-    engine.register_fn("path_dirname", |p: String| -> String { path_dirname_impl(&p) });
-    engine.register_fn("path_basename", |p: String| -> String { path_basename_impl(&p) });
+    engine.register_fn("path_dirname", |p: String| -> String {
+        path_dirname_impl(&p)
+    });
+    engine.register_fn("path_basename", |p: String| -> String {
+        path_basename_impl(&p)
+    });
     engine.register_fn("path_ext", |p: String| -> String { path_ext_impl(&p) });
     engine.register_fn("path_with_ext", |p: String, ext: String| -> String {
         path_with_ext_impl(&p, &ext)
@@ -983,12 +1053,17 @@ pub fn register_io_fns(engine: &mut Engine, options: IoOptions) -> &mut Engine {
         format_iso_ms(ms)
     });
     engine.register_fn("format_iso", |ms: i64| -> String { format_iso_ms(ms) });
-    engine.register_fn("parse_iso", |text: String| -> Option<i64> { parse_iso_ms(&text) });
+    engine.register_fn("parse_iso", |text: String| -> Option<i64> {
+        parse_iso_ms(&text)
+    });
 
     // Documentation for `ntek dump-hosts` / `ntek help io` / editor hover.
     for (name, doc) in [
         ("read_file", "Read a whole file as text."),
-        ("write_file", "Write text to a file (creates or replaces it)."),
+        (
+            "write_file",
+            "Write text to a file (creates or replaces it).",
+        ),
         ("append_file", "Append text to a file."),
         ("read_lines", "Read a file as a list of lines."),
         ("list_dir", "List a directory's entries (sorted names)."),
@@ -1000,7 +1075,10 @@ pub fn register_io_fns(engine: &mut Engine, options: IoOptions) -> &mut Engine {
         ("move_path", "Move or rename a path."),
         ("copy_file", "Copy a file."),
         ("copy_dir", "Copy a directory recursively."),
-        ("file_info", "Size and timestamps of a path as a json object."),
+        (
+            "file_info",
+            "Size and timestamps of a path as a json object.",
+        ),
         ("touch", "Create an empty file or update its timestamp."),
         ("temp_dir", "A fresh directory in the system temp folder."),
         ("temp_file", "A fresh file path in the system temp folder."),
@@ -1017,13 +1095,22 @@ pub fn register_io_fns(engine: &mut Engine, options: IoOptions) -> &mut Engine {
         ("path_basename", "The file name part of a path."),
         ("path_ext", "The extension after the last dot (or empty)."),
         ("path_with_ext", "Swap a path's extension."),
-        ("glob", "Find files by pattern (* and ? within a folder, ** across)."),
+        (
+            "glob",
+            "Find files by pattern (* and ? within a folder, ** across).",
+        ),
         ("now_iso", "Current time as ISO-8601 text."),
         ("format_iso", "Format epoch milliseconds as ISO-8601 text."),
-        ("parse_iso", "Parse ISO-8601 text to epoch milliseconds (none when invalid)."),
+        (
+            "parse_iso",
+            "Parse ISO-8601 text to epoch milliseconds (none when invalid).",
+        ),
         ("exit", "Exit the process with a status code (opt-in)."),
         ("exec", "Run a program and capture its stdout (opt-in)."),
-        ("exec_with", "Run a program with stdin/cwd/env options (opt-in)."),
+        (
+            "exec_with",
+            "Run a program with stdin/cwd/env options (opt-in).",
+        ),
     ] {
         // Some functions are opt-in (args, exit, exec); document only
         // what this engine actually registered.
@@ -1059,6 +1146,97 @@ pub fn register_io_fns(engine: &mut Engine, options: IoOptions) -> &mut Engine {
         engine.register_fn("kill_process", |image: String| -> IoResult<bool> {
             kill_process(&image)
         });
+        // Streaming exec: the script's closure gets each stdout or stderr
+        // line as it arrives. Keep the line bytes as text, including ANSI
+        // color escapes; the caller's `print(line)` forwards those escapes.
+        engine.register_callback_fn(
+            "exec_lines",
+            vec![
+                Type::Vec(Box::new(Type::Str)),
+                Type::Function(vec![Type::Str, Type::Str], Box::new(Type::Void)),
+            ],
+            Type::Result(Box::new(Type::Int), Box::new(Type::Str)),
+            |ctx, args| {
+                let argv: Vec<String> =
+                    <Vec<String> as crate::FromValue>::from_value(args[0].clone())?;
+                let on_line = args[1].clone();
+                let Some(program) = argv.first() else {
+                    return Ok(Value::Result(Err(Box::new(Value::Str(
+                        "exec_lines: empty command".to_string(),
+                    )))));
+                };
+                let mut child = std::process::Command::new(program)
+                    .args(&argv[1..])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(|e| Error::host(format!("exec_lines {program}: {e}")))?;
+                let stdout = child.stdout.take().expect("piped stdout");
+                let stderr = child.stderr.take().expect("piped stderr");
+                // Read both pipes at once: either one can fill and block
+                // the child. Funnel their lines back to this thread because
+                // the callback must run in the current interpreter context.
+                let (line_tx, line_rx) = std::sync::mpsc::channel::<(String, String)>();
+                let stdout_tx = line_tx.clone();
+                let stdout_reader = std::thread::spawn(move || {
+                    for line in std::io::BufReader::new(stdout).lines() {
+                        match line {
+                            Ok(line) => {
+                                if stdout_tx.send((line, String::new())).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+                let stderr_reader = std::thread::spawn(move || {
+                    let mut text = String::new();
+                    for line in std::io::BufReader::new(stderr).lines() {
+                        match line {
+                            Ok(line) => {
+                                text.push_str(&line);
+                                text.push('\n');
+                                if line_tx.send((String::new(), line)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    text
+                });
+                let mut callback_error: Option<Error> = None;
+                for (out, err) in line_rx {
+                    if callback_error.is_none() {
+                        if let Err(e) = ctx.call(
+                            &on_line,
+                            vec![Value::Str(out.into()), Value::Str(err.into())],
+                        ) {
+                            callback_error = Some(e);
+                        }
+                    }
+                }
+                let _ = stdout_reader.join();
+                let stderr_text = stderr_reader.join().unwrap_or_default().trim().to_string();
+                let status = child
+                    .wait()
+                    .map_err(|e| Error::host(format!("exec_lines {program}: {e}")))?;
+                if let Some(e) = callback_error {
+                    return Err(e);
+                }
+                Ok(Value::Result(match status.code() {
+                    Some(0) => Ok(Box::new(Value::Int(0))),
+                    Some(code) => Err(Box::new(Value::Str(format!(
+                        "exit code {code}: {stderr_text}"
+                    )))),
+                    None => Err(Box::new(Value::Str(
+                        "the program was terminated".to_string(),
+                    ))),
+                }))
+            },
+        );
     }
 
     engine

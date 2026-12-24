@@ -19,16 +19,32 @@ features implicitly.
       tracked so the decision stays explicit).
 - [ ] Async/await and generators/coroutines (structured threads
       landed; async still a big semantics change).
-- [ ] Host-defined types usable inside scripts (hosts currently expose
-      values as `json`, primitives, and functions only).
+- [ ] Tuple patterns in `match` / `if let` (`if let (some(a), some(b)) = ..`,
+      `ok((q, r)) => ..`) — tuple destructuring exists in `let` only.
+- [ ] `none` as an expression (`let x: option<int> = none;`) — `none` is
+      a pattern today; `null` covers the value form.
+- [ ] `else if let` chains (check what the parser accepts today).
+- [ ] Lua-ish loop conveniences: `repeat ... until`, numeric `for` with a
+      step (`for i in 1..=10 step 2` or `for i = 1, 10, 2`).
+- [ ] `@global` inside closures: the captured copy shadows the engine
+      store, so mutations do not compose across calls. Decide whether
+      globals should be looked up dynamically instead.
 
 ## Stdlib / IO host library follow-ups
 
 - [ ] `set_env`: blocked by edition-2024 `env::set_var` unsafety plus
       the crate's `forbid(unsafe_code)` — needs a deliberate waiver or
       permanent drop.
-- [ ] Fire-and-forget processes (spawn without capturing output);
-      `exec` is synchronous-only today.
+- [ ] No-clobber IO defaults with opt-in overwrite: `copy_file`/
+      `copy_dir`/`move_path` overwrite today; a `_with` variant taking
+      `{ overwrite: bool }` plus pre-checked conflicts in `copy_dir`
+      (discussed, deferred).
+- [ ] `join_timeout(ms)` on `task` values (join is blocking today).
+- [ ] Hash/crypto host library behind a feature: `sha256`/`md5` etc.,
+      `uuid`, `random_bytes` (the text encoding builtins landed).
+- [ ] Networking host library behind a `net` feature: `http_get`/
+      `http_request`, websocket, dns, url helpers (needs rustls for
+      https; see docs/lua-comparison.md discussion).
 - [ ] Someday, maybe: opt-in *windowed* graphics host library for
       toy games (`register_gfx_fns` over minifb: open window, poll
       keys/dt, draw rects, present). Text-mode TUIs already exist
@@ -41,6 +57,19 @@ features implicitly.
 - [ ] Async host functions (awaiting host futures from scripts) —
       tied to the async language item above. (Poll-style host fns
       like `key_in` cover the practical cases without language async.)
+- [ ] Several app states per engine (Tauri-style `StateManager`); today
+      `Engine::set_state` holds one value, so hosts bundle them in one
+      struct.
+
+## Performance
+
+- [ ] Intern identifiers to symbols at parse time, resolve variable
+      slots in the checker, and look bindings up by index instead of
+      string compare (the biggest remaining interpreter win).
+- [ ] Copy-on-write containers (`Arc` + make-mut-on-write) so value
+      clones are cheap (also the "shared semantics" item above).
+- [ ] Bytecode compiler + stack VM (keep the tree-walker as reference),
+      the path to closing the compute gap with Lua.
 
 ## CLI / tooling
 
@@ -51,6 +80,35 @@ features implicitly.
 
 ## Recently completed
 
+- [x] Callbacks both ways: `Engine::call_value` (stored handlers),
+      `register_callback_fn` + `HostCtx`/`Callback` (mid-run),
+      `State<T>` + `Engine::set_state`, `#[ntek_fn]`, `reg!` +
+      `Engine::register`, `register_all!`, `#[derive(IntoValue)]` - §15
+- [x] Auto-generated LSP manifest: `Engine::host_manifest_json`,
+      `host_signatures_value`, `write_host_manifest`; LSP
+      `extraManifestDirs` fallback
+- [x] `exec_detached` + `kill_process` IO host functions
+- [x] `if` as an expression (`let x = if c { 1 } else { 2 };`) and block
+      arms in value `match` (the block's tail is the arm's value)
+- [x] Methods on any type (`fn Point::len`, `fn int::twice`,
+      `fn vec::sum`; called `p.len()`), schema-type methods
+      `Method::call` dispatch, builtin shadowing rejected
+- [x] Struct update `{ x: 10, ..p }` (spread in object literals)
+- [x] `unwrap_or` on option/result; encoding builtins
+      (`base64_encode/decode`, `hex_encode/decode`, `utf8_bytes`,
+      `utf8_from_bytes`); random helpers (`rand_range`, `rand_float`,
+      `vec.choice`, `vec.shuffle`)
+- [x] String escapes `\e`, `\xNN`, `\uNNNN`; formatter fixes (postfix
+      `?` vs ternary, `tuple<...>` generics)
+- [x] Performance: mimalloc (CLI, `mimalloc` feature), FxHash
+      (`fast-hash`), rayon for `copy_dir` + large sorts (`parallel`),
+      flat `Vec` scopes with recycling, single coercion lookup,
+      batched step counter, variable resolution fast path - see
+      docs/lua-comparison.md
+- [x] Book reorganised (17+ chapters, embedding part, tours:
+      `examples/tour.ntek` and `examples/embed_tour.rs`); tree-sitter
+      updated for imports, methods, named args, tail expressions,
+      ternary/postfix `?`, escapes
 - [x] Namespaces: per-file modules, qualified access (`mod::item`,
       `mod::Enum::Variant`, qualified types), selective imports
       (`import m::{x};`) — breaking change from the flat shared

@@ -435,7 +435,11 @@ fn go_to_definition_finds_locals_and_params() {
         &mut server,
         13,
         "textDocument/definition",
-        doc_pos(URI, 2, src.lines().nth(2).unwrap().find("f(1)").unwrap() as i64),
+        doc_pos(
+            URI,
+            2,
+            src.lines().nth(2).unwrap().find("f(1)").unwrap() as i64,
+        ),
     );
     assert_eq!(int_of(at(&reply, "result.range.start.line")), 1);
 }
@@ -473,7 +477,11 @@ fn go_to_definition_follows_imports() {
     assert_eq!(int_of(at(&reply, "result.range.start.line")), 1);
 
     // Direct import of the submodule file.
-    open(&mut server, &uri, "import apps::helper;\nlet y: int = twice(2);\n");
+    open(
+        &mut server,
+        &uri,
+        "import apps::helper;\nlet y: int = twice(2);\n",
+    );
     let reply = request(
         &mut server,
         21,
@@ -506,14 +514,20 @@ fn js_functions_from_imported_files_are_found() {
     .unwrap();
     let uri = format!(
         "file:///{}",
-        dir.join("photoshop.ntek").to_string_lossy().replace('\\', "/")
+        dir.join("photoshop.ntek")
+            .to_string_lossy()
+            .replace('\\', "/")
     );
     let script_uri = format!(
         "file:///{}",
         dir.join("script.ntek").to_string_lossy().replace('\\', "/")
     );
     let mut server = Server::new();
-    open(&mut server, &uri, &std::fs::read_to_string(dir.join("photoshop.ntek")).unwrap());
+    open(
+        &mut server,
+        &uri,
+        &std::fs::read_to_string(dir.join("photoshop.ntek")).unwrap(),
+    );
 
     // Cursor on the `blur_me` call (line 3) -> the name in script.ntek's
     // `@js` signature (line 0, right after `@js `).
@@ -535,7 +549,11 @@ fn js_functions_from_imported_files_are_found() {
     assert!(md.contains("@js blur_me()"), "{md}");
 
     // Document symbols of the module list both @js functions.
-    open(&mut server, &script_uri, &std::fs::read_to_string(dir.join("script.ntek")).unwrap());
+    open(
+        &mut server,
+        &script_uri,
+        &std::fs::read_to_string(dir.join("script.ntek")).unwrap(),
+    );
     let reply = request(
         &mut server,
         32,
@@ -628,11 +646,7 @@ fn go_to_definition_finds_enum_variants_and_schema_fields() {
 fn go_to_definition_finds_imported_enum_variants() {
     let dir = std::env::temp_dir().join(format!("ntek-lsp-defvariant-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("shapes.ntek"),
-        "enum Color { Red, Green, Blue }\n",
-    )
-    .unwrap();
+    std::fs::write(dir.join("shapes.ntek"), "enum Color { Red, Green, Blue }\n").unwrap();
     let uri = format!(
         "file://{}",
         dir.join("main.ntek").to_string_lossy().replace('\\', "/")
@@ -730,12 +744,7 @@ fn hover_follows_imports() {
     let mut server = Server::new();
     open(&mut server, &uri, src);
     let col = src.lines().nth(1).unwrap().find("greet").unwrap() as i64 + 1;
-    let reply = request(
-        &mut server,
-        71,
-        "textDocument/hover",
-        doc_pos(&uri, 1, col),
-    );
+    let reply = request(&mut server, 71, "textDocument/hover", doc_pos(&uri, 1, col));
     let md = text_of(at(&reply, "result.contents.value"));
     assert!(md.contains("fn greet(name: str): str"), "{md}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -749,12 +758,7 @@ fn doc_comments_show_on_hover_and_completion() {
 
     // Hover on the use of `twice` (line 9): signature + both doc lines.
     let col = src.lines().nth(9).unwrap().find("twice").unwrap() as i64 + 1;
-    let reply = request(
-        &mut server,
-        80,
-        "textDocument/hover",
-        doc_pos(URI, 9, col),
-    );
+    let reply = request(&mut server, 80, "textDocument/hover", doc_pos(URI, 9, col));
     let md = text_of(at(&reply, "result.contents.value"));
     assert!(md.contains("fn twice(x: int): int"), "{md}");
     assert!(md.contains("Doubles a number."), "{md}");
@@ -823,12 +827,7 @@ fn doc_comments_follow_imports_in_hover_and_completion() {
     open(&mut server, &uri, src);
 
     let col = src.lines().nth(1).unwrap().find("greet").unwrap() as i64 + 1;
-    let reply = request(
-        &mut server,
-        83,
-        "textDocument/hover",
-        doc_pos(&uri, 1, col),
-    );
+    let reply = request(&mut server, 83, "textDocument/hover", doc_pos(&uri, 1, col));
     let md = text_of(at(&reply, "result.contents.value"));
     assert!(md.contains("fn greet(name: str): str"), "{md}");
     assert!(md.contains("Greets by name."), "{md}");
@@ -959,10 +958,7 @@ fn formatting_honors_tab_size() {
     ]);
     let reply = request(&mut server, 31, "textDocument/formatting", params);
     let edit = at(&reply, "result.0");
-    assert_eq!(
-        text_of(at(edit, "newText")),
-        "fn f() {\n  let x = 1;\n}\n"
-    );
+    assert_eq!(text_of(at(edit, "newText")), "fn f() {\n  let x = 1;\n}\n");
 }
 
 #[test]
@@ -1146,6 +1142,58 @@ fn imports_are_resolved_relative_to_the_open_file() {
     let out = open(&mut server, &uri, "import ghost;\n");
     let d = at(&out[0], "params.diagnostics.0");
     assert!(text_of(at(d, "message")).contains("cannot import `ghost`"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extra_manifest_dirs_are_a_fallback() {
+    let dir = std::env::temp_dir().join(format!("ntek-lsp-extra-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // The manifest lives in a sibling dir, so the ancestor walk of the
+    // document cannot find it: only `extraManifestDirs` can.
+    let manifest_dir_path = dir.join("manifests");
+    std::fs::create_dir_all(&manifest_dir_path).unwrap();
+    std::fs::write(
+        manifest_dir_path.join("ntek-lsp.json"),
+        r#"{"hostFunctions":[{"name":"hosty","params":["str"],"ret":"bool"}]}"#,
+    )
+    .unwrap();
+    // A document with no manifest above it.
+    let doc_dir = dir.join("scripts");
+    std::fs::create_dir_all(&doc_dir).unwrap();
+    let uri = format!(
+        "file://{}",
+        doc_dir
+            .join("main.ntek")
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
+    let manifest_dir = manifest_dir_path.to_string_lossy().replace('\\', "/");
+
+    let mut server = Server::new();
+    request(
+        &mut server,
+        1,
+        "initialize",
+        msg(&format!(
+            r#"{{"initializationOptions":{{"extraManifestDirs":["{manifest_dir}"]}}}}"#
+        )),
+    );
+    let out = open(&mut server, &uri, r#"let ok: bool = hosty("a");"#);
+    assert!(
+        matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.is_empty()),
+        "{out:?}"
+    );
+    // ...and the declared signature is enforced.
+    let out = open(&mut server, &uri, "let bad: bool = hosty(1);");
+    assert!(matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.len() == 1));
+
+    // Without the option the function is unknown.
+    let mut plain = Server::new();
+    let out = open(&mut plain, &uri, r#"let ok: bool = hosty("a");"#);
+    let d = at(&out[0], "params.diagnostics.0");
+    assert!(text_of(at(d, "message")).contains("unknown function"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

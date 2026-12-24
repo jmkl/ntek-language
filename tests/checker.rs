@@ -208,7 +208,11 @@ fn nothing_runs_when_type_checking_fails() {
     });
     let err = engine.run("touch(); let x: int = \"oops\";").unwrap_err();
     assert_eq!(err.kind, ErrorKind::Type);
-    assert_eq!(hits.load(Ordering::SeqCst), 0, "script must not partially execute");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "script must not partially execute"
+    );
 }
 
 #[test]
@@ -240,7 +244,9 @@ fn signature_and_body_errors_are_both_reported() {
 
 #[test]
 fn clean_program_has_no_collected_errors() {
-    assert!(Engine::new()
-        .check_all("fn f(): int { return 1; }\nlet x: int = f();\n")
-        .is_empty());
+    assert!(
+        Engine::new()
+            .check_all("fn f(): int { return 1; }\nlet x: int = f();\n")
+            .is_empty()
+    );
 }

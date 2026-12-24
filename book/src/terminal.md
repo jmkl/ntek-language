@@ -23,7 +23,8 @@ Functions:
 - `menu(title, items)` → `option<str>` and
   `menu_multi(title, items)` → `option<vec<str>>` — ready-made select
   menus: arrows/j/k move, SPACE toggles (multi), Enter confirms, and
-  q/Esc/ctrl-c cancels to `none`
+  q/Esc/ctrl-c cancels to `none`. A list longer than the screen
+  scrolls with the selection (the hint then shows `position/total`).
 
 Always call `term_leave()` on every exit path.
 

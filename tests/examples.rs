@@ -3,6 +3,19 @@ mod common;
 use common::lines;
 
 #[test]
+fn the_language_tour_runs() {
+    // examples/tour.ntek is the single-file language tour: it must run,
+    // and it covers every numbered section.
+    let out = lines(include_str!("../examples/tour.ntek"));
+    for section in 1..=15 {
+        assert!(
+            out.iter().any(|l| l.starts_with(&format!("[{section}]"))),
+            "tour section [{section}] missing from {out:?}"
+        );
+    }
+}
+
+#[test]
 fn the_payload_example_runs() {
     let out = lines(include_str!("../examples/payload.ntek"));
     assert_eq!(out.len(), 3);

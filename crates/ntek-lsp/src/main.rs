@@ -2,8 +2,8 @@
 
 use std::io::{self, BufRead, Write};
 
-use ntek_lsp::Server;
 use ntek::{Value, json};
+use ntek_lsp::Server;
 
 fn main() {
     // Deeply nested source recurses on the native stack; give the server a

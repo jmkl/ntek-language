@@ -11,10 +11,7 @@ pub const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
         "format",
         "`format(\"text {x} {}\", value): str` builds a string like `print` but returns it.",
     ),
-    (
-        "fmt",
-        "`fmt(...)` short alias of `format(...)`.",
-    ),
+    ("fmt", "`fmt(...)` short alias of `format(...)`."),
     (
         "typeof",
         "`typeof(value)` the type of a value; compare it with `int`, `float`, `bool`, `str`.",
@@ -51,6 +48,38 @@ pub const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
     ("rand", "`rand(): float` uniform in [0, 1)."),
     ("rand_int", "`rand_int(n): int` uniform in [0, n)."),
     (
+        "rand_range",
+        "`rand_range(min, max): int` uniform in [min, max); needs min < max.",
+    ),
+    (
+        "rand_float",
+        "`rand_float(min, max): float` uniform in [min, max); needs min < max.",
+    ),
+    (
+        "base64_encode",
+        "`base64_encode(text): str` standard base64 with padding.",
+    ),
+    (
+        "base64_decode",
+        "`base64_decode(text): result<str, str>` decodes base64 (whitespace ignored; the bytes must be valid UTF-8).",
+    ),
+    (
+        "hex_encode",
+        "`hex_encode(text): str` lowercase hex of the text's UTF-8 bytes.",
+    ),
+    (
+        "hex_decode",
+        "`hex_decode(text): result<str, str>` decodes hex (whitespace ignored; the bytes must be valid UTF-8).",
+    ),
+    (
+        "utf8_bytes",
+        "`utf8_bytes(text): vec<int>` the UTF-8 bytes of the text.",
+    ),
+    (
+        "utf8_from_bytes",
+        "`utf8_from_bytes(bytes): result<str, str>` text from UTF-8 bytes (each 0-255).",
+    ),
+    (
         "map",
         "`map(vec, |x| f(x))` applies a lambda to every element, returning a new vec.",
     ),
@@ -74,30 +103,93 @@ pub const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
         "deserialize",
         "`deserialize<T>(text): result<T, str>` parses JSON text into a typed value.",
     ),
-    ("read_file", "`read_file(path): result<str, str>` whole file as UTF-8 text (IO host fn)."),
-    ("write_file", "`write_file(path, content): result<void, str>` creates parent dirs (IO host fn)."),
-    ("append_file", "`append_file(path, content): result<void, str>` (IO host fn)."),
-    ("read_lines", "`read_lines(path): result<vec<str>, str>` lines without terminators (IO host fn)."),
-    ("list_dir", "`list_dir(path): result<vec<str>, str>` sorted entry names (IO host fn)."),
+    (
+        "read_file",
+        "`read_file(path): result<str, str>` whole file as UTF-8 text (IO host fn).",
+    ),
+    (
+        "write_file",
+        "`write_file(path, content): result<void, str>` creates parent dirs (IO host fn).",
+    ),
+    (
+        "append_file",
+        "`append_file(path, content): result<void, str>` (IO host fn).",
+    ),
+    (
+        "read_lines",
+        "`read_lines(path): result<vec<str>, str>` lines without terminators (IO host fn).",
+    ),
+    (
+        "list_dir",
+        "`list_dir(path): result<vec<str>, str>` sorted entry names (IO host fn).",
+    ),
     ("file_exists", "`file_exists(path): bool` (IO host fn)."),
     ("is_dir", "`is_dir(path): bool` (IO host fn)."),
-    ("make_dir", "`make_dir(path): result<void, str>` recursive mkdir (IO host fn)."),
-    ("remove_file", "`remove_file(path): result<void, str>` (IO host fn)."),
-    ("remove_dir", "`remove_dir(path): result<void, str>` recursive delete (IO host fn)."),
-    ("move_path", "`move_path(src, dst): result<void, str>` rename a file or directory (IO host fn)."),
-    ("copy_file", "`copy_file(src, dst): result<void, str>` binary-safe file copy (IO host fn)."),
-    ("copy_dir", "`copy_dir(src, dst): result<void, str>` recursive binary-safe directory copy (IO host fn)."),
-    ("file_info", "`file_info(path): result<json, str>` `{size, modified_ms, is_dir}` (IO host fn)."),
-    ("touch", "`touch(path): result<void, str>` create if missing and update times (IO host fn)."),
-    ("temp_dir", "`temp_dir(): result<str, str>` new unique empty directory (IO host fn)."),
-    ("temp_file", "`temp_file(): result<str, str>` new unique empty file (IO host fn)."),
-    ("which", "`which(program): option<str>` resolve a program via PATH (IO host fn)."),
-    ("env", "`env(name): option<str>` environment variable, `none` when unset (IO host fn)."),
-    ("cwd", "`cwd(): result<str, str>` current working directory (IO host fn)."),
+    (
+        "make_dir",
+        "`make_dir(path): result<void, str>` recursive mkdir (IO host fn).",
+    ),
+    (
+        "remove_file",
+        "`remove_file(path): result<void, str>` (IO host fn).",
+    ),
+    (
+        "remove_dir",
+        "`remove_dir(path): result<void, str>` recursive delete (IO host fn).",
+    ),
+    (
+        "move_path",
+        "`move_path(src, dst): result<void, str>` rename a file or directory (IO host fn).",
+    ),
+    (
+        "copy_file",
+        "`copy_file(src, dst): result<void, str>` binary-safe file copy (IO host fn).",
+    ),
+    (
+        "copy_dir",
+        "`copy_dir(src, dst): result<void, str>` recursive binary-safe directory copy (IO host fn).",
+    ),
+    (
+        "file_info",
+        "`file_info(path): result<json, str>` `{size, modified_ms, is_dir}` (IO host fn).",
+    ),
+    (
+        "touch",
+        "`touch(path): result<void, str>` create if missing and update times (IO host fn).",
+    ),
+    (
+        "temp_dir",
+        "`temp_dir(): result<str, str>` new unique empty directory (IO host fn).",
+    ),
+    (
+        "temp_file",
+        "`temp_file(): result<str, str>` new unique empty file (IO host fn).",
+    ),
+    (
+        "which",
+        "`which(program): option<str>` resolve a program via PATH (IO host fn).",
+    ),
+    (
+        "env",
+        "`env(name): option<str>` environment variable, `none` when unset (IO host fn).",
+    ),
+    (
+        "cwd",
+        "`cwd(): result<str, str>` current working directory (IO host fn).",
+    ),
     ("args", "`args(): vec<str>` script arguments (IO host fn)."),
-    ("read_stdin", "`read_stdin(): str` all of stdin (IO host fn)."),
-    ("read_line", "`read_line(): option<str>` one line or `none` at EOF (IO host fn)."),
-    ("eprint", "`eprint(text)` write text plus a newline to stderr (IO host fn)."),
+    (
+        "read_stdin",
+        "`read_stdin(): str` all of stdin (IO host fn).",
+    ),
+    (
+        "read_line",
+        "`read_line(): option<str>` one line or `none` at EOF (IO host fn).",
+    ),
+    (
+        "eprint",
+        "`eprint(text)` write text plus a newline to stderr (IO host fn).",
+    ),
     ("now_ms", "`now_ms(): int` epoch milliseconds (IO host fn)."),
     (
         "spawn",
@@ -107,7 +199,10 @@ pub const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
         "sleep_ms",
         "`sleep_ms(ms: int)` sleeps for `ms` milliseconds (or `thread::sleep_ms(ms)`). Interruptible by host abort and the run's time limit; negative values sleep zero times.",
     ),
-    ("exec", "`exec(argv): result<str, str>` run a program, capturing stdout (IO host fn, opt-in)."),
+    (
+        "exec",
+        "`exec(argv): result<str, str>` run a program, capturing stdout (IO host fn, opt-in).",
+    ),
     (
         "exec_detached",
         "`exec_detached(argv): result<int, str>` starts a program without waiting for it; gives its process id (IO host fn, opt-in).",
@@ -116,7 +211,14 @@ pub const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
         "kill_process",
         "`kill_process(image): result<bool, str>` kills running processes by image name, e.g. `\"shotr.exe\"`: `ok(true)` if one was killed, `ok(false)` if none ran (IO host fn, opt-in).",
     ),
-    ("exit", "`exit(code)` terminates the process (IO host fn, opt-in)."),
+    (
+        "exec_lines",
+        "`exec_lines(argv, on_line): result<int, str>` runs a program and calls `on_line(out, err)` for each stdout or stderr line as it arrives. The unused stream is an empty string; ANSI color escapes are preserved. The error carries the exit code and stderr.",
+    ),
+    (
+        "exit",
+        "`exit(code)` terminates the process (IO host fn, opt-in).",
+    ),
 ];
 
 pub const METHODS: &[(&str, &str)] = &[
@@ -139,6 +241,11 @@ pub const METHODS: &[(&str, &str)] = &[
         "`remove(index: int): T` on a vec; `remove(key: str): option<json>` on a json object.",
     ),
     ("reverse", "`reverse()` reverses a vec in place."),
+    ("shuffle", "`shuffle()` shuffles a vec in place."),
+    (
+        "choice",
+        "`choice(): option<T>` a random element (none when empty).",
+    ),
     (
         "sort",
         "`sort()` sorts a vec of numbers or strings in place.",
@@ -163,7 +270,10 @@ pub const METHODS: &[(&str, &str)] = &[
         "slice",
         "`slice(start: int, end: int)` a sub-vec or substring; indexes are clamped.",
     ),
-    ("join", "`join(sep: str): str` joins the items of a vec; `task.join(): result<T, str>` waits for a spawned thread."),
+    (
+        "join",
+        "`join(sep: str): str` joins the items of a vec; `task.join(): result<T, str>` waits for a spawned thread.",
+    ),
     (
         "map",
         "`map(|x| f(x)): vec<U>` applies a lambda to every item, returning a new vec (same as `map(v, f)`).",

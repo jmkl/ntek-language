@@ -34,6 +34,22 @@ fn show(): result<str, str> {
 print(show());
 ```
 
+`exec` waits for the program to finish before giving you its output.
+To follow a long-running command (a build log, a downloader), use
+`exec_lines(argv, on_line)`: the closure gets separate `out` and `err`
+strings for each line as it arrives. The unused stream is empty, and
+ANSI color escapes are kept. The result carries the exit status:
+
+```ntek
+match exec_lines(["cargo", "build", "--color", "always"], |out, err| {
+    if out != "" { print(out); }
+    if err != "" { eprint(err); }
+}) {
+    ok(code) => print("done ({})", code),
+    err(e) => print("failed: {}", e),
+}
+```
+
 To start a program *without* waiting for it (a tray app, a viewer),
 use `exec_detached([...])`: it returns the process id, and the program
 keeps running after your script ends. `kill_process("name.exe")`

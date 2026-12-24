@@ -31,11 +31,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use ntek::builtin_docs::{BUILTIN_FUNCTIONS, METHODS};
 use ntek::ast::{
     ArmBody, Block, ElseBranch, Expr, ExprKind, IfCond, IfStmt, LambdaBody, MatchArm, ObjectField,
     Pat, PatKind, Pattern, Stmt, StmtKind, TemplatePiece,
 };
+use ntek::builtin_docs::{BUILTIN_FUNCTIONS, METHODS};
 use ntek::check::resolve_type;
 use ntek::engine::Engine;
 use ntek::format::format_source_with_indent;
@@ -52,8 +52,7 @@ const KEYWORDS: &[&str] = &[
 ];
 const CONTEXTUAL: &[&str] = &["some", "ok", "err", "none", "null"];
 const TYPES: &[&str] = &[
-    "int", "float", "bool", "str", "void", "json", "vec", "option", "result", "fn", "tuple",
-    "js",
+    "int", "float", "bool", "str", "void", "json", "vec", "option", "result", "fn", "tuple", "js",
 ];
 
 // ---- JSON helpers ------------------------------------------------------------
@@ -254,11 +253,7 @@ fn doc_comment_before(text: &str, start: usize) -> Option<String> {
         .join("\n")
         .trim()
         .to_string();
-    if doc.is_empty() {
-        None
-    } else {
-        Some(doc)
-    }
+    if doc.is_empty() { None } else { Some(doc) }
 }
 
 /// Top-level declarations, found by scanning tokens at brace depth 0.
@@ -372,15 +367,17 @@ fn js_name_in(signature: &str, sig_start: usize) -> Option<(String, usize, usize
         i += 1;
     }
     let start = i;
-    while i < bytes.len()
-        && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_')
-    {
+    while i < bytes.len() && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] == b'_') {
         i += 1;
     }
     if i == start {
         return None;
     }
-    Some((signature[start..i].to_string(), sig_start + start, sig_start + i))
+    Some((
+        signature[start..i].to_string(),
+        sig_start + start,
+        sig_start + i,
+    ))
 }
 
 /// One diagnostic per `@js` block whose body has unbalanced brackets.
@@ -613,6 +610,9 @@ pub struct Server {
     ran_host_commands: Vec<String>,
     /// `ntek-lsp.json` manifests already applied this session.
     applied_manifests: Vec<PathBuf>,
+    /// Extra directories to look for a manifest in when none is found up
+    /// the document's directory tree (`initializationOptions.extraManifestDirs`).
+    extra_manifest_dirs: Vec<PathBuf>,
     shutdown: bool,
     exit: bool,
 }
@@ -742,6 +742,15 @@ impl Server {
     fn configure(&mut self, params: &Value) {
         if let Some(opts) = get(params, "initializationOptions") {
             self.apply_host_decls(opts);
+            // Fallback manifest locations for documents with no
+            // `ntek-lsp.json` above them (e.g. a host's global config dir).
+            if let Some(Value::Vec(dirs)) = get(opts, "extraManifestDirs") {
+                for d in dirs {
+                    if let Value::Str(s) = d {
+                        self.extra_manifest_dirs.push(PathBuf::from(s.to_string()));
+                    }
+                }
+            }
         }
     }
 
@@ -803,7 +812,10 @@ impl Server {
             return;
         }
         self.ran_host_commands.push(key);
-        let Ok(output) = std::process::Command::new(&argv[0]).args(&argv[1..]).output() else {
+        let Ok(output) = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+        else {
             return;
         };
         if !output.status.success() {
@@ -828,36 +840,49 @@ impl Server {
     }
 
     /// Find `ntek-lsp.json` walking up from the document's directory and
-    /// apply it (once per manifest path per session).
+    /// apply it (once per manifest path per session). When none is found,
+    /// fall back to the configured `extraManifestDirs`.
     fn discover_manifest(&mut self, uri: &str) {
-        let Some(path) = uri_to_path(uri) else {
-            return;
-        };
-        let Some(mut dir) = path.parent().map(|p| p.to_path_buf()) else {
-            return;
-        };
-        for _ in 0..16 {
-            let candidate = dir.join("ntek-lsp.json");
-            if self.applied_manifests.contains(&candidate) {
-                return;
-            }
-            let text = self
-                .docs
-                .get(&uri_of(&candidate))
-                .cloned()
-                .or_else(|| std::fs::read_to_string(&candidate).ok());
-            if let Some(text) = text {
-                self.applied_manifests.push(candidate);
-                if let Ok(value) = Value::from_json(&text) {
-                    self.apply_host_decls(&value);
+        if let Some(path) = uri_to_path(uri) {
+            if let Some(mut dir) = path.parent().map(|p| p.to_path_buf()) {
+                for _ in 0..16 {
+                    if self.try_manifest(dir.join("ntek-lsp.json")) {
+                        return;
+                    }
+                    let Some(parent) = dir.parent() else {
+                        break;
+                    };
+                    dir = parent.to_path_buf();
                 }
+            }
+        }
+        let dirs = self.extra_manifest_dirs.clone();
+        for dir in dirs {
+            if self.try_manifest(dir.join("ntek-lsp.json")) {
                 return;
             }
-            let Some(parent) = dir.parent() else {
-                break;
-            };
-            dir = parent.to_path_buf();
         }
+    }
+
+    /// Apply the manifest at `candidate` if it exists (once per session).
+    /// Returns whether a manifest was applied from there.
+    fn try_manifest(&mut self, candidate: PathBuf) -> bool {
+        if self.applied_manifests.contains(&candidate) {
+            return true;
+        }
+        let text = self
+            .docs
+            .get(&uri_of(&candidate))
+            .cloned()
+            .or_else(|| std::fs::read_to_string(&candidate).ok());
+        let Some(text) = text else {
+            return false;
+        };
+        self.applied_manifests.push(candidate);
+        if let Ok(value) = Value::from_json(&text) {
+            self.apply_host_decls(&value);
+        }
+        true
     }
 
     fn engine(&self) -> Engine {
@@ -894,7 +919,10 @@ impl Server {
             Some(path) => engine.check_at(text, &path),
             None => engine.check_all(text),
         };
-        let mut out: Vec<Value> = errors.iter().map(|e| Self::one_diagnostic(e, text)).collect();
+        let mut out: Vec<Value> = errors
+            .iter()
+            .map(|e| Self::one_diagnostic(e, text))
+            .collect();
         // `@js` bodies are opaque to the ntek parser: check their
         // brackets/strings/comments here (see `js_balance_diagnostics`).
         out.extend(js_balance_diagnostics(text));
@@ -1051,18 +1079,12 @@ impl Server {
         // 1) Scoped resolution in this file (params, locals, pattern and
         //    lambda bindings, top-level names) via the AST.
         if let Some((start, end)) = local_definition(text, offset) {
-            return Value::json_object([
-                ("uri", s(&uri)),
-                ("range", range(text, start, end)),
-            ]);
+            return Value::json_object([("uri", s(&uri)), ("range", range(text, start, end))]);
         }
         // 1b) Enum variants (`Color::Red`) and schema fields (`p.name`)
         //     declared in this file.
         if let Some((start, end)) = member_definition(text, offset) {
-            return Value::json_object([
-                ("uri", s(&uri)),
-                ("range", range(text, start, end)),
-            ]);
+            return Value::json_object([("uri", s(&uri)), ("range", range(text, start, end))]);
         }
         // 2) Same-file top-level declarations (also the fallback when the
         //    document does not parse).
@@ -1126,8 +1148,7 @@ impl Server {
                 } {
                     return Some((uri, text, start, end));
                 }
-                if let Some(found) =
-                    self.definition_in_imports(&path, &text, word, visited, member)
+                if let Some(found) = self.definition_in_imports(&path, &text, word, visited, member)
                 {
                     return Some(found);
                 }
@@ -1417,7 +1438,8 @@ fn find_enum_variant(tokens: &[Token], enum_name: &str, variant: &str) -> Option
         if matches!(tokens[i].kind, TokenKind::Enum)
             && matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Ident(n)) if n == enum_name)
         {
-            let open = (i + 2..tokens.len()).find(|&j| matches!(tokens[j].kind, TokenKind::LBrace))?;
+            let open =
+                (i + 2..tokens.len()).find(|&j| matches!(tokens[j].kind, TokenKind::LBrace))?;
             let close = matching_brace(tokens, open)?;
             let mut depth = 0i32;
             for t in &tokens[open..=close] {
@@ -1442,15 +1464,22 @@ fn find_schema_field(tokens: &[Token], type_name: &str, field: &str) -> Option<(
             && matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Ident(n)) if n == type_name)
             && matches!(tokens.get(i + 2).map(|t| &t.kind), Some(TokenKind::Eq))
         {
-            let open = (i + 3..tokens.len()).find(|&j| matches!(tokens[j].kind, TokenKind::LBrace))?;
+            let open =
+                (i + 3..tokens.len()).find(|&j| matches!(tokens[j].kind, TokenKind::LBrace))?;
             let close = matching_brace(tokens, open)?;
             let mut depth = 0i32;
             for j in open..=close {
                 match &tokens[j].kind {
                     TokenKind::LBrace => depth += 1,
                     TokenKind::RBrace => depth -= 1,
-                    TokenKind::Ident(n) if depth == 1 && n == field
-                        && matches!(tokens.get(j + 1).map(|t| &t.kind), Some(TokenKind::Colon)) => {
+                    TokenKind::Ident(n)
+                        if depth == 1
+                            && n == field
+                            && matches!(
+                                tokens.get(j + 1).map(|t| &t.kind),
+                                Some(TokenKind::Colon)
+                            ) =>
+                    {
                         return Some((tokens[j].span.start, tokens[j].span.end));
                     }
                     _ => {}
@@ -1502,12 +1531,7 @@ fn run_search(text: &str, offset: usize) -> DefSearch<'_> {
         .map(|d| {
             (
                 d.name.clone(),
-                (
-                    d.name_start,
-                    d.name_end,
-                    d.detail.clone(),
-                    d.doc.clone(),
-                ),
+                (d.name_start, d.name_end, d.detail.clone(), d.doc.clone()),
             )
         })
         .collect();
@@ -1546,13 +1570,7 @@ impl DefSearch<'_> {
         self.bind_doc(name, span, detail, None);
     }
 
-    fn bind_doc(
-        &mut self,
-        name: &str,
-        span: (usize, usize),
-        detail: String,
-        doc: Option<String>,
-    ) {
+    fn bind_doc(&mut self, name: &str, span: (usize, usize), detail: String, doc: Option<String>) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.to_string(), (span.0, span.1, detail, doc));
         }
@@ -1586,11 +1604,10 @@ impl DefSearch<'_> {
             StmtKind::Var(v) => {
                 self.visit_expr(&v.init);
                 let names = v.names();
-                let detail_end = v
-                    .ty
-                    .as_ref()
-                    .map(|t| t.span.end)
-                    .unwrap_or(names[0].span.end);
+                let detail_end =
+                    v.ty.as_ref()
+                        .map(|t| t.span.end)
+                        .unwrap_or(names[0].span.end);
                 let detail = self
                     .text
                     .get(stmt.span.start..detail_end)
@@ -1636,11 +1653,7 @@ impl DefSearch<'_> {
                         self.hover = Some(detail);
                         return;
                     }
-                    self.bind(
-                        &p.name.name,
-                        (p.name.span.start, p.name.span.end),
-                        detail,
-                    );
+                    self.bind(&p.name.name, (p.name.span.start, p.name.span.end), detail);
                 }
                 self.visit_block(&f.body);
                 self.scopes.pop();
@@ -1712,7 +1725,10 @@ impl DefSearch<'_> {
                     doc,
                 );
             }
-            StmtKind::Object(_) | StmtKind::Enum(_) | StmtKind::Import(_) | StmtKind::ImportSelective { .. } => {}
+            StmtKind::Object(_)
+            | StmtKind::Enum(_)
+            | StmtKind::Import(_)
+            | StmtKind::ImportSelective { .. } => {}
         }
     }
 
@@ -1765,11 +1781,7 @@ impl DefSearch<'_> {
             self.found = Some((id.span.start, id.span.end));
             self.hover = Some(id.name.clone());
         }
-        self.bind(
-            &id.name,
-            (id.span.start, id.span.end),
-            id.name.clone(),
-        );
+        self.bind(&id.name, (id.span.start, id.span.end), id.name.clone());
     }
 
     fn collect_pattern(&mut self, pat: &Pat) {
@@ -1820,11 +1832,7 @@ impl DefSearch<'_> {
                 for p in params {
                     let ty_end = p.ty.as_ref().map(|t| t.span.end).unwrap_or(p.name.span.end);
                     let detail = self.param_detail(p.name.span.start, ty_end);
-                    self.bind(
-                        &p.name.name,
-                        (p.name.span.start, p.name.span.end),
-                        detail,
-                    );
+                    self.bind(&p.name.name, (p.name.span.start, p.name.span.end), detail);
                 }
                 match body {
                     LambdaBody::Expr(inner) => self.visit_expr(inner),

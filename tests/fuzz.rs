@@ -5,8 +5,8 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use ntek::lexer::Lexer;
-use ntek_lsp::Server;
 use ntek::{Engine, Limits, Value, json};
+use ntek_lsp::Server;
 
 struct Rng(u64);
 

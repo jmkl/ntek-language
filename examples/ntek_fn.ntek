@@ -1,0 +1,13 @@
+// The script side of examples/ntek_fn.rs.
+//
+// The host registers, via #[ntek_fn]:
+//   sum_doubled(items)   plain typed host function
+//   apply_each(items, f) calls the script lambda per item
+//   make_reply(flag)     returns a host struct as json
+
+print("{}", sum_doubled([1, 2, 3]));
+apply_each(["a", "bb"], |x| print("{} has {}", x, x.len()));
+print(make_reply(true));
+
+// The host stores this handler in its app state and calls it later.
+on("key", |ev: json| { return format("key {}", ev.key); });

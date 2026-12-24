@@ -42,3 +42,14 @@ only the host registry, the print sink and the `@global` store.
 
 Scripts never panic the host: `compile` and `run` return
 `ntek::Result<_, ntek::Error>` with structured errors.
+
+For editor support, an app can write its host-function declarations as an
+`ntek-lsp.json` the language server discovers:
+
+```rust
+engine.write_host_manifest(std::path::Path::new("app/ntek-lsp.json"))?;
+```
+
+`host_manifest_json()` gives the same content as a string, and
+`host_signatures_value()` just the declarations array (for a
+`hostFunctionsCommand`).

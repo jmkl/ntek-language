@@ -50,7 +50,10 @@ pub enum Value {
     /// the function name and its already-evaluated arguments. Inert data —
     /// the embedding host decides when (or whether) to run the call; the
     /// name resolves host-side against script-defined and host functions.
-    Deferred { name: String, args: Vec<Value> },
+    Deferred {
+        name: String,
+        args: Vec<Value>,
+    },
 }
 
 /// Shared completion slot behind a `Value::Task`: written once by
@@ -83,7 +86,8 @@ impl TaskInner {
 
     /// Record that this task has been joined through some handle.
     pub fn mark_joined(&self) {
-        self.joined.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.joined
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether this task has been joined through some handle.
@@ -141,11 +145,9 @@ impl JsValue {
             if matches!(arg, Value::Js(_)) {
                 return Err("`js` values cannot be passed as `@js` arguments".to_string());
             }
-            rendered.push(
-                crate::json::stringify(arg).map_err(|e| {
-                    format!("argument cannot be rendered as JavaScript: {}", e.message)
-                })?,
-            );
+            rendered.push(crate::json::stringify(arg).map_err(|e| {
+                format!("argument cannot be rendered as JavaScript: {}", e.message)
+            })?);
         }
         Ok(rendered.join(", "))
     }
@@ -188,7 +190,11 @@ impl JsValue {
         }
         out.push_str("}\n");
         if let Some(args) = &self.args {
-            out.push_str(&format!("await {}({});\n", self.name, Self::render_args(args)?));
+            out.push_str(&format!(
+                "await {}({});\n",
+                self.name,
+                Self::render_args(args)?
+            ));
         }
         Ok(out)
     }

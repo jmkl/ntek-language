@@ -42,8 +42,33 @@ pub fn expr_key(e: &Expr) -> ExprKey {
 /// Built-ins a script may shadow with its own function (or the app with a
 /// host function of the same name).
 pub const SOFT_BUILTINS: &[&str] = &[
-    "abs", "min", "max", "floor", "ceil", "round", "sqrt", "pow", "sin", "cos", "atan2", "rand",
-    "rand_int", "map", "filter", "fold", "sort_by", "spawn", "sleep_ms",
+    "abs",
+    "min",
+    "max",
+    "floor",
+    "ceil",
+    "round",
+    "sqrt",
+    "pow",
+    "sin",
+    "cos",
+    "atan2",
+    "rand",
+    "rand_int",
+    "rand_range",
+    "rand_float",
+    "base64_encode",
+    "base64_decode",
+    "hex_encode",
+    "hex_decode",
+    "utf8_bytes",
+    "utf8_from_bytes",
+    "map",
+    "filter",
+    "fold",
+    "sort_by",
+    "spawn",
+    "sleep_ms",
 ];
 
 const BUILTIN_FNS: &[&str] = &[
@@ -69,9 +94,28 @@ const VEC_METHODS: &[&str] = &[
     "sort_by",
 ];
 const STR_METHODS: &[&str] = &[
-    "len", "is_empty", "to_upper", "to_lower", "trim", "trim_start", "trim_end", "contains",
-    "starts_with", "ends_with", "find", "replace", "split", "chars", "slice", "repeat", "to_int",
-    "to_float", "find_pat", "match_pat", "captures", "matches",
+    "len",
+    "is_empty",
+    "to_upper",
+    "to_lower",
+    "trim",
+    "trim_start",
+    "trim_end",
+    "contains",
+    "starts_with",
+    "ends_with",
+    "find",
+    "replace",
+    "split",
+    "chars",
+    "slice",
+    "repeat",
+    "to_int",
+    "to_float",
+    "find_pat",
+    "match_pat",
+    "captures",
+    "matches",
 ];
 const JSON_METHODS: &[&str] = &[
     "len", "keys", "values", "has", "get", "remove", "push", "is_null", "as_int", "as_float",
@@ -276,7 +320,9 @@ pub fn resolve_type(te: &TypeExpr, info: &TypeInfo) -> Result<Type> {
                 return Ok(prim);
             }
             let keys: Vec<String> = if name.contains("::") {
-                qualified_key(&info.modules, te.span.file, name).into_iter().collect()
+                qualified_key(&info.modules, te.span.file, name)
+                    .into_iter()
+                    .collect()
             } else {
                 item_candidates(&info.modules, te.span.file, name)
             };
@@ -508,10 +554,8 @@ impl<'a> Checker<'a> {
                 Some(t) => match resolve_type(t, &self.info) {
                     Ok(ty) if ty == Type::Void || !contains_void(&ty) => ty,
                     Ok(_) => {
-                        self.errors.push(terr(
-                            "`void` cannot be nested inside another type",
-                            t.span,
-                        ));
+                        self.errors
+                            .push(terr("`void` cannot be nested inside another type", t.span));
                         Type::Json
                     }
                     Err(e) => {
@@ -638,21 +682,22 @@ impl<'a> Checker<'a> {
         let result = if sig.ret == Type::Void {
             self.check_block(&f.body)
         } else {
-            self.check_block_value(&f.body, &sig.ret.clone()).map_err(|e| {
-                // Keep the familiar message for a body that simply never
-                // produces the return value.
-                if e.message.starts_with("expected a `") {
-                    terr(
-                        format!(
-                            "function `{}` must return `{}` on every path",
-                            f.name.name, sig.ret
-                        ),
-                        e.span.unwrap_or(f.name.span),
-                    )
-                } else {
-                    e
-                }
-            })
+            self.check_block_value(&f.body, &sig.ret.clone())
+                .map_err(|e| {
+                    // Keep the familiar message for a body that simply never
+                    // produces the return value.
+                    if e.message.starts_with("expected a `") {
+                        terr(
+                            format!(
+                                "function `{}` must return `{}` on every path",
+                                f.name.name, sig.ret
+                            ),
+                            e.span.unwrap_or(f.name.span),
+                        )
+                    } else {
+                        e
+                    }
+                })
         };
         self.ret = saved;
         self.scopes.pop();
@@ -715,9 +760,7 @@ impl<'a> Checker<'a> {
             }
             StmtKind::Match { scrutinee, arms }
                 if *expected != Type::Void
-                    && arms
-                        .iter()
-                        .all(|a| matches!(a.body, ArmBody::Expr(_))) =>
+                    && arms.iter().all(|a| matches!(a.body, ArmBody::Expr(_))) =>
             {
                 let got = self.check_match(s.span, scrutinee, arms, true, Some(expected))?;
                 if !expected.accepts(&got) {
@@ -773,8 +816,14 @@ impl<'a> Checker<'a> {
                 (None, None) => Ok(Type::Void),
                 (Some(t), None) | (None, Some(t)) => Ok(t),
                 (Some(x), Some(y)) if x == y => Ok(x),
-                (Some(x), Some(y)) if x == Type::Json => { let _ = y; Ok(x) }
-                (Some(x), Some(y)) if y == Type::Json => { let _ = x; Ok(y) }
+                (Some(x), Some(y)) if x == Type::Json => {
+                    let _ = y;
+                    Ok(x)
+                }
+                (Some(x), Some(y)) if y == Type::Json => {
+                    let _ = x;
+                    Ok(y)
+                }
                 (Some(x), Some(y)) => Err(terr(
                     format!(
                         "`if` branches have incompatible types `{x}` and `{y}`; annotate the binding"
@@ -830,7 +879,9 @@ impl<'a> Checker<'a> {
             StmtKind::Match { scrutinee, arms }
                 if arms.iter().all(|a| matches!(a.body, ArmBody::Expr(_))) =>
             {
-                Ok(Some(self.check_match(last.span, scrutinee, arms, true, None)?))
+                Ok(Some(
+                    self.check_match(last.span, scrutinee, arms, true, None)?,
+                ))
             }
             StmtKind::Block(inner) => self.check_block_tail(inner),
             _ => {
@@ -896,11 +947,7 @@ impl<'a> Checker<'a> {
     /// Resolve a qualified path's module prefix: segments
     /// `[alias, rest..]` where `alias` is a module binding of the
     /// referencing file. Returns `(target prefix, rest segments)`.
-    fn path_module<'b>(
-        &self,
-        segments: &'b [Ident],
-        span: Span,
-    ) -> Option<(String, &'b [Ident])> {
+    fn path_module<'b>(&self, segments: &'b [Ident], span: Span) -> Option<(String, &'b [Ident])> {
         let m = self.info.modules.get(span.file as usize)?;
         let prefix = m.bindings.get(&segments[0].name)?;
         Some((prefix.clone(), &segments[1..]))
@@ -958,13 +1005,7 @@ impl<'a> Checker<'a> {
     /// initializer's type. `_` binds nothing (and may repeat); tuple
     /// patterns destructure `tuple<..>` element-wise (a dynamic `json`
     /// annotation binds every name as `json`).
-    fn bind_pattern(
-        &mut self,
-        pat: &BindPat,
-        ty: &Type,
-        mutable: bool,
-        span: Span,
-    ) -> Result<()> {
+    fn bind_pattern(&mut self, pat: &BindPat, ty: &Type, mutable: bool, span: Span) -> Result<()> {
         match pat {
             BindPat::Name(id) => {
                 if id.name == "_" {
@@ -980,7 +1021,7 @@ impl<'a> Checker<'a> {
                         return Err(terr(
                             format!("cannot destructure `{other}`; expected a `tuple<..>`"),
                             span,
-                        ))
+                        ));
                     }
                 };
                 if elems.len() != pats.len() {
@@ -1135,10 +1176,7 @@ impl<'a> Checker<'a> {
             }
             StmtKind::Continue => {
                 if self.loop_depth == 0 {
-                    return Err(terr(
-                        "`continue` can only be used inside a loop",
-                        stmt.span,
-                    ));
+                    return Err(terr("`continue` can only be used inside a loop", stmt.span));
                 }
                 Ok(())
             }
@@ -1316,6 +1354,10 @@ impl<'a> Checker<'a> {
                     self.ret = ret_hint.cloned();
                     match self.check_expr(inner, ret_hint) {
                         Ok(bt) => match ret_hint {
+                            // A `void` slot discards the body's value, so any
+                            // body type is fine (a callback may still return
+                            // a value the host reads).
+                            Some(r) if *r == Type::Void => Ok(Type::Void),
                             Some(r) => match self.coerce(inner, &bt, r, "lambda return") {
                                 Ok(()) => Ok(r.clone()),
                                 Err(err) => Err(err),
@@ -1390,7 +1432,10 @@ impl<'a> Checker<'a> {
         match self.check_expr(e, None)? {
             Type::Vec(t) => Ok(*t),
             Type::Json => Ok(Type::Json),
-            t => Err(terr(format!("`{what}` expects a vector, found `{t}`"), e.span)),
+            t => Err(terr(
+                format!("`{what}` expects a vector, found `{t}`"),
+                e.span,
+            )),
         }
     }
 
@@ -1446,6 +1491,11 @@ impl<'a> Checker<'a> {
     }
 
     fn coerce(&mut self, e: &Expr, got: &Type, target: &Type, what: &str) -> Result<()> {
+        // `void` into `void` is fine (a void lambda body in a void slot);
+        // `accepts` deliberately rejects void everywhere else.
+        if *target == Type::Void && *got == Type::Void {
+            return Ok(());
+        }
         if let Type::Option(inner) = target {
             // The `null` literal is `none` wherever an `option<T>` is expected.
             if matches!(&e.kind, ExprKind::Ident(n) if n == "null") && self.lookup("null").is_none()
@@ -1644,7 +1694,10 @@ impl<'a> Checker<'a> {
                         }
                         (Some(&**ok_t), expected.cloned().unwrap())
                     }
-                    _ => (None, Type::Result(Box::new(Type::Json), Box::new(Type::Str))),
+                    _ => (
+                        None,
+                        Type::Result(Box::new(Type::Json), Box::new(Type::Str)),
+                    ),
                 };
                 let t = self.check_expr(inner, inner_hint)?;
                 if let Some(ok_t) = inner_hint {
@@ -1888,8 +1941,7 @@ impl<'a> Checker<'a> {
     fn check_path_expr(&mut self, e: &Expr, segments: &[Ident]) -> Result<Type> {
         let last = &segments[segments.len() - 1];
         // Enum variant: the segments before the last name the enum.
-        if let Some(enum_key) = self.enum_key_for_path(&segments[..segments.len() - 1], e.span)
-        {
+        if let Some(enum_key) = self.enum_key_for_path(&segments[..segments.len() - 1], e.span) {
             let en = &self.info.enums[&enum_key];
             if en.variants.iter().any(|v| *v == last.name) {
                 self.info.paths.insert(expr_key(e), enum_key.clone());
@@ -1921,7 +1973,10 @@ impl<'a> Checker<'a> {
                     }
                 }
                 return Err(terr(
-                    format!("module `{}` has no item `{}`", segments[0].name, segments[1].name),
+                    format!(
+                        "module `{}` has no item `{}`",
+                        segments[0].name, segments[1].name
+                    ),
                     e.span,
                 ));
             }
@@ -1999,12 +2054,7 @@ impl<'a> Checker<'a> {
     /// expectation each element is checked against its slot (so match
     /// arms and return positions unify element-wise); otherwise the
     /// element types are inferred.
-    fn check_tuple(
-        &mut self,
-        e: &Expr,
-        items: &[Expr],
-        expected: Option<&Type>,
-    ) -> Result<Type> {
+    fn check_tuple(&mut self, e: &Expr, items: &[Expr], expected: Option<&Type>) -> Result<Type> {
         if let Some(Type::Tuple(slots)) = expected {
             if slots.len() == items.len() {
                 let mut tys = Vec::with_capacity(items.len());
@@ -2042,10 +2092,7 @@ impl<'a> Checker<'a> {
             match f {
                 ObjectField::Field { name, value } => {
                     if !seen.insert(name.name.as_str()) {
-                        return Err(terr(
-                            format!("duplicate field `{}`", name.name),
-                            name.span,
-                        ));
+                        return Err(terr(format!("duplicate field `{}`", name.name), name.span));
                     }
                     named.push((name, value));
                 }
@@ -2098,10 +2145,7 @@ impl<'a> Checker<'a> {
             if spread.is_none() {
                 for (n, _) in &schema.fields {
                     if !named.iter().any(|(id, _)| id.name == *n) {
-                        return Err(terr(
-                            format!("missing field `{n}` for `{name}`"),
-                            e.span,
-                        ));
+                        return Err(terr(format!("missing field `{n}` for `{name}`"), e.span));
                     }
                 }
             }
@@ -2201,12 +2245,7 @@ impl<'a> Checker<'a> {
     /// Calls through a path: prelude `thread::spawn` /
     /// `thread::sleep_ms`, or a qualified script function
     /// `mod::f(...)`, or a function-valued module item.
-    fn check_path_call(
-        &mut self,
-        e: &Expr,
-        segments: &[Ident],
-        args: &[Expr],
-    ) -> Result<Type> {
+    fn check_path_call(&mut self, e: &Expr, segments: &[Ident], args: &[Expr]) -> Result<Type> {
         if segments.len() == 2 && segments[0].name == "thread" {
             return match segments[1].name.as_str() {
                 "spawn" => self.check_spawn(e, args),
@@ -2264,7 +2303,10 @@ impl<'a> Checker<'a> {
             // inaccessible (`math::double` needs `import math;`).
             let first = &segments[0].name;
             let is_type = Type::from_primitive_name(first).is_some()
-                || matches!(first.as_str(), "vec" | "option" | "result" | "task" | "tuple")
+                || matches!(
+                    first.as_str(),
+                    "vec" | "option" | "result" | "task" | "tuple"
+                )
                 || self.candidates(first, e.span).iter().any(|k| {
                     self.info.objects.contains_key(k)
                         || self.info.enums.contains_key(k)
@@ -2320,7 +2362,7 @@ impl<'a> Checker<'a> {
                         return Err(terr(
                             format!("`{display}` has no parameter `{}`", l.name),
                             l.span,
-                        ))
+                        ));
                     }
                 },
                 None => {
@@ -2329,7 +2371,11 @@ impl<'a> Checker<'a> {
                     }
                     if next_pos >= sig.params.len() {
                         return Err(terr(
-                            format!("`{display}` expects at most {} argument(s), got {}", sig.params.len(), args.len()),
+                            format!(
+                                "`{display}` expects at most {} argument(s), got {}",
+                                sig.params.len(),
+                                args.len()
+                            ),
                             e.span,
                         ));
                     }
@@ -2339,7 +2385,10 @@ impl<'a> Checker<'a> {
             if bound[pi] {
                 let sp = label.map(|l| l.span).unwrap_or(arg.span);
                 return Err(terr(
-                    format!("argument `{}` given twice in call to `{display}`", sig.params[pi].name),
+                    format!(
+                        "argument `{}` given twice in call to `{display}`",
+                        sig.params[pi].name
+                    ),
                     sp,
                 ));
             }
@@ -2419,7 +2468,9 @@ impl<'a> Checker<'a> {
 
         match name {
             "abs" | "min" | "max" | "floor" | "ceil" | "round" | "sqrt" | "pow" | "sin" | "cos"
-            | "atan2" if !overridden => {
+            | "atan2"
+                if !overridden =>
+            {
                 let want = if matches!(name, "min" | "max" | "pow" | "atan2") {
                     2
                 } else {
@@ -2468,6 +2519,38 @@ impl<'a> Checker<'a> {
                     ));
                 }
                 return Ok(Type::Int);
+            }
+            "rand_range" if !overridden => {
+                expect_arity(e, name, args.len(), 2)?;
+                self.check_expr_to(&args[0], &Type::Int, "min")?;
+                self.check_expr_to(&args[1], &Type::Int, "max")?;
+                return Ok(Type::Int);
+            }
+            "rand_float" if !overridden => {
+                expect_arity(e, name, args.len(), 2)?;
+                self.check_expr_to(&args[0], &Type::Float, "min")?;
+                self.check_expr_to(&args[1], &Type::Float, "max")?;
+                return Ok(Type::Float);
+            }
+            "base64_encode" | "hex_encode" if !overridden => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.check_expr_to(&args[0], &Type::Str, "argument")?;
+                return Ok(Type::Str);
+            }
+            "base64_decode" | "hex_decode" if !overridden => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.check_expr_to(&args[0], &Type::Str, "argument")?;
+                return Ok(Type::Result(Box::new(Type::Str), Box::new(Type::Str)));
+            }
+            "utf8_bytes" if !overridden => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.check_expr_to(&args[0], &Type::Str, "argument")?;
+                return Ok(Type::Vec(Box::new(Type::Int)));
+            }
+            "utf8_from_bytes" if !overridden => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.check_expr_to(&args[0], &Type::Vec(Box::new(Type::Int)), "argument")?;
+                return Ok(Type::Result(Box::new(Type::Str), Box::new(Type::Str)));
             }
             "str" => {
                 expect_arity(e, name, args.len(), 1)?;
@@ -2525,7 +2608,9 @@ impl<'a> Checker<'a> {
                 expect_arity(e, name, args.len(), 2)?;
                 let elem = self.vec_elem_type(&args[0], name)?;
                 let sig = self.check_lambda_arg(&args[1], &[elem], None, name)?;
-                let Type::Function(_, ret) = sig else { unreachable!() };
+                let Type::Function(_, ret) = sig else {
+                    unreachable!()
+                };
                 return Ok(Type::Vec(ret));
             }
             "filter" if !overridden => {
@@ -2545,7 +2630,9 @@ impl<'a> Checker<'a> {
                 expect_arity(e, name, args.len(), 2)?;
                 let elem = self.vec_elem_type(&args[0], name)?;
                 let sig = self.check_lambda_arg(&args[1], &[elem.clone()], None, name)?;
-                let Type::Function(_, key) = &sig else { unreachable!() };
+                let Type::Function(_, key) = &sig else {
+                    unreachable!()
+                };
                 if !matches!(
                     &**key,
                     Type::Int | Type::Float | Type::Str | Type::Bool | Type::Json
@@ -2606,7 +2693,7 @@ impl<'a> Checker<'a> {
                             return Err(terr(
                                 format!("`{name}` has no parameter `{}`", l.name),
                                 l.span,
-                            ))
+                            ));
                         }
                     },
                     None => {
@@ -2775,7 +2862,7 @@ impl<'a> Checker<'a> {
                     return Err(terr(
                         format!("match arms have incompatible types `{result}` and `{t}`"),
                         body.span,
-                    ))
+                    ));
                 }
             });
         }
@@ -2800,7 +2887,7 @@ impl<'a> Checker<'a> {
                 return Err(terr(
                     "cannot infer the type of a block `match` arm; annotate the match",
                     span,
-                ))
+                ));
             }
         };
         for b in &block_arms {
@@ -2975,9 +3062,7 @@ impl<'a> Checker<'a> {
                 let covered: HashSet<&str> = pats
                     .iter()
                     .filter_map(|p| match &p.kind {
-                        PatKind::Variant { segments } => {
-                            segments.last().map(|s| s.as_str())
-                        }
+                        PatKind::Variant { segments } => segments.last().map(|s| s.as_str()),
                         PatKind::Ident(name)
                             if self
                                 .info
@@ -3149,7 +3234,10 @@ impl<'a> Checker<'a> {
                 format!("{required} to {}", params.len())
             };
             return Err(terr(
-                format!("`{name}` expects {want} argument(s) after the receiver, got {}", args.len()),
+                format!(
+                    "`{name}` expects {want} argument(s) after the receiver, got {}",
+                    args.len()
+                ),
                 e.span,
             ));
         }
@@ -3209,12 +3297,18 @@ impl<'a> Checker<'a> {
                 self.check_expr_to(&args[0], &Type::Str, "separator")?;
                 Ok(Type::Str)
             }
+            "choice" => {
+                expect_arity(e, name, args.len(), 0)?;
+                Ok(opt(elem))
+            }
             // ---- higher-order methods (the free map/filter/fold/sort_by
             // as chainable methods; they never change the receiver)
             "map" => {
                 expect_arity(e, name, args.len(), 1)?;
                 let sig = self.check_lambda_arg(&args[0], &[elem.clone()], None, name)?;
-                let Type::Function(_, ret) = sig else { unreachable!() };
+                let Type::Function(_, ret) = sig else {
+                    unreachable!()
+                };
                 Ok(Type::Vec(ret))
             }
             "filter" => {
@@ -3225,18 +3319,15 @@ impl<'a> Checker<'a> {
             "fold" => {
                 expect_arity(e, name, args.len(), 2)?;
                 let init = self.check_expr(&args[0], None)?;
-                self.check_lambda_arg(
-                    &args[1],
-                    &[init.clone(), elem.clone()],
-                    Some(&init),
-                    name,
-                )?;
+                self.check_lambda_arg(&args[1], &[init.clone(), elem.clone()], Some(&init), name)?;
                 Ok(init)
             }
             "sort_by" => {
                 expect_arity(e, name, args.len(), 1)?;
                 let sig = self.check_lambda_arg(&args[0], &[elem.clone()], None, name)?;
-                let Type::Function(_, key) = &sig else { unreachable!() };
+                let Type::Function(_, key) = &sig else {
+                    unreachable!()
+                };
                 if !matches!(
                     &**key,
                     Type::Int | Type::Float | Type::Str | Type::Bool | Type::Json
@@ -3275,7 +3366,7 @@ impl<'a> Checker<'a> {
                 self.check_expr_to(&args[0], &Type::Int, "index")?;
                 Ok(elem.clone())
             }
-            "reverse" | "clear" => {
+            "reverse" | "clear" | "shuffle" => {
                 expect_arity(e, name, args.len(), 0)?;
                 self.require_mutable_place(target, "modify")?;
                 Ok(Type::Void)
@@ -3436,9 +3527,7 @@ fn contains_void(t: &Type) -> bool {
         // `void` is allowed as a result's success type — that is the shape
         // host signatures like `write_file(...): result<void, str>` have,
         // so scripts must be able to spell it in annotations.
-        Type::Result(a, b) => {
-            (a.as_ref() != &Type::Void && contains_void(a)) || contains_void(b)
-        }
+        Type::Result(a, b) => (a.as_ref() != &Type::Void && contains_void(a)) || contains_void(b),
         _ => false,
     }
 }

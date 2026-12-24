@@ -12,12 +12,15 @@ fn temp_root(tag: &str) -> PathBuf {
 
 fn engine(root: &Path) -> Engine {
     let mut e = Engine::new();
-    register_io_fns(&mut e, IoOptions {
-        fs_root: Some(root.to_path_buf()),
-        args: vec!["hello".into(), "world".into()],
-        allow_exec: true,
-        ..Default::default()
-    });
+    register_io_fns(
+        &mut e,
+        IoOptions {
+            fs_root: Some(root.to_path_buf()),
+            args: vec!["hello".into(), "world".into()],
+            allow_exec: true,
+            ..Default::default()
+        },
+    );
     e
 }
 
@@ -28,14 +31,17 @@ fn run_with_io(root: &Path, src: &str) -> Result<Value, ntek::Error> {
 #[test]
 fn files_roundtrip_with_question_mark() {
     let root = temp_root("files");
-    let v = run_with_io(&root, r#"
+    let v = run_with_io(
+        &root,
+        r#"
             fn go(): result<vec<str>, str> {
                 write_file("a.txt", "one\ntwo\n")?;
                 append_file("a.txt", "three\n")?;
                 return read_lines("a.txt")?;
             }
             return go();
-        "#)
+        "#,
+    )
     .unwrap();
     assert_eq!(
         v,
@@ -131,13 +137,18 @@ fn env_args_and_clock() {
         v,
         Value::Vec(vec![Value::Str("hello".into()), Value::Str("world".into())])
     );
-    let v = e.run(r#"return env("NTEK_TEST_DEFINITELY_UNSET_VAR");"#).unwrap();
+    let v = e
+        .run(r#"return env("NTEK_TEST_DEFINITELY_UNSET_VAR");"#)
+        .unwrap();
     assert_eq!(v, Value::Option(None));
     // cwd() is the process working directory, unwrapped via `?`.
     let v = e
         .run(r#"fn go(): result<str, str> { return cwd(); } return go();"#)
         .unwrap();
-    let expect = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+    let expect = std::env::current_dir()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(v, Value::Result(Ok(Box::new(Value::Str(expect.into())))));
     let v = e
         .run(r#"if let some(p) = env("PATH") { return p.len() > 0; } return false;"#)
@@ -192,6 +203,63 @@ fn exec_success_captures_stdout() {
         },
         other => panic!("expected Ok result, got {other:?}"),
     }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn exec_lines_streams_output() {
+    use std::sync::{Arc, Mutex};
+    let root = temp_root("execlines");
+    let mut e = engine(&root);
+    let printed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = printed.clone();
+    e.on_print(move |line| sink.lock().unwrap().push(line.to_string()));
+    // Three lines, delivered to the script closure one by one.
+    let code = e
+        .run(r#"return exec_lines(["cmd", "/c", "echo alpha & echo beta & echo gamma"], |out, err| print(str(out).trim()));"#)
+        .unwrap();
+    assert_eq!(code, Value::Result(Ok(Box::new(Value::Int(0)))));
+    assert_eq!(*printed.lock().unwrap(), ["alpha", "beta", "gamma"]);
+
+    // ANSI escapes are passed through unchanged for callers that want
+    // colored child output (for Cargo, opt into it with `--color always`).
+    printed.lock().unwrap().clear();
+    e.run(r#"return exec_lines(["cmd", "/c", "echo \e[31mred\e[0m"], |out, err| print(out));"#)
+        .unwrap();
+    assert_eq!(*printed.lock().unwrap(), ["\u{1b}[31mred\u{1b}[0m"]);
+
+    // A failing program reports its exit code and stderr.
+    let v = e
+        .run(r#"return exec_lines(["cmd", "/c", "exit", "3"], |out, err| {});"#)
+        .unwrap();
+    match v {
+        Value::Result(Err(m)) => match *m {
+            Value::Str(s) => assert!(s.contains("exit code 3"), "{s}"),
+            other => panic!("expected string error, got {other:?}"),
+        },
+        other => panic!("expected Err result, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn exec_lines_streams_stderr_too() {
+    use std::sync::{Arc, Mutex};
+    let root = temp_root("execlines-stderr");
+    let mut e = engine(&root);
+    let printed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = printed.clone();
+    e.on_print(move |line| sink.lock().unwrap().push(line.to_string()));
+
+    // Cargo writes much of its progress to stderr. Keep the child alive
+    // after writing so this exercises the streaming path, not exit-time output.
+    e.run(
+        r#"return exec_lines(["cmd", "/c", "echo cargo-progress 1>&2 & ping -n 3 127.0.0.1 >nul"], |out, err| print("out=[{}] err=[{}]", str(out).trim(), str(err).trim()));"#,
+    )
+    .unwrap();
+    assert_eq!(*printed.lock().unwrap(), ["out=[] err=[cargo-progress]"]);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -264,10 +332,16 @@ fn copy_move_info_touch_and_temp_paths() {
         info.fields.get("modified_ms"),
         Some(Value::Int(ms)) if *ms > 0
     ));
-    assert_eq!(std::fs::read(root.join("moved.dat")).unwrap(), [0, 255, 254, 10]);
+    assert_eq!(
+        std::fs::read(root.join("moved.dat")).unwrap(),
+        [0, 255, 254, 10]
+    );
     assert!(!root.join("copy.dat").exists());
     assert_eq!(std::fs::read(root.join("dst/top.txt")).unwrap(), b"top");
-    assert_eq!(std::fs::read(root.join("dst/nested/deep.bin")).unwrap(), [9, 8, 7]);
+    assert_eq!(
+        std::fs::read(root.join("dst/nested/deep.bin")).unwrap(),
+        [9, 8, 7]
+    );
 
     let v = e
         .run(
@@ -314,7 +388,9 @@ fn copy_move_info_touch_and_temp_paths() {
         )
         .unwrap();
     assert_eq!(v, Value::Result(Ok(Box::new(Value::Bool(true)))));
-    let v = e.run(r#"return which("definitely-not-a-real-program-xyz123");"#).unwrap();
+    let v = e
+        .run(r#"return which("definitely-not-a-real-program-xyz123");"#)
+        .unwrap();
     assert_eq!(v, Value::Option(None));
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -360,7 +436,11 @@ return go();
         let _ = stdin.write_all(b"typed-line\n");
     }
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(String::from_utf8_lossy(&output.stderr).contains("warn-line"));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("file: from-cli"), "{stdout}");
@@ -376,7 +456,11 @@ fn cli_dump_hosts_prints_io_declarations() {
         .arg("dump-hosts")
         .output()
         .unwrap();
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let text = String::from_utf8_lossy(&output.stdout);
     let v = Value::from_json(&text).unwrap();
     let Value::Vec(items) = v else {
@@ -397,10 +481,12 @@ fn cli_dump_hosts_prints_io_declarations() {
         Some("result<str, str>")
     );
     assert!(find("exit").get("ret").and_then(Value::as_str) == Some("void"));
-    assert!(find("write_file")
-        .get("params")
-        .and_then(Value::as_array)
-        .is_some_and(|p| p.len() == 2));
+    assert!(
+        find("write_file")
+            .get("params")
+            .and_then(Value::as_array)
+            .is_some_and(|p| p.len() == 2)
+    );
 }
 
 #[test]
@@ -441,7 +527,10 @@ fn cli_shebang_limit_flag_applies_without_cli_options() {
         String::from_utf8_lossy(&out.stdout)
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("step"), "stderr should name the step limit: {stderr}");
+    assert!(
+        stderr.contains("step"),
+        "stderr should name the step limit: {stderr}"
+    );
 
     let plain = root.join("plain.ntek");
     std::fs::write(&plain, body).unwrap();
@@ -449,7 +538,11 @@ fn cli_shebang_limit_flag_applies_without_cli_options() {
         .args(["run", plain.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(String::from_utf8_lossy(&out.stdout).contains("done"));
 
     let _ = std::fs::remove_dir_all(&root);
@@ -610,9 +703,18 @@ fn iso_date_helpers() {
     };
 
     assert_eq!(run_str("return format_iso(0);"), "1970-01-01T00:00:00.000Z");
-    assert_eq!(run_opt("return parse_iso(\"2026-01-01T00:00:00Z\");"), Some(1767225600000));
-    assert_eq!(run_opt("return parse_iso(\"1970-01-01T01:00:00+01:00\");"), Some(0));
-    assert_eq!(run_opt("return parse_iso(\"2024-02-29T12:00:00.5Z\");"), Some(1709208000500));
+    assert_eq!(
+        run_opt("return parse_iso(\"2026-01-01T00:00:00Z\");"),
+        Some(1767225600000)
+    );
+    assert_eq!(
+        run_opt("return parse_iso(\"1970-01-01T01:00:00+01:00\");"),
+        Some(0)
+    );
+    assert_eq!(
+        run_opt("return parse_iso(\"2024-02-29T12:00:00.5Z\");"),
+        Some(1709208000500)
+    );
     assert_eq!(run_opt("return parse_iso(\"2023-02-29T00:00:00Z\");"), None);
     assert_eq!(run_opt("return parse_iso(\"garbage\");"), None);
     assert_eq!(
@@ -626,4 +728,3 @@ fn iso_date_helpers() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
-

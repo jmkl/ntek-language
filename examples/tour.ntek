@@ -1,0 +1,200 @@
+// The ntek language tour: every language feature in one runnable file.
+//
+//   ntek run examples/tour.ntek
+//
+// Sections are numbered [1]..[15]. Things that need a host program
+// (imports of other files, the Rust embedding API) are in the other
+// examples: examples/modules/, examples/embed.rs, examples/callbacks.rs,
+// examples/ntek_fn.rs.
+
+/// Doc comments show up on hover in the editor.
+/// Functions may have default arguments...
+fn area(w: int, h: int = 1): int {
+    return w * h; // ...and explicit returns
+}
+
+/// ...or rely on the implicit return: the body's last expression.
+fn classify(n: int): str {
+    match n {
+        // `match` as the value of the function
+        0 => "zero",
+        1 | 2 => "small", // alternatives
+        _ => "big",       // wildcard: a match must be exhaustive
+    }
+}
+
+fn divmod(a: int, b: int): tuple<int, int> {
+    return (a / b, a % b);
+}
+
+fn describe(v: option<int>): str {
+    if let some(n) = v {
+        return format("some {}", n);
+    }
+    return "none";
+}
+
+fn risky(n: int): result<int, str> {
+    let x: int = (try (10 / n))?; // `try` catches the raised error, `?` propagates it
+    return ok(x);
+}
+
+// ---- methods: a function prefixed with its type ---------------------------
+json Point = { x: int, y: int };
+
+fn Point::norm(p: Point): float {
+    return sqrt(p.x * p.x + p.y * p.y);
+}
+
+fn int::twice(n: int): int {
+    return n * 2;
+}
+
+fn vec::sum(v: json): int {
+    return fold(v, 0, |acc, x| acc + x.as_int().unwrap_or(0));
+}
+
+enum Color { Red, Green, Blue }
+
+// ---- persistent engine state ----------------------------------------------
+@global COUNT: int = 0;
+
+fn bump(): int {
+    COUNT += 1;
+    return COUNT;
+}
+
+fn main() {
+    // [1] values, inference, const, shadowing
+    let n = 40 + 2;         // int, inferred
+    const GREETING = "hi";  // const: immutable
+    let n = format("{}", n); // same-scope shadowing, now a str
+    print("[1] {} {}", GREETING, n);
+
+    // [2] operators and control: + - * / %, == != < > <= >=, && || !, ternary
+    let big = n.len() > 1 && n != "" ? "long" : "short";
+    print("[2] {} {}", big, !false);
+
+    // [3] numbers and conversions (int -> float is implicit)
+    let ratio: float = 1; // int accepted as float
+    print("[3] {} {}", ratio / 4.0, int(2.9));
+    print("[3] {} {} {}", abs(-3), max(2, 7), round(2.5));
+
+    // [4] strings: concat, methods, escapes, templates, patterns
+    let s = "  Ntek  ";
+    print("[4] [{}] {} {}", s.trim(), s.len(), "abc".to_upper());
+    print("[4] {}", "a,b,c".split(","));
+    print("[4] {}", "2026-12-16".captures("(%d+)-(%d+)-(%d+)"));
+    print("[4] {}", "x\ty\u001B".len());
+    let who = "world";
+    let msg = `hello ${who}!`;
+    print("[4] {}", msg);
+
+    // [5] vectors: indexing, methods, higher-order helpers
+    let v: vec<int> = [3, 1, 2];
+    v.push(4);
+    v.sort();
+    print("[5] {} {} {}", v, v[0], v.len());
+    print("[5] {} {}", v.map(|x| x * 2), v.filter(|x| x % 2 == 0));
+    print("[5] {} {}", v.fold(0, |acc, x| acc + x), v.sort_by(|x| -x));
+    print("[5] {} {}", v.contains(2), v.index_of(4));
+
+    // [6] tuples
+    let (q, r) = divmod(17, 5);
+    let t = (1, "two", 3.0);
+    print("[6] {} {} {} {}", q, r, t.0, t[1]);
+
+    // [7] objects: schemas, fields, struct update, dynamic json
+    let p: Point = { x: 3, y: 4 };
+    let moved: Point = { x: 10, ..p }; // struct update
+    print("[7] {} {} {}", p, moved, p.norm());
+    let d: json = { name: "Ann", tags: ["a", 1] };
+    d.nick = "A";
+    print("[7] {} {} {}", d.get("name"), d.has("nick"), d["tags"][0]);
+    match deserialize<Point>("{\"x\":1,\"y\":2}") {
+        ok(pt) => print("[7] decoded {}", pt),
+        err(e) => print("[7] decode failed: {}", e),
+    }
+
+    // [8] enums and match
+    let c = Color::Green;
+    print("[8] {} {}", c, serialize(c));
+    let word: str = match c {
+        Color::Red => "r",
+        Color::Green | Color::Blue => "gb",
+    };
+    print("[8] {}", word);
+    match 7 {
+        0 => { print("[8] zero"); }
+        1 | 2 => { print("[8] small"); }
+        other => { print("[8] other {}", other); } // binds
+    }
+
+    // [9] loops
+    let total = 0;
+    for i in 0..=3 { // inclusive range (0..3 is exclusive)
+        if i == 2 { continue; }
+        total += i;
+    }
+    print("[9] {}", total);
+    let names: vec<str> = [];
+    for i, x in ["a", "b"] { // index + item
+        names.push(format("{}{}", i, x));
+    }
+    let keys: vec<str> = [];
+    for k, _v in { a: 1, b: 2 } { // object key + value
+        keys.push(k);
+    }
+    print("[9] {} {}", names, keys);
+    let countdown = 3;
+    while countdown > 0 {
+        countdown -= 1;
+        if countdown == 1 { break; }
+    }
+    print("[9] while {}", countdown);
+
+    // [10] option / result / ? / try / unwrap_or
+    let maybe: option<int> = "42".to_int();
+    print("[10] {} {}", describe(maybe), describe("x".to_int()));
+    print("[10] {} {}", risky(0), risky(2));
+    print("[10] {}", [1].get(5).unwrap_or(-1));
+    if let ok(v) = risky(5) {
+        print("[10] ok {}", v);
+    } else {
+        print("[10] failed");
+    }
+    if let err(e) = risky(0) {
+        print("[10] err {}", e);
+    }
+
+    // [11] functions: defaults, named arguments, primitives' methods
+    print("[11] {} {}", area(2), area(h: 3, w: 2));
+    print("[11] {}", 21.twice());
+    print("[11] {}", classify(2));
+    print("[11] {}", [1, 2, 3].sum());
+
+    // [12] closures capture a snapshot
+    let start = 1;
+    let add_start = |x: int| x + start;
+    let start = 100;
+    print("[12] {} {}", add_start(1), start);
+
+    // [13] defer: capture a call as data (the host runs it)
+    let pending = defer print("never runs by itself");
+    print("[13] {}", typeof(pending));
+
+    // [14] threads and @global (tasks capture copies; @global writes
+    // are flushed at join, so two concurrent writers would race)
+    let t = spawn(|| bump());
+    print("[14] {} {}", t.join().unwrap_or(0), COUNT);
+    sleep_ms(1);
+
+    // [15] encoding, random, math
+    print("[15] {} {}", base64_encode("hi"), hex_encode("hi"));
+    print("[15] {} {}", utf8_bytes("h"), utf8_from_bytes([104]));
+    let roll = rand_range(1, 7);
+    print("[15] dice in range: {}", roll >= 1 && roll <= 6);
+    print("[15] {} {}", sin(0.0), atan2(1.0, 1.0));
+}
+
+main();

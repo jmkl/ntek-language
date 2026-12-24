@@ -1,0 +1,119 @@
+// Build the ntek release package: bump the version, cargo build --release, zip the binaries.
+//
+//   ntek run build-setup.ntek            bump the patch version, build and package
+//   ntek run build-setup.ntek nobump     build and package the current version
+//   ntek run build-setup.ntek get        only print the current version
+//   ntek run build-setup.ntek b 1.2.3    set an explicit version, build and package
+//   ntek run build-setup.ntek dry        bump the version but do not build
+//
+// The version is the [package] version of Cargo.toml; the output is dist\ntek-<version>.zip.
+
+import log;
+
+const MANIFEST = "Cargo.toml";
+const OUT_DIR = "dist";
+
+fn version_pattern(): str {
+  return "version%s*=%s*\"[^\"]+\"";
+}
+
+fn current_version(): option<str> {
+  let text = read_file(MANIFEST).unwrap_or("");
+  let line = text.captures(version_pattern()).first()?;
+  let raw = line.match_pat("\"[^\"]+\"").unwrap_or("\"\"");
+  return raw.replace("\"", "").trim();
+}
+
+fn bump(version: str): str {
+  let parts = version.split(".");
+  let major = parts.get(0).unwrap_or("0");
+  let minor = parts.get(1).unwrap_or("0");
+  let patch = parts.get(2).unwrap_or("0").to_int().unwrap_or(0);
+  return fmt("{}.{}.{}", major, minor, patch + 1);
+}
+
+fn write_version(version: str): result<bool, str> {
+  let text = read_file(MANIFEST)?;
+  let start = match text.find_pat(version_pattern()) {
+    some(i) => i,
+    none => { return err("cannot find the version in Cargo.toml"); }
+  };
+  let matched = text.match_pat(version_pattern()).unwrap_or("");
+  let line = fmt("version = \"{}\"", version);
+  let updated = text.slice(0, start) + line + text.slice(start + matched.len(), text.len());
+  write_file(MANIFEST, updated)?;
+  return ok(true);
+}
+
+fn build(version: str) {
+  match exec(["cargo", "build", "--release"]) {
+    ok(_) => {}
+    err(e) => {
+      log::error("cargo build", e);
+      exit(1);
+    }
+  }
+
+  match make_dir(OUT_DIR) {
+    ok(_) => {}
+    err(e) => {
+      log::error(OUT_DIR, e);
+      exit(1);
+    }
+  }
+
+  let binaries = ["ntek.exe", "ntek-lsp.exe"];
+  let found: vec<str> = [];
+  for name in binaries {
+    if file_exists(fmt("target\\release\\{}", name)) {
+      found.push(name);
+    }
+  }
+  if found.is_empty() {
+    log::error("package", "no release binaries in target\\release");
+    exit(1);
+  }
+
+  let zip = fmt("{}\\ntek-{}.zip", OUT_DIR, version);
+  let tar: vec<str> = ["tar", "-a", "-c", "-f", zip, "-C", "target\\release"];
+  for name in found {
+    tar.push(name);
+  }
+  match exec(tar) {
+    ok(_) => print("\x1b[32m{}\x1b[0m", zip),
+    err(e) => {
+      log::error("package", e);
+      exit(1);
+    }
+  }
+}
+
+let argv = args();
+let action = argv.get(0).unwrap_or("");
+let current = current_version().unwrap_or("0.0.0");
+
+if action == "get" {
+  print("{}", current);
+} else {
+  let explicit = argv.get(1).unwrap_or("");
+  let version = if action == "b" && !explicit.is_empty() {
+    explicit
+  } else if action == "nobump" {
+    current
+  } else {
+    bump(current)
+  };
+
+  if action != "nobump" {
+    match write_version(version) {
+      ok(_) => log::info("version", version),
+      err(e) => {
+        log::error("version", e);
+        exit(1);
+      }
+    }
+  }
+  if action != "dry" {
+    build(version);
+  }
+}
