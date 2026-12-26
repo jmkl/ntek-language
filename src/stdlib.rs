@@ -135,13 +135,12 @@ fn parse_pattern(pattern: &str) -> std::result::Result<(Vec<PatAtom>, usize), St
                             | PatToken::Set { .. }
                     )
         );
-        if quantifiable {
-            atoms.last_mut().unwrap().quant = q;
-        } else {
-            atoms.push(PatAtom {
+        match atoms.last_mut() {
+            Some(atom) if quantifiable => atom.quant = q,
+            _ => atoms.push(PatAtom {
                 token: PatToken::Char(literal),
                 quant: Quant::One,
-            });
+            }),
         }
     }
     let mut i = 0;
@@ -282,6 +281,11 @@ fn parse_pattern(pattern: &str) -> std::result::Result<(Vec<PatAtom>, usize), St
     if !open.is_empty() {
         return Err("unclosed capture in pattern".to_string());
     }
+    // The matcher recurses once per atom and copies the captures when it
+    // backtracks, so both must be small.
+    if atoms.len() > MAX_PATTERN_ATOMS || ncaps > MAX_PATTERN_CAPTURES {
+        return Err("pattern is too complex".to_string());
+    }
     Ok((atoms, ncaps))
 }
 
@@ -323,6 +327,19 @@ fn token_matches(token: &PatToken, c: char) -> bool {
         }
         _ => false,
     }
+}
+
+const MAX_PATTERN_ATOMS: usize = 256;
+const MAX_PATTERN_CAPTURES: usize = 32;
+
+thread_local! {
+    /// Matcher steps not yet charged to the interpreter's step budget.
+    static WORK: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Take the pending builtin work of this thread.
+pub(crate) fn take_work() -> u64 {
+    WORK.with(|w| w.replace(0))
 }
 
 struct PatMatcher<'a> {
@@ -408,12 +425,10 @@ impl<'a> PatMatcher<'a> {
                     return Ok(None);
                 }
                 let max_try = max.min(run);
-                let order: Vec<usize> = if greedy {
-                    (min..=max_try).rev().collect()
-                } else {
-                    (min..=max_try).collect()
-                };
-                for k in order {
+                // Iterate lazily: collecting the candidates cost O(input) memory
+                // per recursion level. `run >= min`, so `max_try >= min`.
+                for i in 0..=(max_try - min) {
+                    let k = if greedy { max_try - i } else { min + i };
                     let saved = caps.clone();
                     if let Some(end) = self.seq(ti + 1, pos + k, caps)? {
                         return Ok(Some(end));
@@ -439,18 +454,24 @@ fn pattern_find(
         steps: 0,
         max_steps,
     };
-    let starts: Vec<usize> = if anchored {
-        vec![0]
-    } else {
-        (0..=chars.len()).collect()
-    };
-    for start in starts {
+    let last = if anchored { 0 } else { chars.len() };
+    let mut found = Ok(None);
+    for start in 0..=last {
         let mut caps = vec![None; ncaps];
-        if let Some(end) = matcher.seq(0, start, &mut caps)? {
-            return Ok(Some((start, end, caps)));
+        match matcher.seq(0, start, &mut caps) {
+            Ok(Some(end)) => {
+                found = Ok(Some((start, end, caps)));
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                found = Err(e);
+                break;
+            }
         }
     }
-    Ok(None)
+    WORK.with(|w| w.set(w.get().saturating_add(matcher.steps as u64)));
+    found
 }
 
 fn pattern_match(
@@ -488,7 +509,7 @@ fn float_to_int(x: f64, span: Span) -> Result<Value> {
 //
 // A tiny xorshift64* generator with thread-local state (the engine is
 // shared across threads; each thread gets its own stream). Seeded once
-// from the system clock and process id. Deliberately NOT cryptographic
+// from std's OS-seeded hasher keys. Deliberately NOT cryptographic
 // and NOT reproducible across runs — enough for games, shuffling, and
 // jitter in scripts, which is all a scripting language needs.
 
@@ -497,11 +518,12 @@ thread_local! {
 }
 
 fn rng_seed() -> u64 {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_nanos() as u64) ^ ((d.as_nanos() >> 64) as u64))
-        .unwrap_or(0);
-    let seed = nanos ^ (std::process::id() as u64).wrapping_mul(0x2545_F491_4F6C_DD1D);
+    use std::hash::{BuildHasher, Hasher};
+    // OS-seeded keys from std: no clock or process id that a script could
+    // recover from the random stream.
+    let seed = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
     if seed == 0 {
         0x9E37_79B9_7F4A_7C15
     } else {
@@ -1125,9 +1147,9 @@ fn sort_values(items: &mut [Value], span: Span) -> Result<()> {
         .iter()
         .all(|v| matches!(v, Value::Int(_) | Value::Float(_)))
     {
-        do_sort!(|a: &Value, b: &Value| as_f64(a)
-            .partial_cmp(&as_f64(b))
-            .unwrap_or(Ordering::Equal));
+        // `total_cmp`: NaN with `partial_cmp` is not a total order, and the
+        // std sorts may panic on that.
+        do_sort!(|a: &Value, b: &Value| as_f64(a).total_cmp(&as_f64(b)));
     } else if items.iter().all(|v| matches!(v, Value::Str(_))) {
         do_sort!(|a: &Value, b: &Value| match (a, b) {
             (Value::Str(x), Value::Str(y)) => x.cmp(y),

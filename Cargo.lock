@@ -282,7 +282,7 @@ checksum = "610a5acd306ec67f907abe5567859a3c693fb9886eb1f012ab8f2a47bef3db51"
 
 [[package]]
 name = "ntek"
-version = "0.0.11"
+version = "0.0.12"
 dependencies = [
  "crossterm",
  "mimalloc",

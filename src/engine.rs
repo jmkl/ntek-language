@@ -30,6 +30,8 @@ pub struct Script {
 pub struct ScriptInner {
     pub(crate) program: Program,
     pub(crate) info: TypeInfo,
+    /// Script functions by canonical key, built once per compile.
+    pub(crate) fns: Arc<check::FastMap<String, Arc<crate::ast::FnDecl>>>,
 }
 
 impl std::ops::Deref for Script {
@@ -42,8 +44,23 @@ impl std::ops::Deref for Script {
 
 impl Script {
     pub(crate) fn new(program: Program, info: TypeInfo) -> Self {
+        let mut inner = ScriptInner {
+            program,
+            info,
+            fns: Arc::default(),
+        };
+        let mut fns = check::FastMap::default();
+        for stmt in &inner.program.items {
+            if let StmtKind::Fn(f) = &stmt.kind {
+                fns.insert(
+                    crate::interp::own_key(&inner, stmt.span.file, &f.name.name),
+                    Arc::new(f.clone()),
+                );
+            }
+        }
+        inner.fns = Arc::new(fns);
         Self {
-            inner: Arc::new(ScriptInner { program, info }),
+            inner: Arc::new(inner),
         }
     }
 
@@ -958,14 +975,17 @@ pub struct GlobalsHandle(GlobalStore);
 impl GlobalsHandle {
     /// Drop every stored `@global` value.
     pub fn clear(&self) {
-        self.0.lock().expect("globals lock poisoned").clear();
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     /// Drop one stored `@global` value; returns whether one was present.
     pub fn remove(&self, name: &str) -> bool {
         self.0
             .lock()
-            .expect("globals lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(name)
             .is_some()
     }

@@ -89,6 +89,36 @@ type Binding = (String, Value, bool);
 /// interpreter's global scope at run start, written back at the end.
 pub(crate) type GlobalStore = Arc<Mutex<HashMap<String, (Value, Type)>>>;
 
+/// Lock the `@global` store. Critical sections are single map operations, so
+/// the map stays consistent after a panic and poisoning can be ignored.
+/// Never hold the guard while evaluating script or calling host code.
+fn lock_globals(
+    store: &GlobalStore,
+) -> std::sync::MutexGuard<'_, HashMap<String, (Value, Type)>> {
+    store
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Steps an interpreter reserves from the shared budget at a time.
+const STEP_SLICE: u64 = 1024;
+
+/// Completes a task and frees its thread slot, even if the worker panics.
+struct TaskGuard {
+    task: Arc<TaskInner>,
+    ctx: Arc<RunCtx>,
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        // No-op after a normal completion: the first result wins.
+        self.task.complete(Err("task panicked".to_string()));
+        self.ctx
+            .active_threads
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// State shared by a run and every thread it spawns: the step and
 /// output budgets, the wall-clock start, cancellation, the
 /// `@global` store, and the owned script/host/print handles a
@@ -96,6 +126,10 @@ pub(crate) type GlobalStore = Arc<Mutex<HashMap<String, (Value, Type)>>>;
 pub struct RunCtx {
     steps: std::sync::atomic::AtomicU64,
     output_bytes: std::sync::atomic::AtomicUsize,
+    allocated: std::sync::atomic::AtomicUsize,
+    /// Message of the first exceeded limit. Once set, `try` can no longer
+    /// swallow errors and every task stops at its next check.
+    tripped: std::sync::OnceLock<String>,
     started: Instant,
     abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
     globals: Option<GlobalStore>,
@@ -114,15 +148,15 @@ pub struct Interpreter<'a> {
     write: Arc<dyn Fn(&str) + Send + Sync>,
     script_arc: Arc<ScriptInner>,
     /// Script functions by canonical module-qualified key.
-    fns: crate::check::FastMap<String, std::rc::Rc<FnDecl>>,
+    fns: Arc<crate::check::FastMap<String, Arc<FnDecl>>>,
     env: Env,
     depth: usize,
     /// Return types of enclosing user-function calls (for `?`).
     fn_rets: Vec<Type>,
     limits: Limits,
-    /// Steps counted locally since the last flush into `ctx.steps`
+    /// Steps left in the slice reserved from `ctx.steps`
     /// (see [`Interpreter::tick`]).
-    steps: u64,
+    slice: u64,
     ctx: Arc<RunCtx>,
     /// Tasks spawned by this interpreter, joined implicitly when
     /// the run (or the owning task) finishes.
@@ -131,7 +165,7 @@ pub struct Interpreter<'a> {
 
 /// Canonical key of a declaration named `name` in file `file`
 /// (bare for the root script).
-fn own_key(script: &ScriptInner, file: u16, name: &str) -> String {
+pub(crate) fn own_key(script: &ScriptInner, file: u16, name: &str) -> String {
     match script.program.modules.get(file as usize) {
         Some(m) if !m.prefix.is_empty() => format!("{}::{name}", m.prefix),
         _ => name.to_string(),
@@ -146,21 +180,15 @@ impl<'a> Interpreter<'a> {
         script: Arc<ScriptInner>,
         limits: Limits,
     ) -> Self {
-        let mut fns = crate::check::FastMap::default();
-        for stmt in &script.program.items {
-            if let StmtKind::Fn(f) = &stmt.kind {
-                fns.insert(
-                    own_key(&script, stmt.span.file, &f.name.name),
-                    std::rc::Rc::new(f.clone()),
-                );
-            }
-        }
+        let fns = Arc::clone(&script.fns);
         // Owned handles for spawned worker threads (built here so
         // `with_abort`/`with_globals` can swap fields before any
         // thread clones the context).
         let ctx = Arc::new(RunCtx {
             steps: std::sync::atomic::AtomicU64::new(0),
             output_bytes: std::sync::atomic::AtomicUsize::new(0),
+            allocated: std::sync::atomic::AtomicUsize::new(0),
+            tripped: std::sync::OnceLock::new(),
             started: Instant::now(),
             abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             globals: None,
@@ -181,7 +209,7 @@ impl<'a> Interpreter<'a> {
             depth: 0,
             fn_rets: Vec::new(),
             limits,
-            steps: 0,
+            slice: 0,
             ctx,
             tasks: Vec::new(),
         }
@@ -318,7 +346,7 @@ impl<'a> Interpreter<'a> {
         };
         for (name, span, init, expected) in self.global_decls() {
             let stored = {
-                let map = store.lock().expect("globals lock poisoned");
+                let map = lock_globals(&store);
                 map.get(&name).cloned()
             };
             let value = match stored {
@@ -353,9 +381,7 @@ impl<'a> Interpreter<'a> {
                         Err(EvalError::EarlyReturn(v)) => v,
                     };
                     let ty = expected.clone().unwrap_or_else(|| value.type_of());
-                    store
-                        .lock()
-                        .expect("globals lock poisoned")
+                    lock_globals(&store)
                         .insert(name.clone(), (value.clone(), ty));
                     value
                 }
@@ -390,12 +416,12 @@ impl<'a> Interpreter<'a> {
                     (p.name.name.clone(), ty)
                 })
                 .collect();
-            let value = Value::Js(JsValue {
+            let value = Value::Js(Box::new(JsValue {
                 name: decl.name.name.clone(),
                 params,
                 body: decl.body.clone(),
                 args: None,
-            });
+            }));
             let key = own_key(self.script(), decl_span.file, &decl.name.name);
             self.env.declare_global(&key, value, false);
         }
@@ -444,12 +470,12 @@ impl<'a> Interpreter<'a> {
             bound.push(v);
         }
         JsValue::render_args(&bound).map_err(|msg| Error::runtime(msg, Some(span)))?;
-        Ok(Value::Js(JsValue {
+        Ok(Value::Js(Box::new(JsValue {
             name: def.name.clone(),
             params: def.params.clone(),
             body: def.body.clone(),
             args: Some(bound),
-        }))
+        })))
     }
 
     /// Write current `@global` values back to the engine store. Runs on
@@ -460,13 +486,16 @@ impl<'a> Interpreter<'a> {
         let Some(store) = &globals else {
             return;
         };
-        let mut map = store.lock().expect("globals lock poisoned");
-        for (name, _, _, expected) in self.global_decls() {
-            if let Some(value) = self.env.get(&name) {
+        let updates: Vec<(String, (Value, Type))> = self
+            .global_decls()
+            .into_iter()
+            .filter_map(|(name, _, _, expected)| {
+                let value = self.env.get(&name)?.clone();
                 let ty = expected.unwrap_or_else(|| value.type_of());
-                map.insert(name, (value.clone(), ty));
-            }
-        }
+                Some((name, (value, ty)))
+            })
+            .collect();
+        lock_globals(store).extend(updates);
     }
 
     // ---- limits -------------------------------------------------------------------
@@ -481,7 +510,7 @@ impl<'a> Interpreter<'a> {
         };
         for (name, _, _, _) in self.global_decls() {
             let stored = {
-                let map = store.lock().expect("globals lock poisoned");
+                let map = lock_globals(&store);
                 map.get(&name).cloned()
             };
             if let Some((value, _)) = stored {
@@ -496,50 +525,115 @@ impl<'a> Interpreter<'a> {
 
     /// Count one unit of work; fails when the step or time budget is spent.
     ///
-    /// The count is kept locally and flushed into the shared budget once
-    /// per 1024 steps, so the per-node cost is an increment instead of an
-    /// atomic read-modify-write. Limits may therefore be noticed up to
-    /// 1023 steps late (per thread) — fine for a safety budget.
+    /// Steps are reserved from the shared budget in slices, so the per-node
+    /// cost is a decrement and `max_steps` is exact across all tasks.
+    #[inline]
     fn tick(&mut self, span: Span) -> Result<()> {
-        self.steps += 1;
-        if self.steps % 1024 != 0 {
-            return if self.steps == 1 {
-                self.check_sample(span, self.steps)
-            } else {
-                Ok(())
-            };
+        if self.slice > 0 {
+            self.slice -= 1;
+            return Ok(());
         }
-        let total = self
-            .ctx
-            .steps
-            .fetch_add(1024, std::sync::atomic::Ordering::Relaxed)
-            + 1024;
-        self.check_sample(span, total)
+        self.refill(span)
     }
 
-    /// The limit/abort/time checks, run on each 1024-step sample (and on
-    /// the first tick, so even tiny scripts observe a sticky abort flag).
-    fn check_sample(&self, span: Span, total: u64) -> Result<()> {
+    fn refill(&mut self, span: Span) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.check_interrupts(span)?;
+        let mut granted = STEP_SLICE;
         if let Some(max) = self.limits.max_steps {
-            if total > max {
-                return Err(Error::runtime(
-                    format!("step limit exceeded ({max} steps)"),
-                    Some(span),
-                ));
+            let reserved = self.ctx.steps.fetch_update(Relaxed, Relaxed, |used| {
+                (used < max).then(|| used + STEP_SLICE.min(max - used))
+            });
+            match reserved {
+                Ok(used) => granted = STEP_SLICE.min(max - used),
+                Err(_) => {
+                    return Err(self.trip(format!("step limit exceeded ({max} steps)"), span));
+                }
             }
         }
+        self.slice = granted - 1;
+        Ok(())
+    }
+
+    /// Charge `units` steps at once (work done inside a builtin).
+    fn consume(&mut self, mut units: u64, span: Span) -> Result<()> {
+        while units > self.slice {
+            units -= self.slice;
+            self.slice = 0;
+            self.tick(span)?;
+            units -= 1;
+        }
+        self.slice -= units;
+        Ok(())
+    }
+
+    /// Charge the work a builtin method did (pattern matching).
+    fn drain_work(&mut self, span: Span) -> Result<()> {
+        match stdlib::take_work() {
+            0 => Ok(()),
+            work => self.consume(work / 64 + 1, span),
+        }
+    }
+
+    /// Record a fatal limit, which `try` must not swallow.
+    fn trip(&self, message: String, span: Span) -> Error {
+        let _ = self.ctx.tripped.set(message.clone());
+        Error::runtime(message, Some(span))
+    }
+
+    /// Exceeded limits, host abort and the wall-clock limit.
+    fn check_interrupts(&self, span: Span) -> Result<()> {
+        if let Some(first) = self.ctx.tripped.get() {
+            return Err(Error::runtime(first.clone(), Some(span)));
+        }
         if self.ctx.abort.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(Error::runtime("cancelled by host", Some(span)));
+            return Err(self.trip("cancelled by host".to_string(), span));
         }
         if let Some(limit) = self.limits.max_duration {
             if self.ctx.started.elapsed() > limit {
-                return Err(Error::runtime(
-                    format!("time limit exceeded ({} ms)", limit.as_millis()),
-                    Some(span),
-                ));
+                let message = format!("time limit exceeded ({} ms)", limit.as_millis());
+                return Err(self.trip(message, span));
             }
         }
         Ok(())
+    }
+
+    /// Charge bytes against the cumulative allocation budget.
+    fn charge(&mut self, bytes: usize, span: Span) -> Result<()> {
+        let max = self.limits.max_alloc_bytes;
+        if bytes == 0 || max == usize::MAX {
+            return Ok(());
+        }
+        let before = self
+            .ctx
+            .allocated
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        if before.saturating_add(bytes) > max {
+            let message = format!("allocation limit exceeded ({max} bytes)");
+            return Err(self.trip(message, span));
+        }
+        Ok(())
+    }
+
+    fn charge_captured(&mut self, captured: &[(String, Value, bool)], span: Span) -> Result<()> {
+        let bytes = captured.iter().fold(0usize, |n, (name, v, _)| {
+            n.saturating_add(name.len())
+                .saturating_add(v.heap_bytes())
+        });
+        self.charge(bytes, span)
+    }
+
+    fn await_task(
+        &self,
+        task: &TaskInner,
+        span: Span,
+    ) -> Result<std::result::Result<Value, String>> {
+        loop {
+            if let Some(result) = task.wait_for(std::time::Duration::from_millis(10)) {
+                return Ok(result);
+            }
+            self.check_interrupts(span)?;
+        }
     }
 
     fn check_str_len(&self, len: usize, span: Span) -> Result<()> {
@@ -820,7 +914,9 @@ impl<'a> Interpreter<'a> {
             | StmtKind::Js(_) => Ok(Flow::Normal),
             StmtKind::Match { scrutinee, arms } => self.exec_match(scrutinee, arms, stmt.span),
             StmtKind::Expr(e) => {
-                self.eval_expr(e)?;
+                if !self.append_in_place(e)? {
+                    self.eval_expr(e)?;
+                }
                 Ok(Flow::Normal)
             }
             // The block's last expression, without `;`: yields a value
@@ -927,6 +1023,49 @@ impl<'a> Interpreter<'a> {
                 Ok(Flow::Normal)
             }
         }
+    }
+
+    /// `s += text;` as a statement: append to the string where it lives
+    /// instead of copying it twice (which made building a string O(n^2)).
+    /// Returns `false`, having evaluated nothing, for any other statement.
+    fn append_in_place(&mut self, e: &Expr) -> std::result::Result<bool, EvalError> {
+        let ExprKind::Assign {
+            op: AssignOp::Add,
+            target,
+            value,
+        } = &e.kind
+        else {
+            return Ok(false);
+        };
+        let ExprKind::Ident(name) = &target.kind else {
+            return Ok(false);
+        };
+        if !matches!(self.env_get(name, target.span), Some(Value::Str(_))) {
+            return Ok(false);
+        }
+        self.tick(e.span)?;
+        let rhs = self.eval_expr(value)?;
+        if let Value::Str(tail) = &rhs {
+            self.charge(tail.len(), e.span)?;
+        }
+        let max = self.limits.max_string_len;
+        match (self.place_mut(target, false)?, rhs) {
+            (Value::Str(s), Value::Str(tail)) => {
+                if s.len().saturating_add(tail.len()) > max {
+                    return Err(Error::runtime(
+                        format!("string is longer than {max} bytes"),
+                        Some(e.span),
+                    )
+                    .into());
+                }
+                s.push_str(&tail);
+            }
+            (slot, rhs) => {
+                let new = binary_op(BinaryOp::Add, slot.clone(), rhs, e.span)?;
+                *slot = new;
+            }
+        }
+        Ok(true)
     }
 
     fn exec_block(&mut self, block: &Block) -> std::result::Result<Flow, EvalError> {
@@ -1060,7 +1199,40 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Evaluate one node, charging what it allocated to the budget.
     fn eval_inner(&mut self, e: &Expr) -> std::result::Result<Value, EvalError> {
+        let value = self.eval_node(e)?;
+        // Fast path: scalars own no heap memory and nest nothing.
+        if matches!(
+            value,
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Void
+        ) {
+            return Ok(value);
+        }
+        match &e.kind {
+            ExprKind::Ternary { .. }
+            | ExprKind::Match { .. }
+            | ExprKind::If(_)
+            | ExprKind::NamedArg { .. }
+            | ExprKind::Question(_) => {}
+            kind => {
+                self.charge(value.heap_bytes(), e.span)?;
+                let wraps = matches!(
+                    kind,
+                    ExprKind::Construct { .. }
+                        | ExprKind::Try(_)
+                        | ExprKind::Defer { .. }
+                        | ExprKind::Decode { .. }
+                );
+                if wraps && is_container(&value) {
+                    self.check_depth(&value, e.span)?;
+                }
+            }
+        }
+        Ok(value)
+    }
+
+    fn eval_node(&mut self, e: &Expr) -> std::result::Result<Value, EvalError> {
         self.tick(e.span)?;
         match &e.kind {
             ExprKind::Int(n) => Ok(Value::Int(*n)),
@@ -1350,10 +1522,11 @@ impl<'a> Interpreter<'a> {
             }
             ExprKind::Try(inner) => match self.eval_expr(inner) {
                 Ok(v) => Ok(Value::Result(Ok(Box::new(v)))),
-                Err(EvalError::Runtime(e)) => {
+                // Exceeded limits stay fatal: see `RunCtx::tripped`.
+                Err(EvalError::Runtime(e)) if self.ctx.tripped.get().is_none() => {
                     Ok(Value::Result(Err(Box::new(Value::Str(e.message.into())))))
                 }
-                Err(early) => Err(early),
+                Err(other) => Err(other),
             },
             ExprKind::Lambda { params, body } => {
                 let sig = self
@@ -1375,6 +1548,23 @@ impl<'a> Interpreter<'a> {
                     )));
                 };
                 let captured = self.env.snapshot();
+                self.charge_captured(&captured, e.span)?;
+                let depth = 1 + captured
+                    .iter()
+                    .map(|(_, v, _)| v.capture_depth())
+                    .max()
+                    .unwrap_or(0);
+                if depth > self.limits.max_closure_depth {
+                    return Err(Error::runtime(
+                        format!(
+                            "closure captures are nested more than {} levels deep",
+                            self.limits.max_closure_depth
+                        ),
+                        Some(e.span),
+                    )
+                    .into());
+                }
+                let has_task = captured.iter().any(|(_, v, _)| v.holds_task());
                 Ok(Value::Function(Arc::new(Closure {
                     params: params
                         .iter()
@@ -1384,6 +1574,8 @@ impl<'a> Interpreter<'a> {
                     ret: *ret,
                     body: body.clone(),
                     captured,
+                    depth,
+                    has_task,
                 })))
             }
             ExprKind::Question(inner) => {
@@ -1626,13 +1818,13 @@ impl<'a> Interpreter<'a> {
     fn call_aligned(
         &mut self,
         e: &Expr,
-        decl: std::rc::Rc<FnDecl>,
+        decl: Arc<FnDecl>,
         values: Vec<Value>,
     ) -> std::result::Result<Value, EvalError> {
         let aligned = match self.script().info.call_orders.get(&expr_key(e)) {
             Some(order) => order
                 .iter()
-                .map(|slot| slot.map(|ai| values[ai].clone()))
+                .map(|slot| slot.and_then(|ai| values.get(ai).cloned()))
                 .collect::<Vec<_>>(),
             None => values.into_iter().map(Some).collect(),
         };
@@ -1686,6 +1878,10 @@ impl<'a> Interpreter<'a> {
             .name("ntek-task".to_string())
             .stack_size(RECOMMENDED_STACK_BYTES)
             .spawn(move || {
+                let _guard = TaskGuard {
+                    task: task_inner.clone(),
+                    ctx: ctx.clone(),
+                };
                 let mut child =
                     Interpreter::new(&host, print.clone(), write.clone(), script, limits);
                 child.ctx = ctx.clone();
@@ -1699,9 +1895,19 @@ impl<'a> Interpreter<'a> {
                     (Err(EvalError::EarlyReturn(_)), Err(e)) => Err(e.message),
                     (Err(EvalError::Runtime(e)), _) => Err(e.message),
                 };
+                // Hand unused steps back to the shared budget.
+                if child.limits.max_steps.is_some() {
+                    ctx.steps
+                        .fetch_sub(child.slice, std::sync::atomic::Ordering::Relaxed);
+                }
+                // A handle stored in a task's own slot would be an `Arc` cycle.
+                let result = match result {
+                    Ok(v) if v.holds_task() => {
+                        Err("a task cannot return a task handle".to_string())
+                    }
+                    other => other,
+                };
                 task_inner.complete(result);
-                ctx.active_threads
-                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             });
         if let Err(e) = spawned {
             self.ctx
@@ -1723,7 +1929,7 @@ impl<'a> Interpreter<'a> {
         };
         for (name, _, _, expected) in self.global_decls() {
             let stored = {
-                let map = store.lock().expect("globals lock poisoned");
+                let map = lock_globals(&store);
                 map.get(&name).cloned()
             };
             if let Some((value, _)) = stored {
@@ -1770,6 +1976,7 @@ impl<'a> Interpreter<'a> {
             )
             .into());
         }
+        self.charge_captured(&closure.captured, span)?;
         for (name, value, mutable) in &closure.captured {
             self.env.declare(name, value.clone(), *mutable);
         }
@@ -1818,18 +2025,7 @@ impl<'a> Interpreter<'a> {
         let mut remaining = std::time::Duration::from_millis(ms.max(0) as u64);
         let slice = std::time::Duration::from_millis(10);
         while remaining > std::time::Duration::ZERO {
-            if self.ctx.abort.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(Error::runtime("cancelled by host", Some(span)).into());
-            }
-            if let Some(limit) = self.limits.max_duration {
-                if self.ctx.started.elapsed() > limit {
-                    return Err(Error::runtime(
-                        format!("time limit exceeded ({} ms)", limit.as_millis()),
-                        Some(span),
-                    )
-                    .into());
-                }
-            }
+            self.check_interrupts(span)?;
             let step = remaining.min(slice);
             std::thread::sleep(step);
             remaining -= step;
@@ -1930,7 +2126,23 @@ impl<'a> Interpreter<'a> {
             | "utf8_from_bytes"
                 if !overridden =>
             {
-                return stdlib::encoding(name, &values, e.span).map_err(EvalError::from);
+                if name == "utf8_bytes" {
+                    if let Some(Value::Str(s)) = values.first() {
+                        let max = self.limits.max_collection_len;
+                        if s.len() > max {
+                            return Err(Error::runtime(
+                                format!("`utf8_bytes` would make more than {max} items"),
+                                Some(e.span),
+                            )
+                            .into());
+                        }
+                    }
+                }
+                let out = stdlib::encoding(name, &values, e.span)?;
+                if let Value::Str(s) = &out {
+                    self.check_str_len(s.len(), e.span)?;
+                }
+                return Ok(out);
             }
             "str" => {
                 return stdlib::math("str", &values, e.span, &self.limits).map_err(EvalError::from);
@@ -2054,7 +2266,7 @@ impl<'a> Interpreter<'a> {
             let aligned = match self.script().info.call_orders.get(&expr_key(e)) {
                 Some(order) => order
                     .iter()
-                    .map(|slot| slot.map(|ai| values[ai].clone()))
+                    .map(|slot| slot.and_then(|ai| values.get(ai).cloned()))
                     .collect::<Vec<_>>(),
                 None => values.into_iter().map(Some).collect(),
             };
@@ -2103,6 +2315,10 @@ impl<'a> Interpreter<'a> {
         for arm in arms {
             let mut binds: Vec<(String, Value)> = Vec::new();
             if self.match_pat(&arm.pattern, &value, &mut binds) {
+                let bytes = binds
+                    .iter()
+                    .fold(0usize, |n, (_, v)| n.saturating_add(v.heap_bytes()));
+                self.charge(bytes, span)?;
                 let bindings = binds.into_iter().map(|(n, v)| (n, v, false)).collect();
                 return Ok((arm, bindings));
             }
@@ -2203,6 +2419,16 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// An owned copy of a method receiver, charged like any other copy.
+    fn receiver(&mut self, target: &Expr) -> std::result::Result<Value, EvalError> {
+        if !is_place(target) {
+            return self.eval_expr(target);
+        }
+        let value = self.place_ref(target)?.clone();
+        self.charge(value.heap_bytes(), target.span)?;
+        Ok(value)
+    }
+
     fn eval_method_call(
         &mut self,
         e: &Expr,
@@ -2219,11 +2445,7 @@ impl<'a> Interpreter<'a> {
         // the receiver becomes the first argument. Values are copies, so a
         // method cannot mutate the caller's receiver in place.
         if let Some(key) = self.script().info.method_calls.get(&expr_key(e)).cloned() {
-            let recv = if is_place(target) {
-                self.place_ref(target)?.clone()
-            } else {
-                self.eval_expr(target)?
-            };
+            let recv = self.receiver(target)?;
             let Some(decl) = self.fns.get(&key).cloned() else {
                 return Err(
                     Error::runtime(format!("no function named `{key}`"), Some(e.span)).into(),
@@ -2240,13 +2462,9 @@ impl<'a> Interpreter<'a> {
         if name == "join" {
             // `vec.join(sep)` shares the name: evaluate the
             // receiver once, dispatch on what it actually is.
-            let recv = if is_place(target) {
-                self.place_ref(target)?.clone()
-            } else {
-                self.eval_expr(target)?
-            };
+            let recv = self.receiver(target)?;
             if let Value::Task(t) = recv {
-                let result = t.result();
+                let result = self.await_task(&t, e.span)?;
                 t.mark_joined();
                 self.refresh_globals();
                 return Ok(Value::Result(match result {
@@ -2254,18 +2472,15 @@ impl<'a> Interpreter<'a> {
                     Err(msg) => Err(Box::new(Value::Str(msg.into()))),
                 }));
             }
-            return stdlib::call_method(name, &recv, &values, e.span, &limits)
-                .map_err(EvalError::from);
+            let result = stdlib::call_method(name, &recv, &values, e.span, &limits);
+            self.drain_work(e.span)?;
+            return result.map_err(EvalError::from);
         }
         // `unwrap_or(fallback)` on an option or result: the inner value,
         // or the fallback when it is `none` / `err`. The fallback was
         // evaluated with the arguments, like any argument.
         if name == "unwrap_or" {
-            let recv = if is_place(target) {
-                self.place_ref(target)?.clone()
-            } else {
-                self.eval_expr(target)?
-            };
+            let recv = self.receiver(target)?;
             let fallback = values.into_iter().next().unwrap_or(Value::Void);
             return match recv {
                 Value::Option(Some(v)) | Value::Result(Ok(v)) => Ok(*v),
@@ -2284,11 +2499,7 @@ impl<'a> Interpreter<'a> {
             // Chainable higher-order methods: the free map/filter/fold/
             // sort_by with the receiver as first argument.
             "map" | "filter" | "fold" | "sort_by" => {
-                let recv = if is_place(target) {
-                    self.place_ref(target)?.clone()
-                } else {
-                    self.eval_expr(target)?
-                };
+                let recv = self.receiver(target)?;
                 if !matches!(recv, Value::Vec(_)) {
                     return Err(Error::runtime(
                         format!("`{name}` expects a vector, got `{}`", recv.type_of()),
@@ -2313,15 +2524,15 @@ impl<'a> Interpreter<'a> {
             }
             // Everything else only reads (see `stdlib::call_method`).
             _ => {
-                if is_place(target) {
+                let result = if is_place(target) {
                     let recv = self.place_ref(target)?;
                     stdlib::call_method(name, recv, &values, e.span, &limits)
-                        .map_err(EvalError::from)
                 } else {
                     let recv = self.eval_expr(target)?;
                     stdlib::call_method(name, &recv, &values, e.span, &limits)
-                        .map_err(EvalError::from)
-                }
+                };
+                self.drain_work(e.span)?;
+                result.map_err(EvalError::from)
             }
         }
     }
@@ -2366,6 +2577,7 @@ impl<'a> Interpreter<'a> {
             )
             .into());
         }
+        self.charge_captured(&closure.captured, span)?;
         let saved = std::mem::replace(&mut self.env, Env::new());
         for (name, value, mutable) in &closure.captured {
             self.env.declare(name, value.clone(), *mutable);
@@ -2419,6 +2631,7 @@ impl<'a> Interpreter<'a> {
         span: Span,
     ) -> std::result::Result<Value, EvalError> {
         let err = |msg: String| EvalError::Runtime(Error::runtime(msg, Some(span)));
+        self.charge(values.first().map_or(0, Value::heap_bytes), span)?;
         let items = match values.first() {
             Some(Value::Vec(items)) => items.clone(),
             Some(other) => {
@@ -2613,7 +2826,13 @@ fn cmp_keys(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
 fn is_container(v: &Value) -> bool {
     matches!(
         v,
-        Value::Vec(_) | Value::Object(_) | Value::Option(_) | Value::Result(_)
+        Value::Vec(_)
+            | Value::Tuple(_)
+            | Value::Object(_)
+            | Value::Option(_)
+            | Value::Result(_)
+            | Value::Deferred { .. }
+            | Value::Js(_)
     )
 }
 

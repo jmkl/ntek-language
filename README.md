@@ -507,6 +507,11 @@ engine.set_limits(Limits { max_steps: Some(100_000), ..Limits::default() });
 | `max_source_len`                                                       | 4 MiB      | 256 KiB       |
 | `max_nesting` (parentheses, blocks, long operator / `.` / call chains) | 200        | 100           |
 | `max_threads` (concurrent spawned tasks per run)                        | 16         | 4             |
+| `max_alloc_bytes` (cumulative bytes of values created or copied)        | 1 GiB      | 32 MiB        |
+| `max_closure_depth` (closures capturing closures)                       | 512        | 64            |
+
+Exceeding the step, time or allocation budget, or a host abort, is fatal:
+`try` does not catch it.
 
 CLI: `ntek run --untrusted script.ntek`, `--max-steps N`, `--timeout-ms N`,
 `--unlimited`.
@@ -518,8 +523,11 @@ not panics.
 
 **Not covered:**
 
-- There is no global memory cap, only the per-value limits above. For hard
-  guarantees on untrusted code also run it in a separate process with OS limits.
+- `max_alloc_bytes` is an estimate: allocator overhead, the AST and host
+  allocations are not counted. For hard guarantees on untrusted code also run
+  it in a separate process with OS limits.
+- Two tasks that `join()` each other are only broken by `max_duration` or a
+  host abort.
 - Host functions you register are trusted: a panic or a long-running call in
   one is not stopped by these limits.
 - Scripts use the native stack (deep recursion, nested source). Run them on a

@@ -21,6 +21,8 @@ pub struct Parser {
     pos: usize,
     /// Current nesting of the syntax tree being built.
     depth: usize,
+    /// Height of the tree built by the current chain, including its subtrees.
+    peak: usize,
     max_nesting: usize,
 }
 
@@ -45,13 +47,26 @@ impl Parser {
             tokens,
             pos: 0,
             depth: 0,
+            peak: 0,
             max_nesting,
         }
     }
 
     fn descend(&mut self, span: Span) -> Result<()> {
         self.depth += 1;
-        if self.depth > self.max_nesting {
+        self.peak = self.peak.max(self.depth);
+        self.check_nesting(self.depth, span)
+    }
+
+    /// One more link of a left-nested chain: it sits on top of everything
+    /// parsed so far, however deep that was.
+    fn link(&mut self, span: Span) -> Result<()> {
+        self.peak += 1;
+        self.check_nesting(self.peak, span)
+    }
+
+    fn check_nesting(&self, height: usize, span: Span) -> Result<()> {
+        if height > self.max_nesting {
             return Err(Error::parse(
                 format!("code is nested too deeply (limit {})", self.max_nesting),
                 span,
@@ -951,6 +966,7 @@ impl Parser {
         // A flat chain `a + b + c + ...` builds a left-nested tree, so each
         // link counts as one level of nesting.
         let base_depth = self.depth;
+        let outer_peak = std::mem::replace(&mut self.peak, base_depth);
         let mut lhs = self.parse_unary()?;
         loop {
             let Some((prec, op)) = binary_op(&self.peek().kind) else {
@@ -960,6 +976,7 @@ impl Parser {
                 break;
             }
             let op_span = self.advance().span;
+            self.link(op_span)?;
             self.descend(op_span)?;
             let rhs = self.parse_binary(prec + 1)?;
             let span = lhs.span.to(rhs.span);
@@ -973,6 +990,7 @@ impl Parser {
             };
         }
         self.depth = base_depth;
+        self.peak = self.peak.max(outer_peak);
         Ok(lhs)
     }
 
@@ -1015,6 +1033,7 @@ impl Parser {
     fn parse_postfix(&mut self) -> Result<Expr> {
         // `a.b.c(...)[0]...` also builds a left-nested tree.
         let base_depth = self.depth;
+        let outer_peak = std::mem::replace(&mut self.peak, base_depth);
         let mut expr = self.parse_primary()?;
         loop {
             if self.check(&TokenKind::LParen)
@@ -1022,6 +1041,7 @@ impl Parser {
                 || self.check(&TokenKind::Dot)
             {
                 let span = self.peek().span;
+                self.link(span)?;
                 self.descend(span)?;
             }
             if self.check(&TokenKind::LParen) {
@@ -1110,6 +1130,7 @@ impl Parser {
             }
         }
         self.depth = base_depth;
+        self.peak = self.peak.max(outer_peak);
         Ok(expr)
     }
 
@@ -1198,7 +1219,13 @@ impl Parser {
                 self.advance();
                 ExprKind::Bool(false)
             }
-            TokenKind::Pipe | TokenKind::OrOr => return self.parse_lambda(),
+            TokenKind::Pipe | TokenKind::OrOr => {
+                // `|| || || x` recurses without passing any other guard.
+                self.descend(tok.span)?;
+                let lambda = self.parse_lambda();
+                self.ascend();
+                return lambda;
+            }
             TokenKind::Ident(name) => {
                 if (name == "decode" || name == "deserialize")
                     && matches!(self.kind_at(1), TokenKind::Lt)
@@ -1978,6 +2005,10 @@ fn path_expr(inner: &str, span: Span) -> Result<Expr> {
         matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
     };
+    // `{a.b.c...}` builds a nested tree outside the parser's depth counter.
+    if inner.split('.').count() > 32 {
+        return Err(Error::parse("placeholder path is too long", span));
+    }
     let mut parts = inner.split('.').map(str::trim);
     let first = parts.next().unwrap_or("");
     if !is_ident(first) {

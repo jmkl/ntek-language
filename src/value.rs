@@ -45,7 +45,8 @@ pub enum Value {
     /// JavaScript code from an `@js` declaration: the definition
     /// (`args: None`) or a call with bound arguments. Rendered back
     /// to source text by `serialize(..)` / display.
-    Js(JsValue),
+    /// Boxed: `JsValue` is large and would set the size of every `Value`.
+    Js(Box<JsValue>),
     /// A captured-but-uncalled invocation produced by `defer name(args)`:
     /// the function name and its already-evaluated arguments. Inert data —
     /// the embedding host decides when (or whether) to run the call; the
@@ -95,16 +96,39 @@ impl TaskInner {
         self.joined.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Publish the worker's outcome. Called exactly once per task.
+    /// The slot only ever goes from `None` to `Some` in one assignment, so
+    /// it is consistent even if a thread panicked while holding the lock.
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<std::result::Result<Value, String>>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Publish the worker's outcome. The first call wins.
     pub fn complete(&self, result: std::result::Result<Value, String>) {
-        *self.slot.lock().expect("task slot poisoned") = Some(result);
-        self.ready.notify_all();
+        let mut slot = self.slot();
+        if slot.is_none() {
+            *slot = Some(result);
+            self.ready.notify_all();
+        }
+    }
+
+    /// Wait at most `timeout`; `None` if the task is still running.
+    pub fn wait_for(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Option<std::result::Result<Value, String>> {
+        let (slot, _) = self
+            .ready
+            .wait_timeout_while(self.slot(), timeout, |s| s.is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.clone()
     }
 
     /// Wait for completion and clone the outcome (`Err` carries the
     /// worker's error message, matching `join()`'s `result<T, str>`).
     pub fn result(&self) -> std::result::Result<Value, String> {
-        let mut slot = self.slot.lock().expect("task slot poisoned");
+        let mut slot = self.slot();
         loop {
             if let Some(r) = &*slot {
                 return r.clone();
@@ -112,7 +136,7 @@ impl TaskInner {
             slot = self
                 .ready
                 .wait(slot)
-                .expect("task slot poisoned while waiting");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 }
@@ -216,7 +240,8 @@ impl PartialEq for Value {
             (Value::Result(a), Value::Result(b)) => a == b,
             (Value::Type(a), Value::Type(b)) => a == b,
             (Value::Enum(an, av), Value::Enum(bn, bv)) => an == bn && av == bv,
-            (Value::Function(a), Value::Function(b)) => a == b,
+            // Identity: comparing captures structurally is exponential.
+            (Value::Function(a), Value::Function(b)) => Arc::ptr_eq(a, b),
             (Value::Task(a), Value::Task(b)) => Arc::ptr_eq(a, b),
             (Value::Host(a), Value::Host(b)) => a == b,
             (Value::Js(a), Value::Js(b)) => a == b,
@@ -275,6 +300,10 @@ pub struct Closure {
     pub ret: Type,
     pub body: LambdaBody,
     pub captured: Vec<(String, Value, bool)>,
+    /// `1 + max(capture_depth)` of the captures, fixed at creation.
+    pub depth: usize,
+    /// Whether a task handle is reachable through the captures.
+    pub has_task: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -291,7 +320,9 @@ impl Value {
     pub fn nesting_exceeds(&self, max: usize) -> bool {
         fn go(v: &Value, depth: usize, max: usize) -> bool {
             match v {
-                Value::Vec(items) | Value::Tuple(items) => {
+                Value::Vec(items)
+                | Value::Tuple(items)
+                | Value::Deferred { args: items, .. } => {
                     depth + 1 > max || items.iter().any(|x| go(x, depth + 1, max))
                 }
                 Value::Object(o) => {
@@ -300,10 +331,79 @@ impl Value {
                 Value::Option(Some(b)) | Value::Result(Ok(b)) | Value::Result(Err(b)) => {
                     depth + 1 > max || go(b, depth + 1, max)
                 }
+                Value::Js(js) => js.args.as_ref().is_some_and(|items| {
+                    depth + 1 > max || items.iter().any(|x| go(x, depth + 1, max))
+                }),
                 _ => false,
             }
         }
         go(self, 0, max)
+    }
+
+    /// Heap bytes a deep copy of this value takes (approximate). Closures,
+    /// tasks and host values are shared by `Arc`, so copying them is free.
+    pub fn heap_bytes(&self) -> usize {
+        const SLOT: usize = std::mem::size_of::<Value>();
+        fn sum(items: &[Value]) -> usize {
+            items
+                .iter()
+                .fold(items.len().saturating_mul(SLOT), |n, v| {
+                    n.saturating_add(v.heap_bytes())
+                })
+        }
+        match self {
+            Value::Str(s) => s.len(),
+            Value::Vec(items) | Value::Tuple(items) => sum(items),
+            Value::Object(o) => o.fields.iter().fold(0, |n: usize, (k, v)| {
+                n.saturating_add(k.len() + std::mem::size_of::<String>() + SLOT)
+                    .saturating_add(v.heap_bytes())
+            }),
+            Value::Option(Some(b)) | Value::Result(Ok(b)) | Value::Result(Err(b)) => {
+                SLOT.saturating_add(b.heap_bytes())
+            }
+            Value::Enum(name, variant) => name.len() + variant.len(),
+            Value::Deferred { name, args } => name.len().saturating_add(sum(args)),
+            Value::Js(js) => (js.name.len() + js.body.len())
+                .saturating_add(js.args.as_deref().map_or(0, sum)),
+            _ => 0,
+        }
+    }
+
+    /// Levels of nesting through containers and closure captures. Closures
+    /// report their cached depth, so shared captures are never re-walked.
+    pub fn capture_depth(&self) -> usize {
+        fn deepest<'a>(items: impl Iterator<Item = &'a Value>) -> usize {
+            1 + items.map(Value::capture_depth).max().unwrap_or(0)
+        }
+        match self {
+            Value::Function(c) => c.depth,
+            Value::Vec(items)
+            | Value::Tuple(items)
+            | Value::Deferred { args: items, .. } => deepest(items.iter()),
+            Value::Js(js) => js.args.as_ref().map_or(0, |a| deepest(a.iter())),
+            Value::Object(o) => deepest(o.fields.values()),
+            Value::Option(Some(b)) | Value::Result(Ok(b)) | Value::Result(Err(b)) => {
+                1 + b.capture_depth()
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether a task handle is reachable from this value.
+    pub fn holds_task(&self) -> bool {
+        match self {
+            Value::Task(_) => true,
+            Value::Function(c) => c.has_task,
+            Value::Vec(items)
+            | Value::Tuple(items)
+            | Value::Deferred { args: items, .. } => items.iter().any(Value::holds_task),
+            Value::Js(js) => js.args.iter().flatten().any(Value::holds_task),
+            Value::Object(o) => o.fields.values().any(Value::holds_task),
+            Value::Option(Some(b)) | Value::Result(Ok(b)) | Value::Result(Err(b)) => {
+                b.holds_task()
+            }
+            _ => false,
+        }
     }
 
     /// Best-effort runtime type (used by `typeof` and host conversions).

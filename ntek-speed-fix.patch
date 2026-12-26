@@ -1,0 +1,80 @@
+diff --git a/src/interp.rs b/src/interp.rs
+index b7183a1..a79f087 100644
+--- a/src/interp.rs
++++ b/src/interp.rs
+@@ -567,6 +567,14 @@ impl<'a> Interpreter<'a> {
+         Ok(())
+     }
+ 
++    /// Charge the work a builtin method did (pattern matching).
++    fn drain_work(&mut self, span: Span) -> Result<()> {
++        match stdlib::take_work() {
++            0 => Ok(()),
++            work => self.consume(work / 64 + 1, span),
++        }
++    }
++
+     /// Record a fatal limit, which `try` must not swallow.
+     fn trip(&self, message: String, span: Span) -> Error {
+         let _ = self.ctx.tripped.set(message.clone());
+@@ -1193,20 +1201,16 @@ impl<'a> Interpreter<'a> {
+ 
+     /// Evaluate one node, charging what it allocated to the budget.
+     fn eval_inner(&mut self, e: &Expr) -> std::result::Result<Value, EvalError> {
+-        let result = self.eval_node(e);
+-        if matches!(e.kind, ExprKind::Call { .. }) {
+-            // Drained even on error, so `try` cannot dodge the charge.
+-            let work = stdlib::take_work();
+-            if work > 0 {
+-                self.consume(work / 64 + 1, e.span)?;
+-            }
++        let value = self.eval_node(e)?;
++        // Fast path: scalars own no heap memory and nest nothing.
++        if matches!(
++            value,
++            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Void
++        ) {
++            return Ok(value);
+         }
+-        let value = result?;
+         match &e.kind {
+-            ExprKind::Int(_)
+-            | ExprKind::Float(_)
+-            | ExprKind::Bool(_)
+-            | ExprKind::Ternary { .. }
++            ExprKind::Ternary { .. }
+             | ExprKind::Match { .. }
+             | ExprKind::If(_)
+             | ExprKind::NamedArg { .. }
+@@ -2468,8 +2472,9 @@ impl<'a> Interpreter<'a> {
+                     Err(msg) => Err(Box::new(Value::Str(msg.into()))),
+                 }));
+             }
+-            return stdlib::call_method(name, &recv, &values, e.span, &limits)
+-                .map_err(EvalError::from);
++            let result = stdlib::call_method(name, &recv, &values, e.span, &limits);
++            self.drain_work(e.span)?;
++            return result.map_err(EvalError::from);
+         }
+         // `unwrap_or(fallback)` on an option or result: the inner value,
+         // or the fallback when it is `none` / `err`. The fallback was
+@@ -2519,15 +2524,15 @@ impl<'a> Interpreter<'a> {
+             }
+             // Everything else only reads (see `stdlib::call_method`).
+             _ => {
+-                if is_place(target) {
++                let result = if is_place(target) {
+                     let recv = self.place_ref(target)?;
+                     stdlib::call_method(name, recv, &values, e.span, &limits)
+-                        .map_err(EvalError::from)
+                 } else {
+                     let recv = self.eval_expr(target)?;
+                     stdlib::call_method(name, &recv, &values, e.span, &limits)
+-                        .map_err(EvalError::from)
+-                }
++                };
++                self.drain_work(e.span)?;
++                result.map_err(EvalError::from)
+             }
+         }
+     }

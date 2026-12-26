@@ -18,6 +18,7 @@
       "ret": "void"
     },
     {
+      "doc": "Calls the script closure `f` for every item.",
       "name": "lprint",
       "params": [
         "str"

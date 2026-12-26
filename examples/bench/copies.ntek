@@ -1,0 +1,6 @@
+fn size(v: vec<int>): int { return v.len(); }
+let v = [0];
+for i in 1..1000 { v.push(i); }
+let total = 0;
+for i in 0..5000 { total += size(v); }
+print("{}", total);

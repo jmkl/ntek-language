@@ -3,10 +3,11 @@
 //! Every limit turns "script misbehaves" into a normal [`Error`](crate::Error)
 //! instead of a hang, a crash or an out-of-memory kill.
 //!
-//! Not covered: there is no global memory cap. The per-value limits below
-//! bound each string, collection and nesting level, but a script can still
-//! allocate many of them. For hard guarantees on untrusted code also run it in
-//! a separate process with OS limits.
+//! Memory is bounded by `max_alloc_bytes`, a *cumulative* budget: every value
+//! the interpreter creates or copies is charged and nothing is refunded, so
+//! live script memory stays below it. It is an estimate (allocator overhead,
+//! the AST and host allocations are not counted). For hard guarantees on
+//! untrusted code also run it in a separate process with OS limits.
 //!
 //! Native stack: deep script recursion and deeply nested source use the
 //! native stack. The defaults assume a stack of at least
@@ -41,6 +42,12 @@ pub struct Limits {
     /// Maximum number of concurrently running spawned tasks
     /// (`spawn` / `thread::spawn`) per run, across all nesting levels.
     pub max_threads: usize,
+    /// Cumulative bytes of values created or copied during one run,
+    /// shared with spawned tasks.
+    pub max_alloc_bytes: usize,
+    /// Nesting of closures (and containers) reachable through a closure's
+    /// captures. Bounds the native recursion needed to drop such a value.
+    pub max_closure_depth: usize,
 }
 
 impl Default for Limits {
@@ -58,6 +65,8 @@ impl Default for Limits {
             max_source_len: 4 * 1024 * 1024,
             max_nesting: 200,
             max_threads: 16,
+            max_alloc_bytes: 1024 * 1024 * 1024,
+            max_closure_depth: 512,
         }
     }
 }
@@ -76,6 +85,8 @@ impl Limits {
             max_source_len: 256 * 1024,
             max_nesting: 100,
             max_threads: 4,
+            max_alloc_bytes: 32 * 1024 * 1024,
+            max_closure_depth: 64,
         }
     }
 
@@ -90,6 +101,7 @@ impl Limits {
             max_output_bytes: usize::MAX,
             max_source_len: usize::MAX,
             max_threads: usize::MAX,
+            max_alloc_bytes: usize::MAX,
             ..Self::default()
         }
     }
