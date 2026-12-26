@@ -103,6 +103,14 @@ impl Env {
         self.scopes.push(scope);
     }
 
+    /// Drop all but the first `keep` bindings of the innermost scope, so a
+    /// loop can reuse its variables' slots on the next pass.
+    pub fn truncate_scope(&mut self, keep: usize) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.truncate(keep);
+        }
+    }
+
     /// Never pops the first scope of the current frame (or the global scope).
     pub fn pop_scope(&mut self) {
         if self.scopes.len() > self.frame_start() + 1 {

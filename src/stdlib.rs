@@ -9,8 +9,9 @@
 //! - Everything that can grow a string or a collection checks [`Limits`]
 //!   *before* allocating.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use std::rc::Rc;
 
 use crate::error::{Error, Result};
 use crate::limits::Limits;
@@ -474,20 +475,50 @@ fn pattern_find(
     found
 }
 
+type Compiled = Rc<(Vec<PatAtom>, usize)>;
+
+/// Recently used patterns; bounded in count and in pattern length.
+const PATTERN_CACHE_LEN: usize = 16;
+const PATTERN_CACHE_MAX_BYTES: usize = 512;
+
+thread_local! {
+    static PATTERNS: RefCell<Vec<(String, Compiled)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn compile_pattern(pat: &str) -> std::result::Result<Compiled, String> {
+    PATTERNS.with(|cache| {
+        if let Some((_, hit)) = cache.borrow().iter().find(|(p, _)| p == pat) {
+            return Ok(Rc::clone(hit));
+        }
+        let compiled = Rc::new(parse_pattern(pat)?);
+        if pat.len() <= PATTERN_CACHE_MAX_BYTES {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= PATTERN_CACHE_LEN {
+                cache.remove(0);
+            }
+            cache.push((pat.to_string(), Rc::clone(&compiled)));
+        }
+        Ok(compiled)
+    })
+}
+
 fn pattern_match(
-    s: &str,
+    chars: &[char],
     pat: &str,
     span: Span,
     limits: &Limits,
 ) -> Result<Option<(usize, usize, Vec<Option<(usize, usize)>>)>> {
-    let (atoms, ncaps) =
-        parse_pattern(pat).map_err(|msg| err(span, format!("invalid pattern `{pat}`: {msg}")))?;
-    let chars: Vec<char> = s.chars().collect();
+    let compiled = compile_pattern(pat)
+        .map_err(|msg| err(span, format!("invalid pattern `{pat}`: {msg}")))?;
     let cap = limits
         .max_steps
         .unwrap_or(1_000_000)
         .clamp(1_000, 1_000_000);
-    pattern_find(&chars, &atoms, ncaps, cap as usize).map_err(|msg| err(span, msg))
+    pattern_find(chars, &compiled.0, compiled.1, cap as usize).map_err(|msg| err(span, msg))
+}
+
+fn to_chars(s: &str) -> Vec<char> {
+    s.chars().collect()
 }
 
 fn clamp_index(i: i64, len: usize) -> usize {
@@ -640,9 +671,11 @@ pub fn base64_decode(text: &str) -> std::result::Result<String, String> {
 }
 
 pub fn hex_encode(data: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(data.len() * 2);
     for b in data {
-        out.push_str(&format!("{b:02x}"));
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 15)]));
     }
     out
 }
@@ -862,27 +895,29 @@ pub fn call_method(
                     "`split` needs a non-empty separator (use `chars()`)",
                 ));
             }
-            check_items(s.matches(sep).count() + 1, span, limits)?;
-            Ok(Value::Vec(
-                s.split(sep).map(|p| Value::Str(p.into())).collect(),
-            ))
+            let count = s.matches(sep).count() + 1;
+            check_items(count, span, limits)?;
+            let mut parts = Vec::with_capacity(count);
+            parts.extend(s.split(sep).map(|p| Value::Str(p.into())));
+            Ok(Value::Vec(parts))
         }
         (Value::Str(s), "chars") => {
-            check_items(s.chars().count(), span, limits)?;
-            Ok(Value::Vec(
-                s.chars()
-                    .map(|c| Value::Str(c.to_string().into()))
-                    .collect(),
-            ))
+            let count = s.chars().count();
+            check_items(count, span, limits)?;
+            let mut chars = Vec::with_capacity(count);
+            chars.extend(s.chars().map(|c| Value::Str(c.to_string().into())));
+            Ok(Value::Vec(chars))
         }
         (Value::Str(s), "slice") => {
             let len = s.chars().count();
             let (a, b) = (clamp_index(arg_int(0)?, len), clamp_index(arg_int(1)?, len));
             Ok(Value::Str(
-                if a < b {
-                    s.chars().skip(a).take(b - a).collect::<String>()
-                } else {
+                if a >= b {
                     String::new()
+                } else if s.is_ascii() {
+                    s[a..b].to_string()
+                } else {
+                    s.chars().skip(a).take(b - a).collect::<String>()
                 }
                 .into(),
             ))
@@ -904,19 +939,20 @@ pub fn call_method(
             Ok(x) if x.is_finite() => some(Value::Float(x)),
             _ => none(),
         }),
-        (Value::Str(s), "find_pat") => Ok(match pattern_match(s, arg_str(0)?, span, limits)? {
+        (Value::Str(s), "find_pat") => Ok(match pattern_match(&to_chars(s), arg_str(0)?, span, limits)? {
             Some((start, _, _)) => some(Value::Int(start as i64)),
             None => none(),
         }),
-        (Value::Str(s), "match_pat") => Ok(match pattern_match(s, arg_str(0)?, span, limits)? {
-            Some((start, end, _)) => some(Value::Str(
-                s.chars().skip(start).take(end - start).collect(),
-            )),
-            None => none(),
-        }),
+        (Value::Str(s), "match_pat") => {
+            let chars = to_chars(s);
+            Ok(match pattern_match(&chars, arg_str(0)?, span, limits)? {
+                Some((start, end, _)) => some(Value::Str(chars[start..end].iter().collect())),
+                None => none(),
+            })
+        }
         (Value::Str(s), "captures") => {
-            let chars: Vec<char> = s.chars().collect();
-            Ok(match pattern_match(s, arg_str(0)?, span, limits)? {
+            let chars = to_chars(s);
+            Ok(match pattern_match(&chars, arg_str(0)?, span, limits)? {
                 Some((start, end, caps)) => {
                     if caps.is_empty() {
                         Value::Vec(vec![Value::Str(chars[start..end].iter().collect())])
@@ -935,7 +971,7 @@ pub fn call_method(
             })
         }
         (Value::Str(s), "matches") => Ok(Value::Bool(
-            pattern_match(s, arg_str(0)?, span, limits)?.is_some(),
+            pattern_match(&to_chars(s), arg_str(0)?, span, limits)?.is_some(),
         )),
 
         // ---- vec (typed vectors and json arrays)

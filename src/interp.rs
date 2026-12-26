@@ -1023,28 +1023,12 @@ impl<'a> Interpreter<'a> {
             StmtKind::For { var, range, body } => {
                 let start = self.eval_int(&range.start)?;
                 let end = self.eval_int(&range.end)?;
-                let mut i = start;
-                loop {
-                    if range.inclusive {
-                        if i > end {
-                            break;
-                        }
-                    } else if i >= end {
-                        break;
-                    }
-                    self.tick(body.span)?;
-                    let bindings = vec![(var.name.clone(), Value::Int(i), false)];
-                    match self.exec_block_with(body, bindings)? {
-                        Flow::Return(v) => return Ok(Flow::Return(v)),
-                        Flow::Break => break,
-                        _ => {}
-                    }
-                    if i == i64::MAX {
-                        break;
-                    }
-                    i += 1;
+                let names = [var.name.as_str()];
+                if range.inclusive {
+                    self.run_loop(body, names, (start..=end).map(|i| [Value::Int(i)]))
+                } else {
+                    self.run_loop(body, names, (start..end).map(|i| [Value::Int(i)]))
                 }
-                Ok(Flow::Normal)
             }
             StmtKind::ForEach { vars, iter, body } => {
                 // The collection is evaluated once; the loop sees a snapshot.
@@ -1054,50 +1038,36 @@ impl<'a> Interpreter<'a> {
                     .info
                     .foreach_indexed
                     .contains(&(stmt.span.start, stmt.span.end));
-                let rows: Vec<Vec<Binding>> = match (vars.len(), value) {
-                    (1, Value::Vec(items)) => items
-                        .into_iter()
-                        .map(|v| vec![(vars[0].name.clone(), v, false)])
-                        .collect(),
-                    (2, Value::Vec(items)) if indexed => items
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            vec![
-                                (vars[0].name.clone(), Value::Int(i as i64), false),
-                                (vars[1].name.clone(), v, false),
-                            ]
-                        })
-                        .collect(),
-                    (2, Value::Object(obj)) if !indexed => obj
-                        .fields
-                        .into_iter()
-                        .map(|(k, v)| {
-                            vec![
-                                (vars[0].name.clone(), Value::Str(k.into()), false),
-                                (vars[1].name.clone(), v, false),
-                            ]
-                        })
-                        .collect(),
-                    (_, other) => {
-                        return Err(Error::runtime(
-                            format!(
-                                "cannot loop over a `{}` this way (objects need `for key, value in`, arrays `for item in` or `for index, item in`)",
-                                other.type_of()
-                            ),
-                            Some(iter.span),
-                        ).into());
-                    }
-                };
-                for row in rows {
-                    self.tick(body.span)?;
-                    match self.exec_block_with(body, row)? {
-                        Flow::Return(v) => return Ok(Flow::Return(v)),
-                        Flow::Break => break,
-                        _ => {}
-                    }
+                match (vars.len(), value) {
+                    (1, Value::Vec(items)) => self.run_loop(
+                        body,
+                        [vars[0].name.as_str()],
+                        items.into_iter().map(|v| [v]),
+                    ),
+                    (2, Value::Vec(items)) if indexed => self.run_loop(
+                        body,
+                        [vars[0].name.as_str(), vars[1].name.as_str()],
+                        items
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, v)| [Value::Int(i as i64), v]),
+                    ),
+                    (2, Value::Object(obj)) if !indexed => self.run_loop(
+                        body,
+                        [vars[0].name.as_str(), vars[1].name.as_str()],
+                        obj.fields
+                            .into_iter()
+                            .map(|(k, v)| [Value::Str(k.into()), v]),
+                    ),
+                    (_, other) => Err(Error::runtime(
+                        format!(
+                            "cannot loop over a `{}` this way (objects need `for key, value in`, arrays `for item in` or `for index, item in`)",
+                            other.type_of()
+                        ),
+                        Some(iter.span),
+                    )
+                    .into()),
                 }
-                Ok(Flow::Normal)
             }
         }
     }
@@ -1158,26 +1128,59 @@ impl<'a> Interpreter<'a> {
         for (name, value, mutable) in bindings {
             self.env.declare(&name, value, mutable);
         }
-        let mut flow = Flow::Normal;
+        let result = self.exec_stmts(block);
+        self.env.pop_scope();
+        result
+    }
+
+    /// Run a block's statements in the current scope.
+    fn exec_stmts(&mut self, block: &Block) -> std::result::Result<Flow, EvalError> {
         let last = block.stmts.len().saturating_sub(1);
         for (i, stmt) in block.stmts.iter().enumerate() {
-            match flow_result(self.exec_stmt(stmt)) {
-                Ok(Flow::Normal) => {}
+            match flow_result(self.exec_stmt(stmt))? {
+                Flow::Normal => {}
                 // A value from a non-final statement is discarded; the
                 // final one is the block's value.
-                Ok(Flow::Value(_)) if i < last => {}
-                Ok(ret) => {
-                    flow = ret;
-                    break;
-                }
-                Err(e) => {
-                    self.env.pop_scope();
-                    return Err(e.into());
-                }
+                Flow::Value(_) if i < last => {}
+                other => return Ok(other),
             }
         }
+        Ok(Flow::Normal)
+    }
+
+    /// Run `body` once per row in a single scope, so the loop variables are
+    /// declared (and their names allocated) only on the first pass.
+    fn run_loop<const N: usize>(
+        &mut self,
+        body: &Block,
+        names: [&str; N],
+        rows: impl Iterator<Item = [Value; N]>,
+    ) -> std::result::Result<Flow, EvalError> {
+        self.env.push_scope();
+        let result = self.run_passes(body, names, rows);
         self.env.pop_scope();
-        Ok(flow)
+        result
+    }
+
+    fn run_passes<const N: usize>(
+        &mut self,
+        body: &Block,
+        names: [&str; N],
+        rows: impl Iterator<Item = [Value; N]>,
+    ) -> std::result::Result<Flow, EvalError> {
+        for row in rows {
+            self.tick(body.span)?;
+            self.env.truncate_scope(N);
+            for (name, value) in names.into_iter().zip(row) {
+                self.env.declare(name, value, false);
+            }
+            match self.exec_stmts(body)? {
+                Flow::Return(v) => return Ok(Flow::Return(v)),
+                Flow::Break => break,
+                _ => {}
+            }
+        }
+        Ok(Flow::Normal)
     }
 
     fn exec_if(&mut self, i: &IfStmt) -> std::result::Result<Flow, EvalError> {
@@ -2722,9 +2725,10 @@ impl<'a> Interpreter<'a> {
         span: Span,
     ) -> std::result::Result<Value, EvalError> {
         let err = |msg: String| EvalError::Runtime(Error::runtime(msg, Some(span)));
-        self.charge(values.first().map_or(0, Value::heap_bytes), span)?;
-        let items = match values.first() {
-            Some(Value::Vec(items)) => items.clone(),
+        // The arguments are already owned (and charged) copies: move them.
+        let mut args = values.into_iter();
+        let items = match args.next() {
+            Some(Value::Vec(items)) => items,
             Some(other) => {
                 return Err(err(format!(
                     "`{name}` expects a vector, got `{}`",
@@ -2734,19 +2738,16 @@ impl<'a> Interpreter<'a> {
             None => return Err(err(format!("`{name}` expects arguments"))),
         };
         if name == "fold" {
-            if values.len() != 3 {
+            let (Some(mut acc), Some(f), None) = (args.next(), args.next(), args.next()) else {
                 return Err(err("`fold` expects 3 arguments".into()));
-            }
-            let f = values[2].clone();
-            let mut acc = values[1].clone();
+            };
             for item in items {
                 acc = self.call_fn_value(&f, vec![acc, item], span)?;
             }
             return Ok(acc);
         }
-        let f = values
-            .get(1)
-            .cloned()
+        let f = args
+            .next()
             .ok_or_else(|| err(format!("`{name}` expects 2 arguments")))?;
         match name {
             "map" => {
@@ -2774,21 +2775,20 @@ impl<'a> Interpreter<'a> {
             }
             _ => {
                 // sort_by
-                let mut keyed: Vec<(usize, Value)> = Vec::with_capacity(items.len());
-                for (i, item) in items.iter().enumerate() {
-                    keyed.push((i, self.call_fn_value(&f, vec![item.clone()], span)?));
+                let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(items.len());
+                for item in items {
+                    let key = self.call_fn_value(&f, vec![item.clone()], span)?;
+                    keyed.push((key, item));
                 }
-                if let Some((_, first)) = keyed.first() {
-                    for (_, k) in &keyed {
+                if let Some((first, _)) = keyed.first() {
+                    for (k, _) in &keyed {
                         if cmp_keys(first, k).is_none() {
                             return Err(err("`sort_by` keys are not comparable".into()));
                         }
                     }
                 }
-                keyed.sort_by(|a, b| cmp_keys(&a.1, &b.1).unwrap_or(std::cmp::Ordering::Equal));
-                Ok(Value::Vec(
-                    keyed.into_iter().map(|(i, _)| items[i].clone()).collect(),
-                ))
+                keyed.sort_by(|a, b| cmp_keys(&a.0, &b.0).unwrap_or(std::cmp::Ordering::Equal));
+                Ok(Value::Vec(keyed.into_iter().map(|(_, item)| item).collect()))
             }
         }
     }
