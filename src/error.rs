@@ -30,6 +30,20 @@ impl ErrorKind {
     }
 }
 
+/// One script call that an error unwound through.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    /// The function's name, or `<closure>`.
+    pub function: String,
+    /// Where it was called from; `None` when the host called it.
+    pub call_site: Option<Span>,
+    /// The imported module holding `call_site`; `None` for the root script.
+    pub module: Option<String>,
+}
+
+/// Frames kept per error; the innermost ones win.
+const MAX_FRAMES: usize = 32;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Error {
     pub kind: ErrorKind,
@@ -38,6 +52,9 @@ pub struct Error {
     /// For errors inside an imported module: its name and source text, so the
     /// error can be shown without the caller knowing about the module.
     pub module: Option<(String, String)>,
+    /// Boxed so errors stay small on the interpreter's hot path.
+    #[allow(clippy::box_collection)]
+    pub(crate) trace: Option<Box<Vec<Frame>>>,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -49,6 +66,7 @@ impl Error {
             message: message.into(),
             span,
             module: None,
+            trace: None,
         }
     }
 
@@ -76,6 +94,21 @@ impl Error {
         Self::new(ErrorKind::Unimplemented, what, None)
     }
 
+    /// The script calls a runtime error passed through, innermost first.
+    pub fn trace(&self) -> &[Frame] {
+        match &self.trace {
+            Some(frames) => frames.as_slice(),
+            None => &[],
+        }
+    }
+
+    pub(crate) fn push_frame(&mut self, frame: Frame) {
+        let trace = self.trace.get_or_insert_with(Box::default);
+        if trace.len() < MAX_FRAMES {
+            trace.push(frame);
+        }
+    }
+
     /// Render as `file:line:col: kind: message` plus a caret under the source line.
     pub fn render(&self, source: &str, file: &str) -> String {
         let (source, file) = match &self.module {
@@ -83,13 +116,26 @@ impl Error {
             None => (source, file),
         };
         let Some(span) = self.span else {
-            return format!("{file}: {self}");
+            return format!("{file}: {self}{}", self.render_trace());
         };
         let mut out = format!("{file}:{}:{}: {self}", span.line, span.col);
         let idx = (span.line as usize).saturating_sub(1);
         if let Some(text) = source.lines().nth(idx) {
             let pad = " ".repeat((span.col as usize).saturating_sub(1));
             out.push_str(&format!("\n  | {text}\n  | {pad}^"));
+        }
+        out.push_str(&self.render_trace());
+        out
+    }
+
+    fn render_trace(&self) -> String {
+        let mut out = String::new();
+        for frame in self.trace() {
+            out.push_str(&format!("\n  in `{}`", frame.function));
+            if let Some(at) = frame.call_site {
+                let module = frame.module.as_deref().map_or(String::new(), |m| format!("{m}:"));
+                out.push_str(&format!(", called at {module}{}:{}", at.line, at.col));
+            }
         }
         out
     }

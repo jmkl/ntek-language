@@ -17,7 +17,10 @@ fn limited(src: &str, limits: Limits) -> Outcome {
 
 fn fails_with(src: &str, limits: Limits, needle: &str) {
     let err = limited(src, limits).expect_err("the script must be stopped");
-    assert!(err.message.contains(needle), "wanted `{needle}`, got: {err}");
+    assert!(
+        err.message.contains(needle),
+        "wanted `{needle}`, got: {err}"
+    );
 }
 
 fn steps(n: u64) -> Limits {

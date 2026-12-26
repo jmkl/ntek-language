@@ -41,7 +41,7 @@ pub mod value;
 
 pub use convert::{FromValue, IntoValue, Typed};
 pub use engine::{AbortHandle, Engine, GlobalsHandle, Script, ScriptInner};
-pub use error::{Error, ErrorKind, Result};
+pub use error::{Error, ErrorKind, Frame, Result};
 pub use host_io::{IoOptions, register_io_fns};
 #[cfg(feature = "terminal")]
 pub use host_term::register_terminal_fns;

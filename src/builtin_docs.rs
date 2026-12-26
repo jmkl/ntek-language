@@ -279,6 +279,14 @@ pub const METHODS: &[(&str, &str)] = &[
         "`join(sep: str): str` joins the items of a vec; `task.join(): result<T, str>` waits for a spawned thread.",
     ),
     (
+        "join_timeout",
+        "`task.join_timeout(ms: int): option<result<T, str>>` waits at most `ms`; `none` means the task is still running.",
+    ),
+    (
+        "cancel",
+        "`task.cancel()` asks a task, and the tasks it spawned, to stop.",
+    ),
+    (
         "map",
         "`map(|x| f(x)): vec<U>` applies a lambda to every item, returning a new vec (same as `map(v, f)`).",
     ),

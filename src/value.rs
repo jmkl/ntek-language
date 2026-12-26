@@ -72,6 +72,9 @@ pub struct TaskInner {
     /// Set when any handle clone has been `join()`ed: the implicit
     /// join at the end of a run must not re-report this task.
     joined: std::sync::atomic::AtomicBool,
+    cancelled: std::sync::atomic::AtomicBool,
+    /// The task that spawned this one: cancelling it cancels this one too.
+    parent: Option<Arc<TaskInner>>,
 }
 
 impl TaskInner {
@@ -82,7 +85,33 @@ impl TaskInner {
             slot: std::sync::Mutex::new(None),
             ready: std::sync::Condvar::new(),
             joined: std::sync::atomic::AtomicBool::new(false),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            parent: None,
         }
+    }
+
+    pub(crate) fn child_of(
+        elem: Type,
+        spawn_span: crate::span::Span,
+        parent: Option<Arc<TaskInner>>,
+    ) -> Self {
+        Self {
+            parent,
+            ..Self::new(elem, spawn_span)
+        }
+    }
+
+    /// Ask the task to stop. Cooperative: it stops at its next check, so a
+    /// blocking host function still runs to completion.
+    pub fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether this task or one that spawned it was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+            || self.parent.as_ref().is_some_and(|p| p.is_cancelled())
     }
 
     /// Record that this task has been joined through some handle.
@@ -320,9 +349,7 @@ impl Value {
     pub fn nesting_exceeds(&self, max: usize) -> bool {
         fn go(v: &Value, depth: usize, max: usize) -> bool {
             match v {
-                Value::Vec(items)
-                | Value::Tuple(items)
-                | Value::Deferred { args: items, .. } => {
+                Value::Vec(items) | Value::Tuple(items) | Value::Deferred { args: items, .. } => {
                     depth + 1 > max || items.iter().any(|x| go(x, depth + 1, max))
                 }
                 Value::Object(o) => {
@@ -345,11 +372,9 @@ impl Value {
     pub fn heap_bytes(&self) -> usize {
         const SLOT: usize = std::mem::size_of::<Value>();
         fn sum(items: &[Value]) -> usize {
-            items
-                .iter()
-                .fold(items.len().saturating_mul(SLOT), |n, v| {
-                    n.saturating_add(v.heap_bytes())
-                })
+            items.iter().fold(items.len().saturating_mul(SLOT), |n, v| {
+                n.saturating_add(v.heap_bytes())
+            })
         }
         match self {
             Value::Str(s) => s.len(),
@@ -363,8 +388,9 @@ impl Value {
             }
             Value::Enum(name, variant) => name.len() + variant.len(),
             Value::Deferred { name, args } => name.len().saturating_add(sum(args)),
-            Value::Js(js) => (js.name.len() + js.body.len())
-                .saturating_add(js.args.as_deref().map_or(0, sum)),
+            Value::Js(js) => {
+                (js.name.len() + js.body.len()).saturating_add(js.args.as_deref().map_or(0, sum))
+            }
             _ => 0,
         }
     }
@@ -377,9 +403,9 @@ impl Value {
         }
         match self {
             Value::Function(c) => c.depth,
-            Value::Vec(items)
-            | Value::Tuple(items)
-            | Value::Deferred { args: items, .. } => deepest(items.iter()),
+            Value::Vec(items) | Value::Tuple(items) | Value::Deferred { args: items, .. } => {
+                deepest(items.iter())
+            }
             Value::Js(js) => js.args.as_ref().map_or(0, |a| deepest(a.iter())),
             Value::Object(o) => deepest(o.fields.values()),
             Value::Option(Some(b)) | Value::Result(Ok(b)) | Value::Result(Err(b)) => {
@@ -394,14 +420,12 @@ impl Value {
         match self {
             Value::Task(_) => true,
             Value::Function(c) => c.has_task,
-            Value::Vec(items)
-            | Value::Tuple(items)
-            | Value::Deferred { args: items, .. } => items.iter().any(Value::holds_task),
+            Value::Vec(items) | Value::Tuple(items) | Value::Deferred { args: items, .. } => {
+                items.iter().any(Value::holds_task)
+            }
             Value::Js(js) => js.args.iter().flatten().any(Value::holds_task),
             Value::Object(o) => o.fields.values().any(Value::holds_task),
-            Value::Option(Some(b)) | Value::Result(Ok(b)) | Value::Result(Err(b)) => {
-                b.holds_task()
-            }
+            Value::Option(Some(b)) | Value::Result(Ok(b)) | Value::Result(Err(b)) => b.holds_task(),
             _ => false,
         }
     }

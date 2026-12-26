@@ -1197,3 +1197,44 @@ fn extra_manifest_dirs_are_a_fallback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn app_manifest_applies_only_under_its_root() {
+    let base = std::env::temp_dir().join(format!("ntek-hosts-{}", std::process::id()));
+    let (hosts, scripts) = (base.join("hosts"), base.join("gallery"));
+    std::fs::create_dir_all(&scripts).unwrap();
+
+    let mut app = ntek::Engine::new();
+    app.set_app_name("gallery_app").register_host_type("Window");
+    app.declare_host_fn(
+        "open_window",
+        Vec::new(),
+        ntek::types::Type::Host("Window".into()),
+    );
+    app.write_app_manifest(&hosts, &scripts.join("config.ntek"))
+        .unwrap();
+
+    let mut server = Server::new();
+    let options = Value::json_object([(
+        "initializationOptions",
+        Value::json_object([(
+            "hostsDir",
+            Value::Str(hosts.to_string_lossy().to_string().into()),
+        )]),
+    )]);
+    request(&mut server, 1, "initialize", options);
+
+    let uri = |dir: &std::path::Path| {
+        let path = dir.join("config.ntek").to_string_lossy().replace('\\', "/");
+        format!("file:///{}", path.trim_start_matches('/'))
+    };
+    let src = "let w: Window = open_window();";
+
+    let out = open(&mut server, &uri(&scripts), src);
+    assert!(matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if v.is_empty()));
+
+    let out = open(&mut server, &uri(&base.join("other")), src);
+    assert!(matches!(at(&out[0], "params.diagnostics"), Value::Vec(v) if !v.is_empty()));
+
+    std::fs::remove_dir_all(&base).ok();
+}

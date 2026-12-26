@@ -28,7 +28,7 @@
 //! from their real registries (`Engine::host_signatures`), so editor
 //! signatures cannot drift from runtime ones.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use ntek::ast::{
@@ -568,10 +568,10 @@ fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(path))
 }
 
-fn parse_type_str(src: &str) -> Option<Type> {
+fn parse_type_str(src: &str, info: &ntek::check::TypeInfo) -> Option<Type> {
     let tokens = Lexer::new(src).tokenize().ok()?;
     let te = Parser::new(tokens).parse_type().ok()?;
-    resolve_type(&te, &ntek::check::TypeInfo::default()).ok()
+    resolve_type(&te, info).ok()
 }
 
 fn builtin_doc(name: &str) -> Option<&'static str> {
@@ -588,6 +588,7 @@ fn code_block(text: &str) -> String {
 
 // ---- the server -----------------------------------------------------------------------
 
+#[derive(Clone)]
 struct HostDecl {
     name: String,
     params: Vec<Type>,
@@ -602,8 +603,101 @@ impl HostDecl {
     }
 }
 
+/// The host functions and types one document can see.
+struct Surface {
+    types: BTreeSet<String>,
+    host: BTreeMap<String, HostDecl>,
+}
+
+fn parse_decl(item: &Value, info: &ntek::check::TypeInfo) -> Option<HostDecl> {
+    let name = get_str(item, "name")?;
+    let params: Vec<Type> = match get(item, "params") {
+        Some(Value::Vec(ps)) => ps
+            .iter()
+            .map(|p| match p {
+                Value::Str(t) => parse_type_str(t, info).unwrap_or(Type::Json),
+                _ => Type::Json,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let ret = get_str(item, "ret")
+        .and_then(|t| parse_type_str(t, info))
+        .unwrap_or(Type::Void);
+    Some(HostDecl {
+        name: name.to_string(),
+        params,
+        ret,
+        doc: get_str(item, "doc").map(|d| d.to_string()),
+    })
+}
+
+/// A path in a form that can be prefix-matched against manifest roots.
+fn comparable(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let path = path.trim_end_matches('/');
+    if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
+/// The app manifests (written by `Engine::set_app_name` hosts) whose roots
+/// contain `script`; the most specific root wins. These files are data
+/// only: `hostFunctionsCommand` is never honoured here.
+fn app_manifests(hosts_dir: &Path, script: &Path) -> Vec<Value> {
+    let script = comparable(&script.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(hosts_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    files.sort();
+    let mut best = 0;
+    let mut found = Vec::new();
+    for file in files {
+        if file.extension().is_none_or(|x| x != "json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(manifest) = Value::from_json(&text) else {
+            continue;
+        };
+        let Some(Value::Vec(roots)) = get(&manifest, "roots") else {
+            continue;
+        };
+        let depth = roots
+            .iter()
+            .filter_map(|r| match r {
+                Value::Str(r) => Some(comparable(r)),
+                _ => None,
+            })
+            .filter(|r| {
+                script
+                    .strip_prefix(r.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .map(|r| r.len() + 1)
+            .max()
+            .unwrap_or(0);
+        if depth == 0 || depth < best {
+            continue;
+        }
+        if depth > best {
+            found.clear();
+            best = depth;
+        }
+        found.push(manifest);
+    }
+    found
+}
+
 #[derive(Default)]
 pub struct Server {
+    /// Where apps publish their manifests (`<global module dir>/hosts`).
+    hosts_dir: Option<PathBuf>,
     docs: HashMap<String, String>,
     host: Vec<HostDecl>,
     /// argv keys of host-declaration commands already run this session.
@@ -649,6 +743,7 @@ impl Server {
     pub fn new() -> Self {
         Self {
             host: standard_host_decls(),
+            hosts_dir: ntek::engine::global_module_dir().map(|d| d.join("hosts")),
             ..Self::default()
         }
     }
@@ -742,6 +837,9 @@ impl Server {
     fn configure(&mut self, params: &Value) {
         if let Some(opts) = get(params, "initializationOptions") {
             self.apply_host_decls(opts);
+            if let Some(dir) = get_str(opts, "hostsDir") {
+                self.hosts_dir = Some(PathBuf::from(dir));
+            }
             // Fallback manifest locations for documents with no
             // `ntek-lsp.json` above them (e.g. a host's global config dir).
             if let Some(Value::Vec(dirs)) = get(opts, "extraManifestDirs") {
@@ -755,29 +853,9 @@ impl Server {
     }
 
     fn push_host_decl(&mut self, item: &Value) {
-        let Some(name) = get_str(item, "name") else {
-            return;
-        };
-        let param_types: Vec<Type> = match get(item, "params") {
-            Some(Value::Vec(ps)) => ps
-                .iter()
-                .map(|p| match p {
-                    Value::Str(t) => parse_type_str(t).unwrap_or(Type::Json),
-                    _ => Type::Json,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        let ret = get_str(item, "ret")
-            .and_then(parse_type_str)
-            .unwrap_or(Type::Void);
-        let doc = get_str(item, "doc").map(|d| d.to_string());
-        self.host.push(HostDecl {
-            name: name.to_string(),
-            params: param_types,
-            ret,
-            doc,
-        });
+        if let Some(decl) = parse_decl(item, &ntek::check::TypeInfo::default()) {
+            self.host.push(decl);
+        }
     }
 
     /// Apply `hostFunctions` declarations and an optional
@@ -885,9 +963,50 @@ impl Server {
         true
     }
 
-    fn engine(&self) -> Engine {
+    /// Standard and manually declared functions, overlaid with the app's
+    /// generated manifest. Read from disk on every request, so a rewritten
+    /// manifest (including removed functions) applies without a restart.
+    fn surface(&self, uri: &str) -> Surface {
+        let manifests = match (&self.hosts_dir, uri_to_path(uri)) {
+            (Some(dir), Some(script)) => app_manifests(dir, &script),
+            _ => Vec::new(),
+        };
+        let mut types = BTreeSet::new();
+        for manifest in &manifests {
+            if let Some(Value::Vec(items)) = get(manifest, "types") {
+                for item in items {
+                    if let Value::Str(name) = item {
+                        if ntek::host::is_valid_host_type_name(name) {
+                            types.insert(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut info = ntek::check::TypeInfo::default();
+        info.host_types = types.iter().cloned().collect();
+        let mut host: BTreeMap<String, HostDecl> = self
+            .host
+            .iter()
+            .map(|h| (h.name.clone(), h.clone()))
+            .collect();
+        for manifest in &manifests {
+            if let Some(Value::Vec(items)) = get(manifest, "hostFunctions") {
+                for decl in items.iter().filter_map(|item| parse_decl(item, &info)) {
+                    host.insert(decl.name.clone(), decl);
+                }
+            }
+        }
+        Surface { types, host }
+    }
+
+    fn engine(&self, uri: &str) -> Engine {
+        let surface = self.surface(uri);
         let mut engine = Engine::new();
-        for h in &self.host {
+        for name in &surface.types {
+            engine.register_host_type(name);
+        }
+        for h in surface.host.values() {
             engine.declare_host_fn(&h.name, h.params.clone(), h.ret.clone());
         }
         engine
@@ -914,7 +1033,7 @@ impl Server {
     /// One diagnostic per collected error (checker recovers between
     /// declarations, so independent mistakes all show at once).
     pub fn diagnostics_for(&self, uri: &str, text: &str) -> Vec<Value> {
-        let engine = self.engine();
+        let engine = self.engine(uri);
         let errors = match uri_to_path(uri) {
             Some(path) => engine.check_at(text, &path),
             None => engine.check_all(text),
@@ -1040,7 +1159,7 @@ impl Server {
             if let Some(doc) = &d.doc {
                 blocks.push(doc.clone());
             }
-        } else if let Some(h) = self.host.iter().find(|h| h.name == word) {
+        } else if let Some(h) = self.surface(&uri).host.get(&*word) {
             blocks.push(code_block(&h.signature()));
             if let Some(doc) = &h.doc {
                 blocks.push(doc.clone());
@@ -1247,7 +1366,7 @@ impl Server {
                 items.push(item_with_doc(name, 3, doc, Some(doc)));
             }
         }
-        for h in &self.host {
+        for h in self.surface(&uri).host.values() {
             items.push(item_with_doc(&h.name, 3, &h.signature(), h.doc.as_deref()));
         }
         let builtin_names: Vec<&str> = KEYWORDS

@@ -92,13 +92,14 @@ pub(crate) type GlobalStore = Arc<Mutex<HashMap<String, (Value, Type)>>>;
 /// Lock the `@global` store. Critical sections are single map operations, so
 /// the map stays consistent after a panic and poisoning can be ignored.
 /// Never hold the guard while evaluating script or calling host code.
-fn lock_globals(
-    store: &GlobalStore,
-) -> std::sync::MutexGuard<'_, HashMap<String, (Value, Type)>> {
+fn lock_globals(store: &GlobalStore) -> std::sync::MutexGuard<'_, HashMap<String, (Value, Type)>> {
     store
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+/// The error a cancelled task ends with.
+const TASK_CANCELLED: &str = "task cancelled";
 
 /// Steps an interpreter reserves from the shared budget at a time.
 const STEP_SLICE: u64 = 1024;
@@ -157,6 +158,8 @@ pub struct Interpreter<'a> {
     /// Steps left in the slice reserved from `ctx.steps`
     /// (see [`Interpreter::tick`]).
     slice: u64,
+    /// The task this interpreter runs, if it is a worker.
+    task: Option<Arc<TaskInner>>,
     ctx: Arc<RunCtx>,
     /// Tasks spawned by this interpreter, joined implicitly when
     /// the run (or the owning task) finishes.
@@ -210,6 +213,7 @@ impl<'a> Interpreter<'a> {
             fn_rets: Vec::new(),
             limits,
             slice: 0,
+            task: None,
             ctx,
             tasks: Vec::new(),
         }
@@ -381,8 +385,7 @@ impl<'a> Interpreter<'a> {
                         Err(EvalError::EarlyReturn(v)) => v,
                     };
                     let ty = expected.clone().unwrap_or_else(|| value.type_of());
-                    lock_globals(&store)
-                        .insert(name.clone(), (value.clone(), ty));
+                    lock_globals(&store).insert(name.clone(), (value.clone(), ty));
                     value
                 }
             };
@@ -575,6 +578,76 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    fn is_cancelled(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| t.is_cancelled())
+    }
+
+    /// Wait at most `limit` for a task; `None` if it is still running.
+    fn await_task_for(
+        &self,
+        task: &TaskInner,
+        limit: std::time::Duration,
+        span: Span,
+    ) -> Result<Option<std::result::Result<Value, String>>> {
+        let started = std::time::Instant::now();
+        loop {
+            let left = limit.saturating_sub(started.elapsed());
+            let slice = left.min(std::time::Duration::from_millis(10));
+            if let Some(result) = task.wait_for(slice) {
+                return Ok(Some(result));
+            }
+            if left.is_zero() {
+                return Ok(None);
+            }
+            self.check_interrupts(span)?;
+        }
+    }
+
+    /// `task.cancel()` and `task.join_timeout(ms)`.
+    fn task_method(
+        &mut self,
+        e: &Expr,
+        target: &Expr,
+        name: &str,
+        values: &[Value],
+    ) -> std::result::Result<Value, EvalError> {
+        let Value::Task(task) = self.receiver(target)? else {
+            return Err(Error::runtime(format!("`{name}` expects a task"), Some(e.span)).into());
+        };
+        if name == "cancel" {
+            task.cancel();
+            return Ok(Value::Void);
+        }
+        let Some(Value::Int(ms)) = values.first() else {
+            return Err(
+                Error::runtime("`join_timeout` expects milliseconds", Some(e.span)).into(),
+            );
+        };
+        let limit = std::time::Duration::from_millis((*ms).max(0) as u64);
+        let Some(result) = self.await_task_for(&task, limit, e.span)? else {
+            return Ok(Value::Option(None));
+        };
+        task.mark_joined();
+        self.refresh_globals();
+        let result = match result {
+            Ok(v) => Ok(Box::new(v)),
+            Err(msg) => Err(Box::new(Value::Str(msg.into()))),
+        };
+        Ok(Value::Option(Some(Box::new(Value::Result(result)))))
+    }
+
+    /// Note on an unwinding error which call it is leaving.
+    fn add_frame(&self, error: &mut Error, function: &str, call_site: Option<Span>) {
+        let module = call_site
+            .filter(|s| s.file != 0)
+            .and_then(|s| self.script_arc.files.get(s.file as usize).cloned());
+        error.push_frame(crate::error::Frame {
+            function: function.to_string(),
+            call_site,
+            module,
+        });
+    }
+
     /// Record a fatal limit, which `try` must not swallow.
     fn trip(&self, message: String, span: Span) -> Error {
         let _ = self.ctx.tripped.set(message.clone());
@@ -585,6 +658,10 @@ impl<'a> Interpreter<'a> {
     fn check_interrupts(&self, span: Span) -> Result<()> {
         if let Some(first) = self.ctx.tripped.get() {
             return Err(Error::runtime(first.clone(), Some(span)));
+        }
+        // Not `trip`: cancelling one task must not stop the others.
+        if self.is_cancelled() {
+            return Err(Error::runtime(TASK_CANCELLED, Some(span)));
         }
         if self.ctx.abort.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(self.trip("cancelled by host".to_string(), span));
@@ -617,8 +694,7 @@ impl<'a> Interpreter<'a> {
 
     fn charge_captured(&mut self, captured: &[(String, Value, bool)], span: Span) -> Result<()> {
         let bytes = captured.iter().fold(0usize, |n, (name, v, _)| {
-            n.saturating_add(name.len())
-                .saturating_add(v.heap_bytes())
+            n.saturating_add(name.len()).saturating_add(v.heap_bytes())
         });
         self.charge(bytes, span)
     }
@@ -685,7 +761,8 @@ impl<'a> Interpreter<'a> {
                 continue;
             }
             if let Err(msg) = t.result() {
-                if first.is_none() {
+                let cancelled = msg == TASK_CANCELLED && t.is_cancelled();
+                if !cancelled && first.is_none() {
                     first = Some(Error::runtime(
                         format!("spawned task failed: {msg}"),
                         Some(t.spawn_span),
@@ -1523,7 +1600,9 @@ impl<'a> Interpreter<'a> {
             ExprKind::Try(inner) => match self.eval_expr(inner) {
                 Ok(v) => Ok(Value::Result(Ok(Box::new(v)))),
                 // Exceeded limits stay fatal: see `RunCtx::tripped`.
-                Err(EvalError::Runtime(e)) if self.ctx.tripped.get().is_none() => {
+                Err(EvalError::Runtime(e))
+                    if self.ctx.tripped.get().is_none() && !self.is_cancelled() =>
+                {
                     Ok(Value::Result(Err(Box::new(Value::Str(e.message.into())))))
                 }
                 Err(other) => Err(other),
@@ -1865,7 +1944,11 @@ impl<'a> Interpreter<'a> {
             )
             .into());
         }
-        let inner = Arc::new(TaskInner::new(closure.ret.clone(), span));
+        let inner = Arc::new(TaskInner::child_of(
+            closure.ret.clone(),
+            span,
+            self.task.clone(),
+        ));
         self.tasks.push(inner.clone());
         let ctx = self.ctx.clone();
         let limits = self.limits;
@@ -1885,6 +1968,7 @@ impl<'a> Interpreter<'a> {
                 let mut child =
                     Interpreter::new(&host, print.clone(), write.clone(), script, limits);
                 child.ctx = ctx.clone();
+                child.task = Some(task_inner.clone());
                 let body_result = child.call_closure_task(&closure, Vec::new(), span);
                 let sub = child.finish_and_refresh();
                 child.flush_globals();
@@ -2459,6 +2543,9 @@ impl<'a> Interpreter<'a> {
         // `task.join()` waits for the worker and yields its
         // `result<T, str>`; anything the task flushed to `@global`
         // becomes visible here (see `refresh_globals`).
+        if name == "join_timeout" || name == "cancel" {
+            return self.task_method(e, target, name, &values);
+        }
         if name == "join" {
             // `vec.join(sep)` shares the name: evaluate the
             // receiver once, dispatch on what it actually is.
@@ -2602,6 +2689,10 @@ impl<'a> Interpreter<'a> {
         self.env = saved;
         match result {
             Err(EvalError::EarlyReturn(v)) => Ok(v),
+            Err(EvalError::Runtime(mut error)) => {
+                self.add_frame(&mut error, "<closure>", Some(span));
+                Err(EvalError::Runtime(error))
+            }
             other => other,
         }
     }
@@ -2736,6 +2827,10 @@ impl<'a> Interpreter<'a> {
         // that function's result, never an error for the caller.
         match result {
             Err(EvalError::EarlyReturn(v)) => Ok(v),
+            Err(EvalError::Runtime(mut error)) => {
+                self.add_frame(&mut error, &decl.name.name, span);
+                Err(EvalError::Runtime(error))
+            }
             other => other,
         }
     }

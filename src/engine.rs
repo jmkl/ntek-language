@@ -32,6 +32,8 @@ pub struct ScriptInner {
     pub(crate) info: TypeInfo,
     /// Script functions by canonical key, built once per compile.
     pub(crate) fns: Arc<check::FastMap<String, Arc<crate::ast::FnDecl>>>,
+    /// File names by span file id, for stack traces.
+    pub(crate) files: Vec<String>,
 }
 
 impl std::ops::Deref for Script {
@@ -48,6 +50,7 @@ impl Script {
             program,
             info,
             fns: Arc::default(),
+            files: Vec::new(),
         };
         let mut fns = check::FastMap::default();
         for stmt in &inner.program.items {
@@ -142,6 +145,8 @@ pub struct Engine {
     module_fallback_dirs: Vec<PathBuf>,
     /// Application state shared with host functions (`HostCtx::state`).
     state: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// See [`Engine::set_app_name`].
+    app_name: Option<String>,
 }
 
 impl Default for Engine {
@@ -165,6 +170,7 @@ impl Engine {
             globals: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             module_fallback_dirs: global_module_dir().into_iter().collect(),
             state: None,
+            app_name: None,
         }
     }
 
@@ -458,8 +464,89 @@ impl Engine {
         self.compile_at(&source, path)
     }
 
+    /// Name this application to get editor support. With a name set, each
+    /// file compile writes the registered host functions and types to
+    /// `<global module dir>/hosts/<name>.json`, which the language server
+    /// reads for scripts in the same folder or below. Register everything
+    /// first. Panics unless the name is made of ASCII letters, digits,
+    /// `_` and `-` (a host programming error).
+    pub fn set_app_name(&mut self, name: &str) -> &mut Self {
+        assert!(
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "invalid app name `{name}`"
+        );
+        self.app_name = Some(name.to_string());
+        self
+    }
+
+    /// Write this app's editor manifest into `hosts_dir`, recording the
+    /// folder of `script` as one of its roots. Does nothing without
+    /// [`Engine::set_app_name`]. [`Engine::compile_at`] calls this itself.
+    pub fn write_app_manifest(&self, hosts_dir: &Path, script: &Path) -> std::io::Result<()> {
+        static NEXT_TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let Some(app) = &self.app_name else {
+            return Ok(());
+        };
+        let script = std::path::absolute(script)?;
+        let Some(root) = script.parent() else {
+            return Ok(());
+        };
+        let file = hosts_dir.join(format!("{app}.json"));
+        let old = std::fs::read_to_string(&file).ok();
+        let mut roots =
+            std::collections::BTreeSet::from([root.to_string_lossy().replace('\\', "/")]);
+        // Keep earlier script folders that still exist.
+        if let Some(Value::Object(o)) = old.as_deref().and_then(|t| Value::from_json(t).ok()) {
+            if let Some(Value::Vec(items)) = o.fields.get("roots") {
+                for item in items {
+                    if let Value::Str(s) = item {
+                        if Path::new(s).is_dir() {
+                            roots.insert(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut types: Vec<&String> = self.host.type_names().collect();
+        types.sort();
+        let strings = |items: Vec<&String>| {
+            Value::Vec(
+                items
+                    .into_iter()
+                    .map(|s| Value::Str(s.as_str().into()))
+                    .collect(),
+            )
+        };
+        let text = Value::json_object([
+            ("app", Value::Str(app.as_str().into())),
+            ("roots", strings(roots.iter().collect())),
+            ("types", strings(types)),
+            ("hostFunctions", self.host_signatures_value()),
+        ])
+        .to_json_pretty()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if old.as_deref() == Some(text.as_str()) {
+            return Ok(());
+        }
+        std::fs::create_dir_all(hosts_dir)?;
+        let n = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = file.with_extension(format!("tmp{}-{n}", std::process::id()));
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &file)
+    }
+
     /// Like [`Engine::compile_file`] for source text you already read from `path`.
     pub fn compile_at(&self, source: &str, path: &Path) -> Result<Script> {
+        // Written before checking, so a broken script still gets editor help.
+        // Best effort: editor support must never stop a script from running.
+        if self.app_name.is_some() {
+            if let Some(dir) = global_module_dir() {
+                let _ = self.write_app_manifest(&dir.join("hosts"), path);
+            }
+        }
         self.compile_with(
             source,
             &path.display().to_string(),
@@ -482,7 +569,13 @@ impl Engine {
         // files[0] is the script itself; imported modules are appended.
         let mut files: Vec<(String, String)> = vec![(name.to_string(), source.to_string())];
         match self.build(&mut files, loader) {
-            Ok(script) => Ok(script),
+            Ok(mut script) => {
+                // Sole owner: the script was just built.
+                if let Some(inner) = Arc::get_mut(&mut script.inner) {
+                    inner.files = files.iter().map(|(name, _)| name.clone()).collect();
+                }
+                Ok(script)
+            }
             Err(e) => Err(Self::attribute(e, &files)),
         }
     }

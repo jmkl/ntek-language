@@ -131,7 +131,7 @@ fn builtin_methods(type_name: &str, info: &TypeInfo) -> Option<&'static [&'stati
         "str" => Some(STR_METHODS),
         "json" => Some(JSON_METHODS),
         "option" | "result" => Some(&["unwrap_or"]),
-        "task" => Some(&["join"]),
+        "task" => Some(&["join", "join_timeout", "cancel"]),
         // A schema value is json and keeps the json methods.
         _ if info.objects.contains_key(type_name) => Some(JSON_METHODS),
         _ => None,
@@ -3192,6 +3192,16 @@ impl<'a> Checker<'a> {
             Type::Task(inner) if name == "join" => {
                 expect_arity(e, name, args.len(), 0)?;
                 Ok(Type::Result(inner.clone(), Box::new(Type::Str)))
+            }
+            Type::Task(inner) if name == "join_timeout" => {
+                expect_arity(e, name, args.len(), 1)?;
+                self.check_expr_to(&args[0], &Type::Int, "timeout")?;
+                let result = Type::Result(inner.clone(), Box::new(Type::Str));
+                Ok(Type::Option(Box::new(result)))
+            }
+            Type::Task(_) if name == "cancel" => {
+                expect_arity(e, name, args.len(), 0)?;
+                Ok(Type::Void)
             }
             Type::Option(inner) if name == "unwrap_or" => {
                 expect_arity(e, name, args.len(), 1)?;

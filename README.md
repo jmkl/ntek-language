@@ -17,6 +17,19 @@ building payloads. Tree-walking interpreter with a dependency-free core
 
 Language spec: [`docs/language-specification.md`](docs/language-specification.md)
 
+## Editor support for embedded apps
+
+After registering host functions and types, name your app:
+
+```rust
+engine.set_app_name("gallery_app");
+engine.compile_file(&config_dir.join("config.ntek"))?;
+```
+
+This writes `hosts/gallery_app.json` in the global ntek directory
+(`%APPDATA%\ntek` on Windows). The language server applies it to scripts in
+that folder and below.
+
 ## Embedding
 
 ```rust

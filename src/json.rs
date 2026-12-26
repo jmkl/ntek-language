@@ -308,6 +308,7 @@ pub fn wrap_field_error(name: &str, e: Error) -> Error {
             message: format!("field `{name}`: {}", e.message),
             span: e.span,
             module: e.module,
+            trace: e.trace,
         }
     }
 }

@@ -224,7 +224,7 @@ impl HostRegistry {
     }
 }
 
-fn is_valid_host_type_name(name: &str) -> bool {
+pub fn is_valid_host_type_name(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
