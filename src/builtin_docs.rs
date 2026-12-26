@@ -8,6 +8,10 @@ pub const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
         "`print(\"text {x} {}\", value)` prints a line. `{x}` / `{user.name}` embed variables, `{}` takes the next argument, `{{` and `}}` are literal braces. `print(value)` prints any single value as is.",
     ),
     (
+        "write",
+        "`write(\"text {x} {}\", value)` writes a line. `{x}` / `{user.name}` embed variables, `{}` takes the next argument, `{{` and `}}` are literal braces. `write(value)` writes any single value as is.",
+    ),
+    (
         "format",
         "`format(\"text {x} {}\", value): str` builds a string like `print` but returns it.",
     ),

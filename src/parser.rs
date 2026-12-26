@@ -1607,7 +1607,9 @@ fn binary_op(kind: &TokenKind) -> Option<(u8, BinaryOp)> {
 /// expression, so everything after parsing only deals with plain strings.
 fn make_call(callee: Expr, mut args: Vec<Expr>, span: Span) -> Result<Expr> {
     let name = match &callee.kind {
-        ExprKind::Ident(n) if n == "print" || n == "format" || n == "fmt" => Some(n.clone()),
+        ExprKind::Ident(n) if n == "print" || n == "write" || n == "format" || n == "fmt" => {
+            Some(n.clone())
+        }
         _ => None,
     };
     let Some(name) = name else {

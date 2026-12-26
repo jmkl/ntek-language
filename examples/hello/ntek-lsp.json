@@ -1,0 +1,13 @@
+{
+  "hostFunctions": [
+    {
+      "doc": "payload",
+      "name": "config",
+      "params": [
+        "str",
+        "json"
+      ],
+      "ret": "bool"
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "hostFunctions": [
+    {
+      "name": "config",
+      "params": [
+        "str",
+        "json"
+      ],
+      "ret": "void"
+    },
+    {
+      "doc": "Calls the script closure `f` for every item.",
+      "name": "for_each",
+      "params": [
+        "vec<json>",
+        "fn(json) -> void"
+      ],
+      "ret": "void"
+    },
+    {
+      "name": "lprint",
+      "params": [
+        "str"
+      ],
+      "ret": "void"
+    }
+  ]
+}

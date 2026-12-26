@@ -102,6 +102,7 @@ pub struct RunCtx {
     script: std::sync::Arc<ScriptInner>,
     host: std::sync::Arc<HostRegistry>,
     print: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+    write: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
     active_threads: std::sync::atomic::AtomicUsize,
     /// Application state (`Engine::set_state`), handed to host functions.
     state: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
@@ -110,6 +111,7 @@ pub struct RunCtx {
 pub struct Interpreter<'a> {
     host: &'a HostRegistry,
     print: Arc<dyn Fn(&str) + Send + Sync>,
+    write: Arc<dyn Fn(&str) + Send + Sync>,
     script_arc: Arc<ScriptInner>,
     /// Script functions by canonical module-qualified key.
     fns: crate::check::FastMap<String, std::rc::Rc<FnDecl>>,
@@ -140,6 +142,7 @@ impl<'a> Interpreter<'a> {
     pub fn new(
         host: &'a HostRegistry,
         print: Arc<dyn Fn(&str) + Send + Sync>,
+        write: Arc<dyn Fn(&str) + Send + Sync>,
         script: Arc<ScriptInner>,
         limits: Limits,
     ) -> Self {
@@ -164,12 +167,14 @@ impl<'a> Interpreter<'a> {
             script: script.clone(),
             host: Arc::new(host.clone()),
             print: print.clone(),
+            write: write.clone(),
             active_threads: std::sync::atomic::AtomicUsize::new(0),
             state: None,
         });
         Self {
             host,
             print,
+            write,
             script_arc: script,
             fns,
             env: Env::new(),
@@ -1675,12 +1680,14 @@ impl<'a> Interpreter<'a> {
         let host = ctx.host.clone();
         let script = ctx.script.clone();
         let print = ctx.print.clone();
+        let write = ctx.write.clone();
         let task_inner = inner.clone();
         let spawned = std::thread::Builder::new()
             .name("ntek-task".to_string())
             .stack_size(RECOMMENDED_STACK_BYTES)
             .spawn(move || {
-                let mut child = Interpreter::new(&host, print.clone(), script, limits);
+                let mut child =
+                    Interpreter::new(&host, print.clone(), write.clone(), script, limits);
                 child.ctx = ctx.clone();
                 let body_result = child.call_closure_task(&closure, Vec::new(), span);
                 let sub = child.finish_and_refresh();
@@ -1927,6 +1934,35 @@ impl<'a> Interpreter<'a> {
             }
             "str" => {
                 return stdlib::math("str", &values, e.span, &self.limits).map_err(EvalError::from);
+            }
+            "write" => {
+                // String literals with `{}` placeholders were already turned
+                // into one template string by the parser.
+                let Some(value) = values.into_iter().next() else {
+                    return Err(Error::runtime("write expects a value", Some(e.span)).into());
+                };
+                let line = match value {
+                    Value::Str(text) => text,
+                    other => other.to_string().into(),
+                };
+                let writed = self
+                    .ctx
+                    .output_bytes
+                    .fetch_add(line.len() + 1, std::sync::atomic::Ordering::Relaxed)
+                    + line.len()
+                    + 1;
+                if writed > self.limits.max_output_bytes {
+                    return Err(Error::runtime(
+                        format!(
+                            "script writed more than {} bytes",
+                            self.limits.max_output_bytes
+                        ),
+                        Some(e.span),
+                    )
+                    .into());
+                }
+                (self.write)(&line);
+                return Ok(Value::Void);
             }
             "print" => {
                 // String literals with `{}` placeholders were already turned

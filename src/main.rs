@@ -21,13 +21,15 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// The wordmark, as braille art of the logo (blue), and its wavy
 /// underline (red) - see `print_version`.
 const WORDMARK: &[&str] = &[
-    "                                  ",
-    "            ⢠⣶⡆        ⢠⣾⢿⣷⡀      ",
-    "          ⢀⣀⣼⣿⣧⣤⡀      ⣿⡏ ⣿⡇      ",
-    " ⣠⣴⣾⣷⣤⣶⣿⣷⡆⠸⠿⣿⣿⠛⠛⠁⣠⣾⠿⣷⣆ ⣿⡇⣼⣟⣠⣤⡀    ",
-    "⠰⣿⠏⠈⣿⣿⠁ ⣿⡟  ⣿⣿  ⢸⣿⡇⣠⣿⠏ ⣿⣿⣿⠋⠉⣿⣿    ",
-    "   ⢰⣿⡇  ⣿⣇ ⣰⣿⣿⡄ ⢸⣿⣿⡟⠁⢀⣴⣿⣿⠷⣶⣿⠛⠁ ⢀⣴⡄",
-    "   ⠸⣿⠃  ⠻⢿⣿⠟⠉⠻⢿⣿⠿⠛⠿⣿⣿⠿⠛⢿⣿ ⠙⠿⣿⣶⣾⡿⠟⠁",
+    "╭───--------------------------------------╮",
+    "│               ⢠⣶⡆        ⢠⣾⢿⣷⡀          │",
+    "│             ⢀⣀⣼⣿⣧⣤⡀      ⣿⡏ ⣿⡇          │",
+    "│    ⣠⣴⣾⣷⣤⣶⣿⣷⡆⠸⠿⣿⣿⠛⠛⠁⣠⣾⠿⣷⣆ ⣿⡇⣼⣟⣠⣤⡀        │",
+    "│   ⠰⣿⠏⠈⣿⣿⠁ ⣿⡟  ⣿⣿  ⢸⣿⡇⣠⣿⠏ ⣿⣿⣿⠋⠉⣿⣿        │",
+    "│      ⢰⣿⡇  ⣿⣇ ⣰⣿⣿⡄ ⢸⣿⣿⡟⠁⢀⣴⣿⣿⠷⣶⣿⠛⠁ ⢀⣴⡄    │",
+    "│      ⠸⣿⠃  ⠻⢿⣿⠟⠉⠻⢿⣿⠿⠛⠿⣿⣿⠿⠛⢿⣿ ⠙⠿⣿⣶⣾⡿⠟⠁    │",
+    "│                                         │",
+    "╰───--------------------------------------╯",
 ];
 
 /// `ntek --version`: the wordmark in blue over the red wave, then the
@@ -36,25 +38,36 @@ const WORDMARK: &[&str] = &[
 fn print_version() {
     use std::io::IsTerminal as _;
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    let paint = |text: &str, code: &str| {
+    let paint = |text: &str, code: &str, x: bool| {
         if color {
-            println!("\u{1b}[{code}m{text}\u{1b}[0m");
+            if x {
+                println!("\u{1b}[{code}m{text}\u{1b}[0m");
+            } else {
+                print!("\u{1b}[{code}m{text}\u{1b}[0m");
+            }
         } else {
-            println!("{text}");
+            if x {
+                println!("{text}");
+            } else {
+                print!("{text}");
+            }
         }
     };
-    for line in WORDMARK {
+    for (index, line) in WORDMARK.iter().enumerate() {
         // The logo's azure (truecolor; themes that lack it fall back to
         // their nearest blue).
-        paint(line, "38;2;27;129;245");
+        if index == WORDMARK.len() - 1 {
+            paint(line, "38;2;27;129;245", false);
+        } else {
+            paint(line, "38;2;27;129;245", true);
+        }
     }
-    let line = format!(" version:{}", env!("CARGO_PKG_VERSION"));
-    let p = WORDMARK[0].len();
-    let p = (p - line.len()) / 2;
-    println!(" ");
+    let line = format!(" version: {} ", env!("CARGO_PKG_VERSION"));
+    let p = WORDMARK[0].chars().count();
+    let p = (p / 2 - line.chars().count() / 2) - 1;
     println!(
-        "\u{001b}[38;2;255;38;38m{pad}{line}{pad}\u{001b}[0m",
-        pad = " ".repeat(p)
+        "\r{pad}\u{001b}[38;2;255;38;38m{line}\u{001b}[0m{pad}",
+        pad = "\t".repeat(2)
     );
 }
 

@@ -1,0 +1,4 @@
+for x in 0..100 {
+  write("{} Load", "=".repeat(x));
+  sleep_ms(10);
+}

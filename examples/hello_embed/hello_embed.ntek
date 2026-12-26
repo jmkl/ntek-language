@@ -1,0 +1,25 @@
+json Data = {
+  name: str,
+  age: int
+};
+config("Something", 6);
+
+for_each(
+   ["task1", "task2", "task3"],
+  | task | {
+    print("doing task: {}", task);
+    match task {
+      "task1" => {
+        print("{}", "+".repeat(20));
+        print("doing task 1");
+        for x in 0..=100 {
+          lprint(fmt("{}% {}{}", x, "|".repeat(x), ".".repeat(100 - x)));
+          sleep_ms(10);
+        }
+        print("");
+        print("{} done...", task);
+      }
+      _ => print("doing unknown task {}", task)
+    }
+  }
+);

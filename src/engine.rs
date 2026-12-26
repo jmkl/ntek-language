@@ -1,6 +1,7 @@
 //! The embedding API (spec §15): the one type host applications touch.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::ast::{ModuleInfo, Program, Stmt, StmtKind};
@@ -112,6 +113,7 @@ pub fn global_module_dir() -> Option<PathBuf> {
 pub struct Engine {
     host: HostRegistry,
     print: Arc<dyn Fn(&str) + Send + Sync>,
+    write: Arc<dyn Fn(&str) + Send + Sync>,
     limits: Limits,
     loader: Option<ModuleLoader>,
     abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -136,6 +138,10 @@ impl Engine {
         Self {
             host: HostRegistry::default(),
             print: Arc::new(|line: &str| println!("{line}")),
+            write: Arc::new(|line: &str| {
+                print!("\r\x1B[2K{line}");
+                _ = std::io::stdout().flush();
+            }),
             limits: Limits::default(),
             loader: None,
             abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -860,6 +866,7 @@ impl Engine {
         Interpreter::new(
             &self.host,
             self.print.clone(),
+            self.write.clone(),
             script.inner.clone(),
             self.limits,
         )
@@ -884,6 +891,7 @@ impl Engine {
         Interpreter::new(
             &self.host,
             self.print.clone(),
+            self.write.clone(),
             script.inner.clone(),
             self.limits,
         )
@@ -907,6 +915,7 @@ impl Engine {
         Interpreter::new(
             &self.host,
             self.print.clone(),
+            self.write.clone(),
             script.inner.clone(),
             self.limits,
         )

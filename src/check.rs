@@ -76,6 +76,7 @@ const BUILTIN_FNS: &[&str] = &[
     "fmt",
     "str",
     "print",
+    "write",
     "typeof",
     "int",
     "float",
@@ -2560,6 +2561,7 @@ impl<'a> Checker<'a> {
                 }
                 return Ok(Type::Str);
             }
+            "write" => return self.check_write(e, args),
             "print" => return self.check_print(e, args),
             "typeof" => {
                 expect_arity(e, "typeof", args.len(), 1)?;
@@ -2758,6 +2760,17 @@ impl<'a> Checker<'a> {
         }
 
         Err(terr(format!("unknown function `{name}`"), e.span))
+    }
+    /// `write(value)`. String literals with `{}` placeholders were turned into
+    /// a single template expression by the parser, so by now `write` takes
+    /// exactly one value.
+    fn check_write(&mut self, e: &Expr, args: &[Expr]) -> Result<Type> {
+        expect_arity(e, "write", args.len(), 1)?;
+        let t = self.check_expr(&args[0], None)?;
+        if t == Type::Void {
+            return Err(terr("cannot write a `void` value", args[0].span));
+        }
+        Ok(Type::Void)
     }
 
     /// `print(value)`. String literals with `{}` placeholders were turned into
