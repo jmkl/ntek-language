@@ -43,13 +43,40 @@ only the host registry, the print sink and the `@global` store.
 Scripts never panic the host: `compile` and `run` return
 `ntek::Result<_, ntek::Error>` with structured errors.
 
-For editor support, an app can write its host-function declarations as an
-`ntek-lsp.json` the language server discovers:
+## Editor support: name your app
+
+After registering everything, name the app:
 
 ```rust
-engine.write_host_manifest(std::path::Path::new("app/ntek-lsp.json"))?;
+engine.set_app_name("gallery_app");
+engine.compile_file(&config_dir.join("config.ntek"))?;
 ```
 
-`host_manifest_json()` gives the same content as a string, and
-`host_signatures_value()` just the declarations array (for a
-`hostFunctionsCommand`).
+No manifest file to write or keep in sync yourself. On every file
+compile (`compile_at` / `compile_file`), before checking, the engine
+writes `<global module dir>/hosts/gallery_app.json` — on Windows
+`%APPDATA%\ntek\hosts\gallery_app.json`, with `$NTEK_MODULE_DIR`
+overriding the base directory. The file contains the app name, the
+`roots` (folders of scripts compiled so far that still exist), your
+host `types`, and `hostFunctions` generated from the live registry,
+so editor signatures cannot drift from runtime ones. The name must
+be non-empty ASCII letters, digits, `_` or `-` (anything else is a
+host programming error and panics).
+
+The language server applies a manifest only to scripts in or below
+one of its roots (the most specific root wins; ties merge), re-reads
+it from disk on every request — so the next compile updates the
+editor with no restart — and app declarations win name collisions
+over the standard and manually declared ones. App manifests are
+data-only: a `hostFunctionsCommand` inside one is never executed.
+If the app and the language server see different global module
+directories, point the server at the right place with
+`initializationOptions.hostsDir`.
+
+> **Deprecated:** the previous manual approaches — writing an
+> `ntek-lsp.json` yourself (`write_host_manifest` /
+> `host_manifest_json`), declaring functions through
+> `initializationOptions`, a project manifest's
+> `hostFunctionsCommand`, and `extraManifestDirs` — still work in
+> current builds, but they are deprecated and subject to deletion.
+> Migrate to `set_app_name`.

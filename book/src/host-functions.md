@@ -28,9 +28,10 @@ Other pieces:
   calling it at runtime is an error.
 - `set_host_doc(name, "hover text")` attaches documentation (shown
   by the language server; it rides along in `host_signatures`).
-- `host_signatures()` lists everything registered, sorted by name —
-  hosts use it to emit editor declarations that cannot drift from
-  the runtime.
+- `host_signatures()` lists everything registered, sorted by name.
+  With `engine.set_app_name(..)`, the editor manifest is generated
+  from it automatically (see Embedding); emitting declarations by
+  hand is the deprecated approach.
 - `call_host_fn(name, &args)` calls one from Rust (handy in tests).
 - `has_fn(name)` checks a registration.
 

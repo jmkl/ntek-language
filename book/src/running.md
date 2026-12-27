@@ -52,6 +52,24 @@ ntek help --write      dump the reference to %APPDATA%/ntek/builtins.md
 The same documentation feeds the editor's hover and completion, so
 `ntek help` and the language server never disagree.
 
+## Formatting code
+
+The language server formats the whole document on demand (format
+on save). A standalone `//#[skip_format]` comment exempts the next
+declaration or statement — it is copied verbatim, so hand-aligned
+tables keep their alignment while the rest of the file formats
+normally:
+
+```ntek
+//#[skip_format]
+fn key_sequences(): json {
+  return {
+    "C-S-a": { label: "Activate Tab 1",  action : defer activate_tab(0) },
+    "w":     { label: "Toggle GPT",      action : defer toggle_webview() },
+  };
+}
+```
+
 ## Other commands
 
 ```text

@@ -1095,12 +1095,21 @@ q/esc/ctrl-c cancels to `none`.
 Editors always know this standard IO surface: the language server
 generates it from the same registry the `ntek` CLI registers, so it
 cannot drift. Host-_specific_ signatures (beyond the standard IO set)
-come from a `ntek-lsp.json` manifest (searched upward from the edited file)
-and/or editor `initializationOptions`, each optionally carrying a
-`hostFunctionsCommand` whose stdout is a declarations array (see
-Section 15); later declarations win name collisions. Hosts generate
-that array from their actual registry (`Engine::host_signatures`); the
-`ntek` CLI prints its IO declarations via `ntek dump-hosts`.
+come from the host's app manifest: a host that names itself with
+`Engine::set_app_name` gets `<global module dir>/hosts/<name>.json`
+written on every file compile (before checking), containing the app
+name, the roots (folders of scripts compiled so far that still
+exist), host types, and `hostFunctions` generated from its live
+registry. The language server applies a manifest only to scripts
+under one of its roots (most specific root wins, ties merge),
+re-reads it per request, and lets app declarations win collisions;
+app manifests are data-only (`hostFunctionsCommand` inside one is
+never executed). The `ntek` CLI prints its IO declarations via
+`ntek dump-hosts`. The older manual mechanisms — a hand-written
+`ntek-lsp.json` (searched upward from the edited file), editor
+`initializationOptions` declarations, a manifest
+`hostFunctionsCommand`, and `extraManifestDirs` — are deprecated
+and subject to deletion.
 
 ### 11.6 Threads: `spawn`, `task<T>`, and `sleep_ms`
 
@@ -1325,6 +1334,12 @@ The host API (`Engine`) supports:
   (sticky until `reset()`; per-engine, so a shared engine's
   concurrent runs cancel together; a host function blocked in its
   own work is not interrupted mid-call).
+- Naming the app (`set_app_name`) so file compiles publish an editor
+  manifest (`hosts/<name>.json` in the global module dir) with the
+  app's roots, host types, and registry-generated signatures for the
+  language server. Writing `ntek-lsp.json` manifests by hand
+  (`write_host_manifest`) is the deprecated predecessor, subject to
+  deletion.
 - Declaring opaque host-defined types (`register_host_type`) that
   scripts use nominally in annotations (`let w: Window = ...`).
   Values cross via `Value::host(name, rust_value)` /

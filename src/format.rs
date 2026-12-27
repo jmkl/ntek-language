@@ -15,6 +15,12 @@
 //! - blank lines between elements are preserved (collapsed to one max),
 //!   trailing whitespace is trimmed, and the file ends with a newline.
 //!
+//! A standalone `//#[skip_format]` comment exempts the following
+//! declaration or statement from formatting: it is copied from the
+//! source verbatim (relative indentation preserved), while the rest
+//! of the file formats normally. Useful for hand-aligned tables of
+//! key bindings and the like.
+//!
 //! Comments and the contents of backtick template strings (including
 //! `${...}` bodies) are preserved verbatim: a template's leading
 //! whitespace is string content, not indentation. `@js` bodies are the
@@ -98,6 +104,39 @@ fn reindent_js_block(text: &str, indent: usize, indent_width: usize) -> String {
                 .unwrap_or(lines[last])
                 .trim_end(),
         );
+    }
+    out
+}
+
+/// Re-indent a verbatim (`#[skip_format]`) slice: the first line is
+/// already positioned by the caller, later lines are shifted by the
+/// difference between the original and new starting columns so their
+/// relative indentation (alignment) is preserved exactly.
+fn shift_verbatim(text: &str, orig_col: usize, new_col: usize) -> String {
+    if orig_col == new_col {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if idx == 0 {
+            out.push_str(line);
+        } else if line.trim().is_empty() {
+            // Blank line: emit nothing (no trailing whitespace).
+        } else if new_col > orig_col {
+            out.push_str(&" ".repeat(new_col - orig_col));
+            out.push_str(line);
+        } else {
+            let mut skip = orig_col - new_col;
+            let mut s = line;
+            while skip > 0 && s.starts_with(' ') {
+                s = &s[1..];
+                skip -= 1;
+            }
+            out.push_str(s);
+        }
     }
     out
 }
@@ -550,6 +589,64 @@ impl<'a> Renderer<'a> {
         }
     }
 
+    fn node_start_byte(&self, node: &Node) -> usize {
+        match node {
+            Node::Leaf(i) => self.items[*i].start,
+            Node::Group { open, .. } => self.items[*open].start,
+        }
+    }
+
+    fn node_end_byte(&self, node: &Node) -> usize {
+        match node {
+            Node::Leaf(i) => self.items[*i].end,
+            Node::Group { close, .. } => self.items[*close].end,
+        }
+    }
+
+    /// Is this node a standalone `//#[skip_format]` directive comment?
+    fn is_skip_format_marker(&self, node: &Node) -> bool {
+        let Node::Leaf(i) = node else { return false };
+        let leaf = &self.items[*i];
+        matches!(leaf.kind, LeafKind::LineComment)
+            && leaf.text(self.source).trim_start_matches('/').trim() == "#[skip_format]"
+    }
+
+    /// Exclusive end index of the item starting at `start` in a
+    /// sequence: through its first closing-brace group (plus a
+    /// following `;`) or its first `;`, whichever comes first.
+    fn skip_item_end(&self, nodes: &[Node], start: usize) -> usize {
+        for j in start..nodes.len() {
+            match &nodes[j] {
+                Node::Group { close, .. }
+                    if matches!(
+                        self.items[*close].kind,
+                        LeafKind::Tok(TokenKind::RBrace)
+                    ) =>
+                {
+                    let mut e = j + 1;
+                    if e < nodes.len() {
+                        if let Node::Leaf(i) = &nodes[e] {
+                            if matches!(
+                                self.items[*i].kind,
+                                LeafKind::Tok(TokenKind::Semi)
+                            ) {
+                                e += 1;
+                            }
+                        }
+                    }
+                    return e;
+                }
+                Node::Leaf(i)
+                    if matches!(self.items[*i].kind, LeafKind::Tok(TokenKind::Semi)) =>
+                {
+                    return j + 1;
+                }
+                _ => {}
+            }
+        }
+        nodes.len()
+    }
+
     fn newline_indent(&self, out: &mut String, col: &mut usize, indent: usize, blank: bool) {
         if blank {
             out.push('\n');
@@ -577,7 +674,37 @@ impl<'a> Renderer<'a> {
         let mut need_newline = false;
         let mut prev_separator = false;
 
+        // `//#[skip_format]` markers: map the first node after a marker
+        // (skipping further markers) to (end index, source byte range)
+        // of the declaration/statement to emit verbatim.
+        let mut skip_at: Vec<Option<(usize, usize, usize)>> = vec![None; nodes.len()];
+        for i in 0..nodes.len() {
+            if !self.is_skip_format_marker(&nodes[i]) {
+                continue;
+            }
+            let mut target = i + 1;
+            while target < nodes.len() && self.is_skip_format_marker(&nodes[target]) {
+                target += 1;
+            }
+            if target < nodes.len() && skip_at[target].is_none() {
+                let end = self.skip_item_end(nodes, target);
+                if end > target {
+                    skip_at[target] = Some((
+                        end,
+                        self.node_start_byte(&nodes[target]),
+                        self.node_end_byte(&nodes[end - 1]),
+                    ));
+                }
+            }
+        }
+        let mut skip_until = 0usize;
+
         for (idx, node) in nodes.iter().enumerate() {
+            if idx > 0 && idx < skip_until {
+                // Inside a verbatim region: already emitted as source text.
+                prev_end_line = Some(self.node_end_line(node));
+                continue;
+            }
             let first = self.first_kind(node).clone();
             let start_line = self.node_start_line(node);
             let blank = prev_end_line.is_some_and(|l| start_line > l + 1);
@@ -647,7 +774,31 @@ impl<'a> Renderer<'a> {
                 // handle it in the multiline branch of render_node.
             }
 
-            let _was_multiline_group = self.render_node(node, indent, out, col, st);
+            let mut skipped_to: Option<usize> = None;
+            let _was_multiline_group = if let Some((end, bs, be)) = skip_at[idx] {
+                skipped_to = Some(end);
+                skip_until = end;
+                let text = &self.source[bs..be];
+                let line_start = self.source[..bs].rfind('\n').map(|p| p + 1).unwrap_or(0);
+                let orig_col = self.source[line_start..bs].chars().count();
+                out.push_str(&shift_verbatim(text, orig_col, *col));
+                *col = out.rsplit('\n').next().unwrap_or("").chars().count();
+                st.prev2 = st.prev.clone();
+                st.prev = Some(match &nodes[end - 1] {
+                    Node::Group { close, .. } => match &self.items[*close].kind {
+                        LeafKind::Tok(k) => Prev::Close(k.clone()),
+                        _ => Prev::Comment,
+                    },
+                    Node::Leaf(i) => match &self.items[*i].kind {
+                        LeafKind::Tok(k) => Prev::Tok(k.clone()),
+                        _ => Prev::Comment,
+                    },
+                });
+                st.emitted = true;
+                true
+            } else {
+                self.render_node(node, indent, out, col, st)
+            };
 
             // A comma inside a generic argument list (`result<User, str>`)
             // is not an element separator.
@@ -665,6 +816,12 @@ impl<'a> Renderer<'a> {
                 || prev_separator
                 || (matches!(first, LeafKind::BlockComment) && own_line)
                 || matches!(node, Node::Group { close, .. } if matches!(self.items[*close].kind, LeafKind::Tok(TokenKind::RBrace)));
+            if skipped_to.is_some() {
+                // The verbatim region already ended its last line; the
+                // next element starts fresh below it.
+                prev_separator = true;
+                need_newline = true;
+            }
             prev_end_line = Some(self.node_end_line(node));
         }
     }
@@ -948,6 +1105,37 @@ mod tests {
             fmt(src),
             "// top\n\nfn f() {\n    // inside\n    x();\n\n    y();\n}\n"
         );
+    }
+
+    #[test]
+    fn skip_format_preserves_declaration_verbatim() {
+        // Hand-aligned key table: the whole function (including its
+        // 2-space indent and odd spacing) survives untouched, while
+        // code around it is formatted normally.
+        let src = "let x=1;\n//#[skip_format]\nfn key_sequences(): json {\n  return {\n    \"C-S-a\": { label: \"Activate Tab 1\",  action : defer activate_tab(0) },\n    \"w\":     { label: \"Toggle GPT\",      action : defer toggle_webview() },\n  };\n}\nlet y=2;\n";
+        assert_eq!(
+            fmt(src),
+            "let x = 1;\n//#[skip_format]\nfn key_sequences(): json {\n  return {\n    \"C-S-a\": { label: \"Activate Tab 1\",  action : defer activate_tab(0) },\n    \"w\":     { label: \"Toggle GPT\",      action : defer toggle_webview() },\n  };\n}\nlet y = 2;\n"
+        );
+    }
+
+    #[test]
+    fn skip_format_duplicate_markers_and_statement() {
+        // Two markers in a row still target the same declaration, and
+        // the directive also works for a single statement in a block.
+        let src = "//#[skip_format]\n//#[skip_format]\nfn f() {\nlet   a   =   1;\n        let b = 2;\n}\n";
+        assert_eq!(fmt(src), src);
+
+        let src = "fn f() {\n//#[skip_format]\nlet   a   =   1;\nlet b=2;\n}\n";
+        assert_eq!(
+            fmt(src),
+            "fn f() {\n    //#[skip_format]\n    let   a   =   1;\n    let b = 2;\n}\n"
+        );
+    }
+
+    #[test]
+    fn skip_format_dangling_marker_is_harmless() {
+        assert_eq!(fmt("let x=1;\n//#[skip_format]\n"), "let x = 1;\n//#[skip_format]\n");
     }
 
     #[test]
