@@ -2841,13 +2841,17 @@ impl<'a> Interpreter<'a> {
         args: Vec<Option<Value>>,
         span: Option<Span>,
     ) -> std::result::Result<Value, EvalError> {
-        let key = own_key(self.script(), decl.name.span.file, &decl.name.name);
-        let ret = self
-            .script()
-            .info
-            .functions
-            .get(&key)
-            .map(|sig| sig.ret.clone());
+        let script = self.script();
+        let file = decl.name.span.file;
+        let name = decl.name.name.as_str();
+        // Only module functions need a qualified key built for the lookup.
+        let sig = match script.program.modules.get(file as usize) {
+            Some(m) if !m.prefix.is_empty() => {
+                script.info.functions.get(&own_key(script, file, name))
+            }
+            _ => script.info.functions.get(name),
+        };
+        let ret = sig.map(|sig| sig.ret.clone());
         let pushed = ret.is_some();
         if let Some(ret) = ret {
             self.fn_rets.push(ret);
@@ -2865,29 +2869,35 @@ impl<'a> Interpreter<'a> {
         args: Vec<Option<Value>>,
         span: Option<Span>,
     ) -> std::result::Result<Value, EvalError> {
-        // Defaults are evaluated now (call time), before any parameter is
-        // visible, so they only see globals. `None` slots are unbound
-        // parameters (named-argument calls may skip defaulted ones).
-        let mut supplied = args.into_iter();
-        let mut bound = Vec::with_capacity(decl.params.len());
-        for p in &decl.params {
-            let v = match supplied.next() {
-                Some(Some(v)) => v,
-                _ => match &p.default {
-                    Some(d) => self.eval_expr(d)?,
-                    None => {
-                        return Err(Error::runtime(
-                            format!("missing argument `{}`", p.name.name),
-                            span,
-                        )
-                        .into());
-                    }
-                },
-            };
-            bound.push((p.name.name.as_str(), v));
-        }
-        for (name, v) in bound {
-            self.env.declare(name, v, true);
+        if args.len() == decl.params.len() && args.iter().all(Option::is_some) {
+            for (p, v) in decl.params.iter().zip(args.into_iter().flatten()) {
+                self.env.declare(&p.name.name, v, true);
+            }
+        } else {
+            // Defaults are evaluated now (call time), before any parameter is
+            // visible, so they only see globals. `None` slots are unbound
+            // parameters (named-argument calls may skip defaulted ones).
+            let mut supplied = args.into_iter();
+            let mut bound = Vec::with_capacity(decl.params.len());
+            for p in &decl.params {
+                let v = match supplied.next() {
+                    Some(Some(v)) => v,
+                    _ => match &p.default {
+                        Some(d) => self.eval_expr(d)?,
+                        None => {
+                            return Err(Error::runtime(
+                                format!("missing argument `{}`", p.name.name),
+                                span,
+                            )
+                            .into());
+                        }
+                    },
+                };
+                bound.push((p.name.name.as_str(), v));
+            }
+            for (name, v) in bound {
+                self.env.declare(name, v, true);
+            }
         }
         let returns_a_value = self.fn_rets.last().is_some_and(|t| *t != Type::Void);
         match self.exec_block(&decl.body)? {

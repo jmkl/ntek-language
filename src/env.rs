@@ -77,7 +77,7 @@ impl Env {
     /// Begin a call frame (with one fresh scope for parameters).
     pub fn enter_frame(&mut self) {
         self.frame_starts.push(self.scopes.len());
-        self.scopes.push(Vec::new());
+        self.push_scope();
     }
 
     /// Discard the current call frame and every scope opened inside it.
