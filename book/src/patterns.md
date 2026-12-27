@@ -54,6 +54,7 @@ Prints `action: print`, `true`, `false`.
 | `ok(p)` / `err(p)` | the success / error half of a result |
 | `A \| B` | either alternative (alternatives cannot bind variables) |
 | `(p)` | grouping |
+| `(p, q)` | a tuple, element-wise (also `(p,)` for a 1-tuple; against dynamic `json`, an array) |
 
 ```ntek
 fn describe(v: option<int>): str {
@@ -109,5 +110,6 @@ let word: str = match n {
 
 Prints `two`.
 
-Tuples are not a match pattern yet: destructure them with `let`
-first (see Tuples).
+Tuple patterns nest inside the other pattern forms — `ok((q, r))`
+destructures the success value of a result directly. The same
+patterns work in `if let`, and `else if let` chains work too:

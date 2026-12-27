@@ -43,5 +43,18 @@ print("{} {}", q, r);         // 3 2
 
 Tuples serialize to JSON as arrays, and `decode<tuple<...>>(json)`
 reads them back. There is no empty tuple — use `void` or `option`
-for “no value” — and tuples are not a `match` pattern yet:
-destructure with `let`, or read elements with `.0` / `[0]`.
+for “no value”.
+
+Tuples also work as patterns in `match` and `if let`, including
+nested inside `some(...)` / `ok(...)`:
+
+```ntek
+let pair: tuple<option<int>, option<int>> = (some(1), some(2));
+match pair {
+    (some(a), some(b)) => print("{} {}", a, b),
+    _ => print("missing"),
+}
+```
+
+Prints `1 2`. Against a dynamic `json` value a tuple pattern
+matches an array element-wise.

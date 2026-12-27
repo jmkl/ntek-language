@@ -76,6 +76,7 @@ ntek - embedded scripting language for JSON
 
 USAGE:
     ntek run   [options] <file> [args...]    type-check and execute a script
+ntek fmt   [--check] <file>...           format files in place (--check: fail if any would change)
     ntek check [options] <file>              type-check a script without executing it
     ntek help [category] [--write]           list built-ins and their documentation
     ntek dump-hosts                          print IO host-function declarations as JSON
@@ -134,7 +135,7 @@ fn real_main() -> ExitCode {
     if let Some(first) = args.first().map(String::as_str) {
         if !matches!(
             first,
-            "run" | "check" | "help" | "dump-hosts" | "associate" | "--version" | "-V"
+            "run" | "check" | "fmt" | "help" | "dump-hosts" | "associate" | "--version" | "-V"
         ) && (first.ends_with(".ntek") || Path::new(first).exists())
         {
             args.insert(0, "run".to_string());
@@ -199,6 +200,9 @@ fn real_main() -> ExitCode {
     }
     if command == "help" {
         return help_command(&args[1..]);
+    }
+    if command == "fmt" {
+        return fmt_command(&args[1..]);
     }
     if command != "run" && command != "check" {
         return usage_error(&format!("unknown command `{command}`"));
@@ -681,6 +685,62 @@ mod help_tests {
     }
 }
 
+/// `ntek fmt [--check] <file>...`: format each file in place with the
+/// same token formatter the language server uses (honoring
+/// `//#[skip_format]` blocks). `--check` writes nothing and exits 1
+/// if any file would change, for CI. All files are attempted;
+/// failures are reported per file.
+fn fmt_command(args: &[String]) -> ExitCode {
+    let mut check = false;
+    let mut files: Vec<&str> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--check" => check = true,
+            "--help" | "-h" => {
+                println!("Usage: ntek fmt [--check] <file>...");
+                return ExitCode::SUCCESS;
+            }
+            flag if flag.starts_with("--") => {
+                return usage_error(&format!("unknown option `{flag}` for fmt"));
+            }
+            file => files.push(file),
+        }
+    }
+    if files.is_empty() {
+        return usage_error("fmt needs at least one file");
+    }
+    let mut failed = false;
+    for path in files {
+        let source = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: cannot read `{path}`: {e}");
+                failed = true;
+                continue;
+            }
+        };
+        let formatted = match ntek::format::format_source(&source) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("error: cannot format `{path}`: {e}");
+                failed = true;
+                continue;
+            }
+        };
+        if formatted == source {
+            continue;
+        }
+        if check {
+            eprintln!("{path}: would be reformatted");
+            failed = true;
+        } else if let Err(e) = std::fs::write(path, &formatted) {
+            eprintln!("error: cannot write `{path}`: {e}");
+            failed = true;
+        }
+    }
+    ExitCode::from(if failed { 1 } else { 0 })
+}
+
 fn run_file(
     path: &str,
     check_only: bool,
@@ -750,5 +810,43 @@ fn run_file(
             eprintln!("{}", e.render(&source, path));
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod fmt_tests {
+    use super::fmt_command;
+    use std::process::ExitCode;
+
+    fn temp_file(tag: &str, content: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("ntek-fmt-{tag}-{}.ntek", std::process::id()));
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn fmt_check_then_rewrite() {
+        let path = temp_file("check", "let x=1;\n");
+        let name = path.to_string_lossy().into_owned();
+        // --check: fails and leaves the file alone.
+        assert_eq!(
+            fmt_command(&["--check".into(), name.clone()]),
+            ExitCode::from(1)
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "let x=1;\n");
+        // Plain fmt: rewrites in place, then --check passes.
+        assert_eq!(fmt_command(&[name.clone()]), ExitCode::SUCCESS);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "let x = 1;\n");
+        assert_eq!(
+            fmt_command(&["--check".into(), name]),
+            ExitCode::SUCCESS
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fmt_missing_file_fails() {
+        let code = fmt_command(&["definitely-not-there-xyz123.ntek".into()]);
+        assert_eq!(code, ExitCode::from(1));
     }
 }

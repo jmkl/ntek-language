@@ -208,6 +208,9 @@ pub enum PatKind {
     Some(Box<Pat>),
     Ok(Box<Pat>),
     Err(Box<Pat>),
+    /// `(a, b)` — matches a tuple (or, for dynamic `json`, an array)
+    /// element-wise.
+    Tuple(Vec<Pat>),
     /// `A | B | C` (alternatives cannot bind variables)
     Or(Vec<Pat>),
 }
@@ -251,9 +254,10 @@ pub struct IfStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub enum IfCond {
     Expr(Expr),
-    /// `if let pattern = value { ... }`
+    /// `if let pattern = value { ... }` (same pattern language as
+    /// `match` arms)
     Let {
-        pattern: Pattern,
+        pattern: Pat,
         value: Expr,
     },
 }
@@ -262,17 +266,6 @@ pub enum IfCond {
 pub enum ElseBranch {
     Block(Block),
     If(IfStmt),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Pattern {
-    /// Plain identifier. Grammatically allowed; the checker must reject it
-    /// when matched against a non-option/result value (spec §9.4, §20).
-    Binding(Ident),
-    Some(Ident),
-    None,
-    Ok(Ident),
-    Err(Ident),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -416,10 +409,11 @@ pub enum ExprKind {
         label: Ident,
         expr: Box<Expr>,
     },
-    /// `ok(expr)` / `err(expr)` / `some(expr)` constructors.
+    /// `ok(expr)` / `err(expr)` / `some(expr)` constructors, and bare
+    /// `none` (no argument).
     Construct {
         kind: CtorKind,
-        arg: Box<Expr>,
+        arg: Option<Box<Expr>>,
     },
     /// `try expr` — evaluate, converting a raised error into `err(message)`.
     Try(Box<Expr>),
@@ -443,6 +437,7 @@ pub enum CtorKind {
     Ok,
     Err,
     Some,
+    None,
 }
 
 #[derive(Debug, Clone, PartialEq)]

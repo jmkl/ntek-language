@@ -1459,10 +1459,16 @@ impl<'a> Checker<'a> {
             }
             IfCond::Let { pattern, value } => {
                 let vt = self.check_expr(value, None)?;
-                match bind_pattern(pattern, &vt, value.span)? {
-                    Some((id, ty)) => self.check_block_binding(&i.then_block, &id, ty, false)?,
-                    None => self.check_block(&i.then_block)?,
+                let mut binds = Vec::new();
+                self.check_pat(pattern, &vt, &mut binds)?;
+                if vt == Type::Void && !binds.is_empty() {
+                    return Err(terr("cannot bind a `void` value", value.span));
                 }
+                let bindings: Vec<(Ident, Type)> = binds
+                    .into_iter()
+                    .map(|(name, ty)| (Ident { name, span: pattern.span }, ty))
+                    .collect();
+                self.check_block_bindings(&i.then_block, bindings, false)?;
             }
         }
         match i.else_branch.as_deref() {
@@ -1639,26 +1645,39 @@ impl<'a> Checker<'a> {
             // which call-site guards reject with a clear message).
             ExprKind::NamedArg { expr, .. } => self.check_expr(expr, expected),
             ExprKind::Construct { kind, arg } => match kind {
+                CtorKind::None => match expected {
+                    Some(Type::Option(_)) => Ok(expected.cloned().unwrap()),
+                    Some(Type::Json) => Ok(Type::Json),
+                    _ => Err(terr(
+                        "`none` needs an expected `option<…>` type (annotate the slot)",
+                        e.span,
+                    )),
+                },
                 CtorKind::Some => match expected {
                     Some(Type::Option(t)) => {
+                        let arg = arg.as_deref().expect("some(..) carries an argument");
                         self.check_expr_to(arg, t, "some value")?;
                         Ok(Type::Option(t.clone()))
                     }
                     Some(Type::Json) => {
+                        let arg = arg.as_deref().expect("some(..) carries an argument");
                         self.check_expr(arg, None)?;
                         Ok(Type::Json)
                     }
                     _ => {
+                        let arg = arg.as_deref().expect("some(..) carries an argument");
                         let t = self.check_expr(arg, None)?;
                         Ok(Type::Option(Box::new(t)))
                     }
                 },
                 CtorKind::Ok => match expected {
                     Some(Type::Result(t, _)) => {
+                        let arg = arg.as_deref().expect("ok(..) carries an argument");
                         self.check_expr_to(arg, t, "ok value")?;
                         Ok(expected.cloned().unwrap())
                     }
                     Some(Type::Json) => {
+                        let arg = arg.as_deref().expect("ok(..) carries an argument");
                         self.check_expr(arg, None)?;
                         Ok(Type::Json)
                     }
@@ -1669,10 +1688,12 @@ impl<'a> Checker<'a> {
                 },
                 CtorKind::Err => match expected {
                     Some(Type::Result(_, err_t)) => {
+                        let arg = arg.as_deref().expect("err(..) carries an argument");
                         self.check_expr_to(arg, err_t, "err value")?;
                         Ok(expected.cloned().unwrap())
                     }
                     Some(Type::Json) => {
+                        let arg = arg.as_deref().expect("err(..) carries an argument");
                         self.check_expr(arg, None)?;
                         Ok(Type::Json)
                     }
@@ -3033,6 +3054,31 @@ impl<'a> Checker<'a> {
                 }
                 _ => Err(mismatch("`err(..)`")),
             },
+            PatKind::Tuple(elems) => match ty {
+                Type::Tuple(ts) => {
+                    if ts.len() != elems.len() {
+                        return Err(terr(
+                            format!(
+                                "tuple has {} element(s), but the pattern binds {}",
+                                ts.len(),
+                                elems.len()
+                            ),
+                            pat.span,
+                        ));
+                    }
+                    for (p, t) in elems.iter().zip(ts.iter()) {
+                        self.check_pat(p, t, binds)?;
+                    }
+                    Ok(())
+                }
+                Type::Json => {
+                    for p in elems {
+                        self.check_pat(p, &Type::Json, binds)?;
+                    }
+                    Ok(())
+                }
+                _ => Err(mismatch("`(..)`")),
+            },
             PatKind::Or(alts) => {
                 for alt in alts {
                     let mut inner_binds = Vec::new();
@@ -3057,6 +3103,7 @@ impl<'a> Checker<'a> {
                 .info
                 .variant_patterns
                 .contains(&(pat.span.start, pat.span.end)),
+            PatKind::Tuple(elems) => elems.iter().all(|p| self.is_catch_all(p)),
             _ => false,
         }
     }
@@ -3639,41 +3686,6 @@ fn binary_type(op: BinaryOp, l: &Type, r: &Type) -> Option<Type> {
                 && (both_numeric || l == r || *l == Type::Json || *r == Type::Json);
             comparable.then_some(Type::Bool)
         }
-    }
-}
-
-/// What `if let <pattern> = <value>` binds, given the value's type.
-fn bind_pattern(p: &Pattern, vt: &Type, span: Span) -> Result<Option<(Ident, Type)>> {
-    let mismatch = |what: &str| {
-        terr(
-            format!("pattern `{what}` cannot match a value of type `{vt}`"),
-            span,
-        )
-    };
-    match p {
-        Pattern::Binding(id) => {
-            if *vt == Type::Void {
-                Err(terr("cannot bind a `void` value", span))
-            } else {
-                Ok(Some((id.clone(), vt.clone())))
-            }
-        }
-        Pattern::None => match vt {
-            Type::Option(_) => Ok(None),
-            _ => Err(mismatch("none")),
-        },
-        Pattern::Some(id) => match vt {
-            Type::Option(t) => Ok(Some((id.clone(), (**t).clone()))),
-            _ => Err(mismatch("some(..)")),
-        },
-        Pattern::Ok(id) => match vt {
-            Type::Result(t, _) => Ok(Some((id.clone(), (**t).clone()))),
-            _ => Err(mismatch("ok(..)")),
-        },
-        Pattern::Err(id) => match vt {
-            Type::Result(_, e) => Ok(Some((id.clone(), (**e).clone()))),
-            _ => Err(mismatch("err(..)")),
-        },
     }
 }
 

@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 
 use ntek::ast::{
     ArmBody, Block, ElseBranch, Expr, ExprKind, IfCond, IfStmt, LambdaBody, MatchArm, ObjectField,
-    Pat, PatKind, Pattern, Stmt, StmtKind, TemplatePiece,
+    Pat, PatKind, Stmt, StmtKind, TemplatePiece,
 };
 use ntek::builtin_docs::{BUILTIN_FUNCTIONS, METHODS};
 use ntek::check::resolve_type;
@@ -1889,18 +1889,9 @@ impl DefSearch<'_> {
         }
     }
 
-    /// Bindings from an `if let` pattern (`Pattern`, distinct from
-    /// match-arm `Pat`): every variant carries at most one identifier.
-    fn collect_if_pattern(&mut self, pat: &Pattern) {
-        let id = match pat {
-            Pattern::Binding(id) | Pattern::Some(id) | Pattern::Ok(id) | Pattern::Err(id) => id,
-            Pattern::None => return,
-        };
-        if self.found.is_none() && self.contains(id.span.start, id.span.end) {
-            self.found = Some((id.span.start, id.span.end));
-            self.hover = Some(id.name.clone());
-        }
-        self.bind(&id.name, (id.span.start, id.span.end), id.name.clone());
+    /// Bindings from an `if let` pattern (the same `Pat` as match arms).
+    fn collect_if_pattern(&mut self, pat: &Pat) {
+        self.collect_pattern(pat);
     }
 
     fn collect_pattern(&mut self, pat: &Pat) {
@@ -1914,6 +1905,11 @@ impl DefSearch<'_> {
             }
             PatKind::Some(inner) | PatKind::Ok(inner) | PatKind::Err(inner) => {
                 self.collect_pattern(inner)
+            }
+            PatKind::Tuple(elems) => {
+                for elem in elems {
+                    self.collect_pattern(elem);
+                }
             }
             PatKind::Or(alts) => {
                 for alt in alts {

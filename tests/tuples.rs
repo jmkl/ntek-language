@@ -203,3 +203,118 @@ fn tuples_work_inside_structures() {
     // A tuple in a json slot prints in tuple form, not array form.
     assert_eq!(out, ["1 a", "2 b", "(1, 2)"]);
 }
+
+#[test]
+fn tuple_patterns_in_match_and_if_let() {
+    let out = lines(
+        r#"
+        let pair: tuple<option<int>, option<int>> = (some(1), some(2));
+        match pair {
+            (some(a), some(b)) => print("{} {}", a, b),
+            (some(a), _) => print("only a={}", a),
+            (_, some(b)) => print("only b={}", b),
+            _ => print("none"),
+        }
+        if let (some(a), some(b)) = pair {
+            print("both {} {}", a, b);
+        } else {
+            print("missing");
+        }
+        let half: tuple<option<int>, option<int>> = (some(9), some(8));
+        match half {
+            (some(a), some(_)) => print("a={}", a),
+            _ => print("other"),
+        }
+        "#,
+    );
+    assert_eq!(out, ["1 2", "both 1 2", "a=9"]);
+}
+
+#[test]
+fn tuple_patterns_nested_literals_and_inside_variants() {
+    let out = lines(
+        r#"
+        let v: result<tuple<int, int>, str> = ok((3, 4));
+        match v {
+            ok((q, r)) => print("{} {}", q, r),
+            _ => print("err"),
+        }
+        match (1, (2, 3)) {
+            (1, (x, y)) => print("{} {}", x, y),
+            _ => print("no"),
+        }
+        match (5,) {
+            (only,) => print("{}", only),
+            _ => print("no"),
+        }
+        "#,
+    );
+    assert_eq!(out, ["3 4", "2 3", "5"]);
+}
+
+#[test]
+fn tuple_pattern_against_dynamic_json() {
+    let out = lines(
+        r#"
+        let j: json = [10, 20];
+        match j {
+            (a, b) => print("{} {}", a, b),
+        }
+        "#,
+    );
+    assert_eq!(out, ["10 20"]);
+}
+
+#[test]
+fn tuple_pattern_errors() {
+    // arity mismatch (same wording as let destructuring)
+    let e = err_of(
+        r#"
+        let t = (1, 2);
+        match t {
+            (a, b, c) => print("{}", a),
+            _ => print("x"),
+        }
+        "#,
+    );
+    assert!(
+        e.contains("tuple has 2 element(s), but the pattern binds 3"),
+        "{e}"
+    );
+
+    // tuple pattern against a non-tuple
+    let e = err_of(
+        r#"
+        let x = 5;
+        match x {
+            (a, b) => print("{}", a),
+            _ => print("x"),
+        }
+        "#,
+    );
+    assert!(e.contains("cannot match a value of type `int`"), "{e}");
+
+    // element type mismatch
+    let e = err_of(
+        r#"
+        let t: tuple<int, str> = (1, "s");
+        match t {
+            ("lit", b) => print("{}", b),
+            _ => print("x"),
+        }
+        "#,
+    );
+    assert!(e.contains("cannot match a value of type `int`"), "{e}");
+
+    // grouping still groups: `(some(a))` binds like `some(a)`
+    let out = lines(
+        r#"
+        let v = some(7);
+        match v {
+            (some(a)) => print("{}", a),
+            _ => print("no"),
+        }
+        "#,
+    );
+    assert_eq!(out, ["7"]);
+}

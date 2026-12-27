@@ -1106,6 +1106,32 @@ fn ok_err_some_constructors() {
     // err() against an option slot is a type error.
     let e = run("let x: option<int> = err(\"x\");").unwrap_err();
     assert!(e.message.contains("needs an expected `result<…>`"), "{e}");
+
+    // Bare `none` is the empty option, given an annotated option slot.
+    let (v, _) = run("let x: option<int> = none; return x;").unwrap();
+    assert_eq!(v, Value::Option(None));
+    let (v, _) = run("fn f(): option<int> { return none; } return f();").unwrap();
+    assert_eq!(v, Value::Option(None));
+    // Without an expected option type it cannot infer the element type.
+    let e = run("let x = none;").unwrap_err();
+    assert!(e.message.contains("needs an expected `option<…>`"), "{e}");
+    // Against a non-option slot it is a type error.
+    let e = run("let x: int = none;").unwrap_err();
+    assert!(e.message.contains("needs an expected `option<…>`"), "{e}");
+}
+
+#[test]
+fn else_if_let_chains() {
+    let out = lines(
+        r#"
+        let a: option<int> = some(1);
+        let b: option<int> = none;
+        if let some(n) = a { print("some {n}"); } else if let none = a { print("none"); } else { print("other"); }
+        if let some(n) = b { print("some {n}"); } else if let none = b { print("is none"); } else { print("other"); }
+        if let some(n) = b { print("some"); } else if let some(m) = a { print("second some {m}"); }
+        "#,
+    );
+    assert_eq!(out, ["some 1", "is none", "second some 1"]);
 }
 
 #[test]

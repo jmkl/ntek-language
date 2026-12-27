@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::ast::{
     ArmBody, AssignOp, BinaryOp, BindPat, Block, ElseBranch, Expr, ExprKind, FnDecl, Ident, IfCond,
-    IfStmt, JsDecl, LambdaBody, MatchArm, ObjectField, Pat, PatKind, Pattern, Stmt, StmtKind,
+    IfStmt, JsDecl, LambdaBody, MatchArm, ObjectField, Pat, PatKind, Stmt, StmtKind,
     TemplatePiece, UnaryOp,
 };
 use crate::check::{
@@ -1184,18 +1184,24 @@ impl<'a> Interpreter<'a> {
     }
 
     fn exec_if(&mut self, i: &IfStmt) -> std::result::Result<Flow, EvalError> {
-        // Outer `None`: branch not taken. Inner: optional pattern binding.
-        let outcome: Option<Option<(String, Value)>> = match &i.cond {
+        // `None`: branch not taken. `Some(binds)`: taken, with the
+        // pattern bindings (empty for a plain boolean condition).
+        let outcome: Option<Vec<(String, Value)>> = match &i.cond {
             IfCond::Expr(c) => {
                 if self.eval_bool(c)? {
-                    Some(None)
+                    Some(Vec::new())
                 } else {
                     None
                 }
             }
             IfCond::Let { pattern, value } => {
                 let v = self.eval_expr(value)?;
-                match_pattern(pattern, v)
+                let mut binds = Vec::new();
+                if self.match_pat(pattern, &v, &mut binds) {
+                    Some(binds)
+                } else {
+                    None
+                }
             }
         };
         match outcome {
@@ -1593,11 +1599,18 @@ impl<'a> Interpreter<'a> {
             // reaching one here just evaluates the value.
             ExprKind::NamedArg { expr, .. } => self.eval_expr(expr),
             ExprKind::Construct { kind, arg } => {
+                if *kind == crate::ast::CtorKind::None {
+                    return Ok(Value::Option(None));
+                }
+                let arg = arg
+                    .as_deref()
+                    .expect("ok/err/some constructors carry an argument");
                 let v = self.eval_expr(arg)?;
                 Ok(match kind {
                     crate::ast::CtorKind::Ok => Value::Result(Ok(Box::new(v))),
                     crate::ast::CtorKind::Err => Value::Result(Err(Box::new(v))),
                     crate::ast::CtorKind::Some => Value::Option(Some(Box::new(v))),
+                    crate::ast::CtorKind::None => unreachable!("handled above"),
                 })
             }
             ExprKind::Try(inner) => match self.eval_expr(inner) {
@@ -2501,6 +2514,13 @@ impl<'a> Interpreter<'a> {
             (PatKind::Some(p), Value::Option(Some(b))) => self.match_pat(p, b, binds),
             (PatKind::Ok(p), Value::Result(Ok(b))) => self.match_pat(p, b, binds),
             (PatKind::Err(p), Value::Result(Err(b))) => self.match_pat(p, b, binds),
+            (PatKind::Tuple(pats), Value::Tuple(items) | Value::Vec(items))
+                if pats.len() == items.len() =>
+            {
+                pats.iter()
+                    .zip(items.iter())
+                    .all(|(p, v)| self.match_pat(p, v, binds))
+            }
             (PatKind::Or(alts), v) => alts.iter().any(|alt| self.match_pat(alt, v, binds)),
             _ => false,
         }
@@ -3029,19 +3049,6 @@ fn to_int(v: Option<Value>, span: Span) -> Result<Value> {
             }
         }
         _ => Err(Error::runtime("int expects a number", Some(span))),
-    }
-}
-
-/// `Some(None)` = matched without a binding, `Some(Some(..))` = matched and
-/// bound, `None` = no match.
-fn match_pattern(p: &Pattern, v: Value) -> Option<Option<(String, Value)>> {
-    match (p, v) {
-        (Pattern::Binding(id), v) => Some(Some((id.name.clone(), v))),
-        (Pattern::None, Value::Option(None)) => Some(None),
-        (Pattern::Some(id), Value::Option(Some(inner))) => Some(Some((id.name.clone(), *inner))),
-        (Pattern::Ok(id), Value::Result(Ok(inner))) => Some(Some((id.name.clone(), *inner))),
-        (Pattern::Err(id), Value::Result(Err(inner))) => Some(Some((id.name.clone(), *inner))),
-        _ => None,
     }
 }
 

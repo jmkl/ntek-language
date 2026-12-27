@@ -309,6 +309,7 @@ fn if_let_patterns() {
         ("if let err(e) = f() { }", "err"),
         ("if let none = x { }", "none"),
         ("if let y = x { }", "binding"),
+        ("if let (some(a), ok((q, r))) = x { }", "tuple"),
     ];
     for (src, which) in cases {
         let p = ok(src);
@@ -318,12 +319,14 @@ fn if_let_patterns() {
         let IfCond::Let { pattern, .. } = &i.cond else {
             panic!("not if-let: {src}")
         };
-        let got = match pattern {
-            Pattern::Some(_) => "some",
-            Pattern::Ok(_) => "ok",
-            Pattern::Err(_) => "err",
-            Pattern::None => "none",
-            Pattern::Binding(_) => "binding",
+        let got = match &pattern.kind {
+            PatKind::Some(_) => "some",
+            PatKind::Ok(_) => "ok",
+            PatKind::Err(_) => "err",
+            PatKind::None => "none",
+            PatKind::Ident(_) => "binding",
+            PatKind::Tuple(_) => "tuple",
+            other => panic!("unexpected pattern {other:?}"),
         };
         assert_eq!(got, which, "input: {src}");
     }

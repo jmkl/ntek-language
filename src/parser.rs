@@ -592,9 +592,22 @@ impl Parser {
             }
             TokenKind::LParen => {
                 self.advance();
-                let inner = self.parse_pat()?;
+                let first = self.parse_pat()?;
+                if !self.check(&TokenKind::Comma) {
+                    // Plain grouping: `(pat)` is just `pat`.
+                    self.expect(&TokenKind::RParen)?;
+                    return Ok(first);
+                }
+                // Tuple pattern: `(a, b)`, `(a,)` for a 1-tuple.
+                let mut elems = vec![first];
+                while self.eat(&TokenKind::Comma) {
+                    if self.check(&TokenKind::RParen) {
+                        break;
+                    }
+                    elems.push(self.parse_pat()?);
+                }
                 self.expect(&TokenKind::RParen)?;
-                return Ok(inner);
+                PatKind::Tuple(elems)
             }
             TokenKind::Ident(name) => {
                 self.advance();
@@ -652,12 +665,20 @@ impl Parser {
         self.advance(); // if
 
         if self.eat(&TokenKind::Let) {
-            let pattern = self.parse_pattern()?;
+            let pattern = self.parse_pat()?;
             self.expect(&TokenKind::Eq)?;
             let value = self.parse_expr()?;
             let then_block = self.parse_block()?;
             let else_branch = if self.eat(&TokenKind::Else) {
-                Some(Box::new(ElseBranch::Block(self.parse_block()?)))
+                if self.check(&TokenKind::If) {
+                    let span = self.peek().span;
+                    self.descend(span)?;
+                    let inner = self.parse_if()?;
+                    self.ascend();
+                    Some(Box::new(ElseBranch::If(inner)))
+                } else {
+                    Some(Box::new(ElseBranch::Block(self.parse_block()?)))
+                }
             } else {
                 None
             };
@@ -688,29 +709,6 @@ impl Parser {
             then_block,
             else_branch,
         })
-    }
-
-    /// `some(x)`, `ok(x)`, `err(x)`, `none`, or a plain binding identifier.
-    /// `some`/`ok`/`err` are contextual: without `(` they are ordinary names.
-    fn parse_pattern(&mut self) -> Result<Pattern> {
-        let name = self.expect_ident()?;
-        let has_paren = self.check(&TokenKind::LParen);
-        let word = name.name.clone();
-
-        match word.as_str() {
-            "none" if !has_paren => Ok(Pattern::None),
-            "some" | "ok" | "err" if has_paren => {
-                self.advance(); // (
-                let inner = self.expect_ident()?;
-                self.expect(&TokenKind::RParen)?;
-                Ok(match word.as_str() {
-                    "some" => Pattern::Some(inner),
-                    "ok" => Pattern::Ok(inner),
-                    _ => Pattern::Err(inner),
-                })
-            }
-            _ => Ok(Pattern::Binding(name)),
-        }
     }
 
     fn parse_while(&mut self) -> Result<StmtKind> {
@@ -1186,7 +1184,7 @@ impl Parser {
         Ok(Expr {
             kind: ExprKind::Construct {
                 kind,
-                arg: Box::new(arg),
+                arg: Some(Box::new(arg)),
             },
             span: start.span.to(close.span),
         })
@@ -1236,6 +1234,18 @@ impl Parser {
                     && matches!(self.kind_at(1), TokenKind::LParen)
                 {
                     return self.parse_construct();
+                }
+                if name == "none" && !matches!(self.kind_at(1), TokenKind::ColonColon) {
+                    // Bare `none` is the empty-option constructor (as in
+                    // patterns); a qualified `mod::none` stays a path.
+                    let start = self.advance();
+                    return Ok(Expr {
+                        kind: ExprKind::Construct {
+                            kind: crate::ast::CtorKind::None,
+                            arg: None,
+                        },
+                        span: start.span,
+                    });
                 }
                 self.advance();
                 if self.check(&TokenKind::ColonColon) {
