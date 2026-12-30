@@ -19,11 +19,7 @@ features implicitly.
       tracked so the decision stays explicit).
 - [ ] Async/await and generators/coroutines (structured threads
       landed; async still a big semantics change).
-- [ ] Tuple patterns in `match` / `if let` (`if let (some(a), some(b)) = ..`,
-      `ok((q, r)) => ..`) — tuple destructuring exists in `let` only.
-- [ ] `none` as an expression (`let x: option<int> = none;`) — `none` is
-      a pattern today; `null` covers the value form.
-- [ ] `else if let` chains (check what the parser accepts today).
+
 - [ ] Lua-ish loop conveniences: `repeat ... until`, numeric `for` with a
       step (`for i in 1..=10 step 2` or `for i = 1, 10, 2`).
 - [ ] `@global` inside closures: the captured copy shadows the engine
@@ -73,13 +69,16 @@ features implicitly.
 
 ## CLI / tooling
 
-- [ ] `ntek fmt` subcommand (formatter exists in the LSP; add a CLI
-      front-end with `--check` for CI).
 - [ ] `ntek repl` for interactive daily use.
 - [ ] `ntek run -` to execute a script from stdin.
 
 ## Recently completed
 
+- [x] Tuple patterns in `match` / `if let` (nested, `(p,)`, against
+      `json` arrays), `else if let` chains, and bare `none` as a
+      type-directed constructor expression (§9.4, §9.5, §10.6)
+- [x] `ntek fmt` subcommand (in-place; `--check` for CI; honors
+      `//#[skip_format]` blocks, same formatter as the LSP)
 - [x] Callbacks both ways: `Engine::call_value` (stored handlers),
       `register_callback_fn` + `HostCtx`/`Callback` (mid-run),
       `State<T>` + `Engine::set_state`, `#[ntek_fn]`, `reg!` +

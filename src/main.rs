@@ -514,12 +514,18 @@ fn associate() -> ExitCode {
     // (`hello.ntek your mom` -> args() == ["your", "mom"]) — without it
     // ShellExecute launches drop them.
     let open_cmd = format!("\"{}\" run \"%1\" %*", exe.display());
-    let steps: [(&str, Option<&str>, String); 3] = [
+    let icon_path = format!("{},0", exe.display());
+    let steps: [(&str, Option<&str>, String); 4] = [
         (r"HKCU\Software\Classes\.ntek", None, "ntekfile".to_string()),
         (
             r"HKCU\Software\Classes\ntekfile",
             None,
             "ntek script".to_string(),
+        ),
+        (
+            r"HKCU\Software\Classes\ntekfile\DefaultIcon",
+            None,
+            icon_path.clone(),
         ),
         (
             r"HKCU\Software\Classes\ntekfile\shell\open\command",
@@ -837,10 +843,7 @@ mod fmt_tests {
         // Plain fmt: rewrites in place, then --check passes.
         assert_eq!(fmt_command(&[name.clone()]), ExitCode::SUCCESS);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "let x = 1;\n");
-        assert_eq!(
-            fmt_command(&["--check".into(), name]),
-            ExitCode::SUCCESS
-        );
+        assert_eq!(fmt_command(&["--check".into(), name]), ExitCode::SUCCESS);
         let _ = std::fs::remove_file(&path);
     }
 

@@ -58,7 +58,8 @@ contextually, not keywords: the type names `int` `float` `bool` `str`
 `void` `vec` `option` `result` (the first four may also be used as
 values, e.g. `typeof(x) == int`); `null` (the JSON null value); `some`
 `ok` `err` `none` in patterns, `ok(..)`/`err(..)`/`some(..)` as
-constructor expressions when followed by `(`; and
+constructor expressions when followed by `(`; bare `none` as a
+constructor expression (Section 10.6); and
 `decode`/`deserialize` when followed
 by `<Type>(...)`. The built-in names `print`, `format`, `serialize`,
 `serialize_pretty`, and `json_parse` are likewise contextual.
@@ -654,9 +655,13 @@ Pattern Matches
 `ok(value)` Successful `result<T, E>`
 `err(error)` Failed `result<T, E>`
 `name` Any value; binds it to `name`
+`(p, q)` A tuple, element-wise (also `(p,)` for a 1-tuple; against a
+dynamic `json` value, an array) — patterns nest, so
+`if let (some(a), ok(b)) = ..` works
 
 The binding introduced by a successful pattern is scoped to its
-corresponding block.
+corresponding block. An `if let` may be followed by `else if ..`,
+`else if let ..`, or a plain `else` block, exactly like `if`.
 
 A plain `str` or other ordinary value MUST NOT be matched with `ok()` or
 `some()`.
@@ -694,8 +699,10 @@ fn run_label(label: str): bool {
 Patterns are `_` (matches anything), a name (binds the value),
 `Enum::Variant` (a bare variant name also works when the value's enum
 type is known), integer/string/bool literals, `none`, `some(p)`,
-`ok(p)`, `err(p)`, and alternatives `A | B`. Alternatives MUST NOT bind
-variables. A `match` MUST be exhaustive: every variant of an enum MUST
+`ok(p)`, `err(p)`, tuple patterns `(p, q)` (also `(p,)` for a
+1-tuple; against a dynamic `json` value a tuple pattern matches an
+array element-wise), and alternatives `A | B`. Alternatives MUST NOT
+bind variables, including inside a tuple alternative. A `match` MUST be exhaustive: every variant of an enum MUST
 be covered, or a catch-all (`_` or a binding name) MUST be present;
 matching a `json` value therefore needs a catch-all. Exhaustiveness
 is checked statically.
@@ -868,7 +875,10 @@ an expected `result<T, E>` slot (an annotated variable, a return
 position, or a parameter), because the other type parameter cannot be
 inferred from the argument alone; using them without such a slot is a
 type error. Against a `json` slot they build the corresponding dynamic
-value.
+value. The bare word `none` is likewise a type-directed constructor
+expression for the empty option: it needs an expected `option<T>`
+slot (or a `json` slot), and using it without one is a type error;
+a qualified `mod::none` stays an ordinary path.
 
 `option<T>` and `result<T, E>` values have one method:
 `unwrap_or(fallback)` yields the inner value for `some(v)` / `ok(v)`,
@@ -1439,7 +1449,7 @@ continue_stmt    = "continue" ";" ;
 if_stmt          = "if" expression block
                    [ "else" ( block | if_stmt ) ]
                  | "if" "let" pattern "=" expression block
-                   [ "else" block ] ;
+                   [ "else" ( block | if_stmt ) ] ;
 
 pattern          = pattern_alt { "|" pattern_alt } ;
 
@@ -1452,7 +1462,8 @@ pattern_alt      = identifier
                  | boolean_literal
                  | "none"
                  | identifier "(" pattern ")"
-                 | "(" pattern ")" ;
+                 | "(" pattern ")"                    (* grouping *)
+                 | "(" pattern { "," pattern } [ "," ] ")" ;
 
 while_stmt       = "while" expression block ;
 
@@ -1523,7 +1534,8 @@ primary          = integer_literal
                  | match_expr
                  | lambda_expr
                  | decode_expr
-                 | ( "ok" | "err" | "some" ) "(" expression ")" ;
+                 | ( "ok" | "err" | "some" ) "(" expression ")"
+                 | "none" ;
 
 lambda_expr      = "|" [ lambda_params ] "|" lambda_body
                  | "||" lambda_body ;

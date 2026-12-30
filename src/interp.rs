@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::ast::{
     ArmBody, AssignOp, BinaryOp, BindPat, Block, ElseBranch, Expr, ExprKind, FnDecl, Ident, IfCond,
-    IfStmt, JsDecl, LambdaBody, MatchArm, ObjectField, Pat, PatKind, Stmt, StmtKind,
-    TemplatePiece, UnaryOp,
+    IfStmt, JsDecl, LambdaBody, MatchArm, ObjectField, Pat, PatKind, Stmt, StmtKind, TemplatePiece,
+    UnaryOp,
 };
 use crate::check::{
     COERCE_FLOAT, COERCE_NULL_NONE, COERCE_OPTION_JSON, COERCE_WRAP_OK, COERCE_WRAP_SOME,
@@ -544,7 +544,7 @@ impl<'a> Interpreter<'a> {
         self.check_interrupts(span)?;
         let mut granted = STEP_SLICE;
         if let Some(max) = self.limits.max_steps {
-            let reserved = self.ctx.steps.fetch_update(Relaxed, Relaxed, |used| {
+            let reserved = self.ctx.steps.try_update(Relaxed, Relaxed, |used| {
                 (used < max).then(|| used + STEP_SLICE.min(max - used))
             });
             match reserved {
@@ -619,9 +619,7 @@ impl<'a> Interpreter<'a> {
             return Ok(Value::Void);
         }
         let Some(Value::Int(ms)) = values.first() else {
-            return Err(
-                Error::runtime("`join_timeout` expects milliseconds", Some(e.span)).into(),
-            );
+            return Err(Error::runtime("`join_timeout` expects milliseconds", Some(e.span)).into());
         };
         let limit = std::time::Duration::from_millis((*ms).max(0) as u64);
         let Some(result) = self.await_task_for(&task, limit, e.span)? else {
@@ -2808,7 +2806,9 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 keyed.sort_by(|a, b| cmp_keys(&a.0, &b.0).unwrap_or(std::cmp::Ordering::Equal));
-                Ok(Value::Vec(keyed.into_iter().map(|(_, item)| item).collect()))
+                Ok(Value::Vec(
+                    keyed.into_iter().map(|(_, item)| item).collect(),
+                ))
             }
         }
     }
