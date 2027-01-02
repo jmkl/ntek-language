@@ -99,11 +99,63 @@ impl fmt::Display for Type {
     }
 }
 
-/// A resolved `enum Name { A, B }` declaration.
+/// A resolved `enum Name { A, B(f64), C { x: int } }` declaration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumSchema {
     pub name: String,
-    pub variants: Vec<String>,
+    pub variants: Vec<VariantSchema>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantSchema {
+    pub name: String,
+    pub fields: VariantFields,
+}
+
+/// The payload shape of one variant.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VariantFields {
+    /// No fields: `Red`
+    Unit,
+    /// Tuple-style fields in declaration order: `Circle(f64)`
+    Tuple(Vec<Type>),
+    /// Named-style fields in declaration order: `Rect { w: f64, h: f64 }`
+    Named(Vec<(String, Type)>),
+}
+
+impl VariantSchema {
+    pub fn is_unit(&self) -> bool {
+        matches!(self.fields, VariantFields::Unit)
+    }
+
+    /// Field count (0 for a unit variant).
+    pub fn arity(&self) -> usize {
+        match &self.fields {
+            VariantFields::Unit => 0,
+            VariantFields::Tuple(ts) => ts.len(),
+            VariantFields::Named(fs) => fs.len(),
+        }
+    }
+
+    /// The declared type of a tuple-style field, if any.
+    pub fn tuple_field(&self, i: usize) -> Option<&Type> {
+        match &self.fields {
+            VariantFields::Tuple(ts) => ts.get(i),
+            _ => None,
+        }
+    }
+
+    /// The declared type of a named-style field, if any.
+    pub fn named_field(&self, name: &str) -> Option<&Type> {
+        match &self.fields {
+            VariantFields::Named(fs) => fs.iter().find(|(n, _)| n == name).map(|(_, t)| t),
+            _ => None,
+        }
+    }
+
+    pub fn is_named(&self) -> bool {
+        matches!(self.fields, VariantFields::Named(_))
+    }
 }
 
 /// A resolved `json Name = { ... };` declaration.

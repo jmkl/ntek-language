@@ -20,7 +20,7 @@ use crate::ast::*;
 use crate::error::{Error, Result};
 use crate::host::HostRegistry;
 use crate::span::Span;
-use crate::types::{EnumSchema, FnSig, ObjectSchema, ParamSig, Type};
+use crate::types::{EnumSchema, FnSig, ObjectSchema, ParamSig, Type, VariantFields, VariantSchema};
 
 /// Identifies an expression node by its source byte range.
 pub type ExprKey = (usize, usize);
@@ -77,6 +77,7 @@ const BUILTIN_FNS: &[&str] = &[
     "str",
     "print",
     "write",
+    "flush",
     "typeof",
     "int",
     "float",
@@ -85,6 +86,8 @@ const BUILTIN_FNS: &[&str] = &[
     "serialize_pretty",
     "decode",
     "deserialize",
+    "ord",
+    "chr",
 ];
 
 /// Built-in method names per type family: a user method must not reuse
@@ -97,6 +100,12 @@ const VEC_METHODS: &[&str] = &[
 const STR_METHODS: &[&str] = &[
     "len",
     "is_empty",
+    "is_digit",
+    "is_alphabet",
+    "is_alnum",
+    "is_whitespace",
+    "is_upper",
+    "is_lower",
     "to_upper",
     "to_lower",
     "trim",
@@ -395,14 +404,17 @@ impl<'a> Checker<'a> {
     // ---- pass 1 & 2: declarations ----------------------------------------
 
     fn collect_enums(&mut self, program: &Program) {
+        let reserved = |name: &str| {
+            Type::from_primitive_name(name).is_some()
+                || matches!(name, "vec" | "option" | "result" | "task")
+        };
+        // Pass 1: reserve every enum name, so a variant's field type can
+        // name its own enum (recursive values) or one declared later.
         for stmt in &program.items {
             if let StmtKind::Enum(en) = &stmt.kind {
                 let name = &en.name.name;
                 let key = self.own_key(en.name.span, name);
-                if key == *name
-                    && (Type::from_primitive_name(name).is_some()
-                        || matches!(name.as_str(), "vec" | "option" | "result" | "task"))
-                {
+                if key == *name && reserved(name) {
                     self.errors.push(terr(
                         format!("`{name}` is a reserved type name"),
                         en.name.span,
@@ -420,7 +432,85 @@ impl<'a> Checker<'a> {
                     key.clone(),
                     EnumSchema {
                         name: key,
-                        variants: en.variants.iter().map(|v| v.name.clone()).collect(),
+                        variants: Vec::new(),
+                    },
+                );
+            }
+        }
+        // Pass 2: resolve the variants and their field types.
+        let mut done: HashSet<String> = HashSet::new();
+        for stmt in &program.items {
+            if let StmtKind::Enum(en) = &stmt.kind {
+                let name = &en.name.name;
+                let key = self.own_key(en.name.span, name);
+                if !done.insert(key.clone()) {
+                    continue; // duplicate declaration: reported in pass 1
+                }
+                if key == *name && reserved(name) {
+                    continue; // reported in pass 1
+                }
+                let mut variants = Vec::new();
+                for v in &en.variants {
+                    let has_named = v.fields.iter().any(|f| f.name.is_some());
+                    let has_tuple = v.fields.iter().any(|f| f.name.is_none());
+                    if has_named && has_tuple {
+                        self.errors.push(terr(
+                            format!(
+                                "variant `{}` cannot mix tuple and named fields",
+                                v.name.name
+                            ),
+                            v.name.span,
+                        ));
+                        continue;
+                    }
+                    let shape = if v.fields.is_empty() {
+                        VariantFields::Unit
+                    } else if has_named {
+                        let mut named = Vec::with_capacity(v.fields.len());
+                        let mut ok = true;
+                        for f in &v.fields {
+                            let n = f.name.as_ref().expect("named checked above").name.clone();
+                            match resolve_type(&f.ty, &self.info) {
+                                Ok(t) => named.push((n, t)),
+                                Err(e) => {
+                                    self.errors.push(e);
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        VariantFields::Named(named)
+                    } else {
+                        let mut tuple = Vec::with_capacity(v.fields.len());
+                        let mut ok = true;
+                        for f in &v.fields {
+                            match resolve_type(&f.ty, &self.info) {
+                                Ok(t) => tuple.push(t),
+                                Err(e) => {
+                                    self.errors.push(e);
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        VariantFields::Tuple(tuple)
+                    };
+                    variants.push(VariantSchema {
+                        name: v.name.name.clone(),
+                        fields: shape,
+                    });
+                }
+                self.info.enums.insert(
+                    key.clone(),
+                    EnumSchema {
+                        name: key,
+                        variants,
                     },
                 );
             }
@@ -1466,7 +1556,15 @@ impl<'a> Checker<'a> {
                 }
                 let bindings: Vec<(Ident, Type)> = binds
                     .into_iter()
-                    .map(|(name, ty)| (Ident { name, span: pattern.span }, ty))
+                    .map(|(name, ty)| {
+                        (
+                            Ident {
+                                name,
+                                span: pattern.span,
+                            },
+                            ty,
+                        )
+                    })
                     .collect();
                 self.check_block_bindings(&i.then_block, bindings, false)?;
             }
@@ -1743,7 +1841,7 @@ impl<'a> Checker<'a> {
             ExprKind::If(i) => self.check_if_expr(i, expected),
             ExprKind::Template(pieces) => {
                 for piece in pieces {
-                    if let TemplatePiece::Expr(inner) = piece {
+                    if let TemplatePiece::Expr(inner, _) = piece {
                         let t = self.check_expr(inner, None)?;
                         if t == Type::Void {
                             return Err(terr("cannot interpolate a `void` value", inner.span));
@@ -1888,8 +1986,124 @@ impl<'a> Checker<'a> {
                         }
                         Ok(Type::Json)
                     }
+                    Type::Str => {
+                        if it != Type::Int {
+                            return Err(terr(
+                                format!("a string index must be `int`, found `{it}`"),
+                                index.span,
+                            ));
+                        }
+                        Ok(Type::Str)
+                    }
                     other => Err(terr(format!("type `{other}` cannot be indexed"), e.span)),
                 }
+            }
+            ExprKind::Slice { target, start, end } => {
+                if let Some(b) = start {
+                    self.check_expr_to(b, &Type::Int, "slice bound")?;
+                }
+                if let Some(b) = end {
+                    self.check_expr_to(b, &Type::Int, "slice bound")?;
+                }
+                let tt = self.check_expr(target, None)?;
+                match tt {
+                    Type::Vec(t) => Ok(Type::Vec(t)),
+                    Type::Json => Ok(Type::Json),
+                    Type::Str => Err(terr(
+                        "a `str` cannot be sliced with `[a..b]` (use `.slice(a, b)`)",
+                        e.span,
+                    )),
+                    other => Err(terr(format!("type `{other}` cannot be sliced"), e.span)),
+                }
+            }
+            ExprKind::StructCtor { path, fields } => {
+                // `Shape::Rect { w: 2, h: 3 }` — named-style variant
+                // construction.
+                if path.len() < 2 {
+                    return Err(terr(
+                        "named variant construction needs the enum name: `Shape::Rect { .. }`",
+                        e.span,
+                    ));
+                }
+                let last = &path[path.len() - 1];
+                let shown = path
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                let Some(enum_key) = self.enum_key_for_path(&path[..path.len() - 1], e.span) else {
+                    return Err(terr(format!("`{shown}` is not an enum variant"), e.span));
+                };
+                let Some(decl) = self
+                    .info
+                    .enums
+                    .get(&enum_key)
+                    .and_then(|en| en.variants.iter().find(|v| &v.name == &last.name))
+                    .map(|v| v.fields.clone())
+                else {
+                    return Err(terr(
+                        format!("enum `{enum_key}` has no variant `{}`", last.name),
+                        e.span,
+                    ));
+                };
+                let VariantFields::Named(fs) = &decl else {
+                    let prefix = path[..path.len() - 1]
+                        .iter()
+                        .map(|s| s.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    return Err(terr(
+                        format!(
+                            "variant `{}` does not have named fields; call it as `{}::{}(...)`",
+                            last.name, prefix, last.name
+                        ),
+                        e.span,
+                    ));
+                };
+                let mut seen: Vec<&str> = Vec::new();
+                for f in fields {
+                    let ObjectField::Field { name, value } = f else {
+                        return Err(terr("variant construction does not take `..base`", e.span));
+                    };
+                    let Some(fty) = fs
+                        .iter()
+                        .find(|(n, _)| *n == name.name)
+                        .map(|(_, t)| t.clone())
+                    else {
+                        return Err(terr(
+                            format!("variant `{}` has no field `{}`", last.name, name.name),
+                            name.span,
+                        ));
+                    };
+                    if seen.contains(&name.name.as_str()) {
+                        return Err(terr(
+                            format!("duplicate field `{}` in variant construction", name.name),
+                            name.span,
+                        ));
+                    }
+                    seen.push(&name.name);
+                    self.check_expr_to(value, &fty, "field value")?;
+                }
+                if seen.len() != fs.len() {
+                    let missing: Vec<String> = fs
+                        .iter()
+                        .map(|(n, _)| n.as_str())
+                        .filter(|n| !seen.contains(n))
+                        .map(|n| format!("`{n}`"))
+                        .collect();
+                    return Err(terr(
+                        format!(
+                            "missing field(s) {} in `{}` construction",
+                            missing.join(", "),
+                            last.name
+                        ),
+                        e.span,
+                    ));
+                }
+                // The runtime resolves this span to the canonical enum
+                // key (see the StructCtor eval arm).
+                self.info.paths.insert(expr_key(e), enum_key.clone());
+                Ok(Type::Enum(enum_key))
             }
             ExprKind::Field { target, name } => {
                 let tt = self.check_expr(target, None)?;
@@ -1964,15 +2178,38 @@ impl<'a> Checker<'a> {
         let last = &segments[segments.len() - 1];
         // Enum variant: the segments before the last name the enum.
         if let Some(enum_key) = self.enum_key_for_path(&segments[..segments.len() - 1], e.span) {
-            let en = &self.info.enums[&enum_key];
-            if en.variants.iter().any(|v| *v == last.name) {
-                self.info.paths.insert(expr_key(e), enum_key.clone());
-                return Ok(Type::Enum(enum_key));
+            let is_unit = self
+                .info
+                .enums
+                .get(&enum_key)
+                .and_then(|en| en.variants.iter().find(|v| v.name == last.name))
+                .map(|v| v.is_unit());
+            match is_unit {
+                Some(true) => {
+                    self.info.paths.insert(expr_key(e), enum_key.clone());
+                    return Ok(Type::Enum(enum_key));
+                }
+                Some(false) => {
+                    let prefix = segments[..segments.len() - 1]
+                        .iter()
+                        .map(|s| s.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    return Err(terr(
+                        format!(
+                            "variant `{}` carries data; construct it as `{}::{}(...)` with its field values",
+                            last.name, prefix, last.name
+                        ),
+                        e.span,
+                    ));
+                }
+                None => {
+                    return Err(terr(
+                        format!("enum `{enum_key}` has no variant `{}`", last.name),
+                        last.span,
+                    ));
+                }
             }
-            return Err(terr(
-                format!("enum `{enum_key}` has no variant `{}`", last.name),
-                last.span,
-            ));
         }
         // Module item as a value: `mod::name`.
         if segments.len() == 2 {
@@ -2197,6 +2434,7 @@ impl<'a> Checker<'a> {
         value: &Expr,
     ) -> Result<Type> {
         let tt = self.check_expr(target, None)?;
+        self.reject_str_index(target)?;
         self.require_mutable_place(target, "assign to")?;
         match compound_op(op) {
             None => self.check_expr_to(value, &tt, "assignment")?,
@@ -2217,6 +2455,25 @@ impl<'a> Checker<'a> {
             }
         }
         Ok(tt)
+    }
+
+    /// Indexing a string yields a value, not a place (strings are
+    /// immutable): `s[i] = ..` is a type error, not a runtime one.
+    fn reject_str_index(&mut self, target: &Expr) -> Result<()> {
+        match &target.kind {
+            ExprKind::Index { target: base, .. } => {
+                let bt = self.check_expr(base, None)?;
+                if bt == Type::Str {
+                    return Err(terr(
+                        "cannot assign through a string index (strings are immutable)",
+                        target.span,
+                    ));
+                }
+                self.reject_str_index(base)
+            }
+            ExprKind::Field { target: base, .. } => self.reject_str_index(base),
+            _ => Ok(()),
+        }
     }
 
     /// The root variable of a place expression must be a `let`, not a `const`.
@@ -2274,6 +2531,63 @@ impl<'a> Checker<'a> {
                 "sleep_ms" => self.check_sleep_ms(e, args),
                 other => Err(terr(format!("unknown thread function `{other}`"), e.span)),
             };
+        }
+        // Enum variant constructor: `Shape::Circle(1.5)` (tuple-style
+        // fields). Named-style construction is `Shape::Rect { .. }`.
+        if segments.len() >= 2 {
+            let last = &segments[segments.len() - 1];
+            if let Some(enum_key) = self.enum_key_for_path(&segments[..segments.len() - 1], e.span)
+            {
+                let shown = segments
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                let fields = self
+                    .info
+                    .enums
+                    .get(&enum_key)
+                    .and_then(|en| en.variants.iter().find(|v| &v.name == &last.name))
+                    .map(|v| v.fields.clone());
+                let Some(fields) = fields else {
+                    return Err(terr(
+                        format!("enum `{enum_key}` has no variant `{}`", last.name),
+                        e.span,
+                    ));
+                };
+                return match fields {
+                    VariantFields::Unit => Err(terr(
+                        format!(
+                            "variant `{}` carries no data; drop its arguments",
+                            last.name
+                        ),
+                        e.span,
+                    )),
+                    VariantFields::Tuple(ts) => {
+                        if first_label(args).is_some() {
+                            return Err(terr(
+                                "variant constructors do not take named arguments",
+                                e.span,
+                            ));
+                        }
+                        expect_arity(e, &shown, args.len(), ts.len())?;
+                        for (a, t) in args.iter().zip(ts.iter()) {
+                            self.check_expr_to(a, t, "argument")?;
+                        }
+                        // The runtime resolves this call's span to the
+                        // canonical enum key (see eval_path_call).
+                        self.info.paths.insert(expr_key(e), enum_key.clone());
+                        Ok(Type::Enum(enum_key))
+                    }
+                    VariantFields::Named(_) => Err(terr(
+                        format!(
+                            "variant `{}` has named fields; construct it as `{}` with `{{ field: value }}` entries",
+                            last.name, shown
+                        ),
+                        e.span,
+                    )),
+                };
+            }
         }
         let display = segments
             .iter()
@@ -2583,6 +2897,7 @@ impl<'a> Checker<'a> {
                 return Ok(Type::Str);
             }
             "write" => return self.check_write(e, args),
+            "flush" => return self.check_flush(e, args),
             "print" => return self.check_print(e, args),
             "typeof" => {
                 expect_arity(e, "typeof", args.len(), 1)?;
@@ -2591,6 +2906,16 @@ impl<'a> Checker<'a> {
                     return Err(terr("`typeof` cannot take a `void` value", args[0].span));
                 }
                 return Ok(Type::Descriptor);
+            }
+            "ord" => {
+                expect_arity(e, "ord", args.len(), 1)?;
+                self.check_expr_to(&args[0], &Type::Str, "argument")?;
+                return Ok(Type::Int);
+            }
+            "chr" => {
+                expect_arity(e, "chr", args.len(), 1)?;
+                self.check_expr_to(&args[0], &Type::Int, "argument")?;
+                return Ok(Type::Option(Box::new(Type::Str)));
             }
             "int" | "float" => {
                 expect_arity(e, name, args.len(), 1)?;
@@ -2794,6 +3119,11 @@ impl<'a> Checker<'a> {
         Ok(Type::Void)
     }
 
+    fn check_flush(&mut self, e: &Expr, args: &[Expr]) -> Result<Type> {
+        expect_arity(e, "write", args.len(), 0)?;
+        Ok(Type::Void)
+    }
+
     /// `print(value)`. String literals with `{}` placeholders were turned into
     /// a single template expression by the parser, so by now `print` takes
     /// exactly one value.
@@ -2823,8 +3153,10 @@ impl<'a> Checker<'a> {
 
         let mut arm_results: Vec<(Type, &Expr)> = Vec::new();
         // Block arms of a value match: checked after the expression arms
-        // (their block tail is the arm's value, see below).
-        let mut block_arms: Vec<&Block> = Vec::new();
+        // (their block tail is the arm's value, see below). The arm's
+        // pattern bindings travel with the block so they are in scope
+        // when it is checked.
+        let mut block_arms: Vec<(&Block, Vec<(String, Type)>, Span)> = Vec::new();
         for arm in arms {
             let mut binds: Vec<(String, Type)> = Vec::new();
             self.check_pat(&arm.pattern, &st, &mut binds)?;
@@ -2845,7 +3177,7 @@ impl<'a> Checker<'a> {
                 outcome = match &arm.body {
                     ArmBody::Block(b) => {
                         if as_value {
-                            block_arms.push(b);
+                            block_arms.push((b, binds.clone(), arm.pattern.span));
                             Ok(())
                         } else {
                             self.check_stmts(&b.stmts)
@@ -2924,8 +3256,24 @@ impl<'a> Checker<'a> {
                 ));
             }
         };
-        for b in &block_arms {
-            self.check_block_value(b, &target)?;
+        for (b, arm_binds, pat_span) in &block_arms {
+            self.scopes.push(HashMap::new());
+            let mut outcome: Result<()> = Ok(());
+            for (name, ty) in arm_binds {
+                let id = Ident {
+                    name: name.clone(),
+                    span: *pat_span,
+                };
+                if let Err(err) = self.declare(&id, ty.clone(), false) {
+                    outcome = Err(err);
+                    break;
+                }
+            }
+            if outcome.is_ok() {
+                outcome = self.check_block_value(b, &target);
+            }
+            self.scopes.pop();
+            outcome?;
         }
         if target == Type::Float {
             for (t, body) in &arm_results {
@@ -2954,7 +3302,7 @@ impl<'a> Checker<'a> {
                         .info
                         .enums
                         .get(en)
-                        .map(|schema| schema.variants.iter().any(|v| v == name))
+                        .map(|schema| schema.variants.iter().any(|v| v.name == *name))
                         .unwrap_or(false);
                     if is_variant {
                         self.info
@@ -2966,11 +3314,17 @@ impl<'a> Checker<'a> {
                 binds.push((name.clone(), ty.clone()));
                 Ok(())
             }
-            PatKind::Variant { segments } => {
+            PatKind::Variant {
+                segments,
+                args,
+                named,
+                rest,
+            } => {
                 let variant = segments.last().map(|s| s.as_str()).unwrap_or("");
                 let shown = segments.join("::");
                 // Segments before the variant name the enum: bare
-                // (`Color`) or qualified (`mod::Color`).
+                // (`Circle`, the matched type names it) or qualified
+                // (`Color` / `mod::Color`).
                 let enum_segs: Vec<Ident> = segments[..segments.len().saturating_sub(1)]
                     .iter()
                     .map(|s| Ident {
@@ -2979,30 +3333,121 @@ impl<'a> Checker<'a> {
                     })
                     .collect();
                 let enum_key = if enum_segs.is_empty() {
-                    None
+                    match ty {
+                        Type::Enum(en) => Some(en.clone()),
+                        _ => None,
+                    }
                 } else {
                     self.enum_key_for_path(&enum_segs, pat.span)
                 };
                 match ty {
                     Type::Enum(en) if Some(en) == enum_key.as_ref() => {
-                        let known = self
+                        let fields = self
                             .info
                             .enums
                             .get(en)
-                            .map(|schema| schema.variants.iter().any(|v| v == variant))
-                            .unwrap_or(false);
-                        if known {
-                            if let Some(key) = &enum_key {
-                                self.info
-                                    .paths
-                                    .insert((pat.span.start, pat.span.end), key.clone());
-                            }
-                            Ok(())
-                        } else {
-                            Err(terr(
+                            .and_then(|schema| schema.variants.iter().find(|v| v.name == variant))
+                            .map(|v| v.fields.clone());
+                        let Some(fields) = fields else {
+                            return Err(terr(
                                 format!("enum `{en}` has no variant `{variant}`"),
                                 pat.span,
-                            ))
+                            ));
+                        };
+                        // Canonical key for the runtime matcher: the
+                        // value carries the module-qualified enum name,
+                        // including for bare variant patterns.
+                        if let Some(key) = &enum_key {
+                            self.info
+                                .paths
+                                .insert((pat.span.start, pat.span.end), key.clone());
+                        }
+                        if args.is_empty() && named.is_empty() && !rest {
+                            // Bare variant pattern: a data variant's
+                            // payload is ignored.
+                            return Ok(());
+                        }
+                        match &fields {
+                            VariantFields::Unit => Err(terr(
+                                format!(
+                                    "variant `{variant}` carries no data; drop its payload pattern"
+                                ),
+                                pat.span,
+                            )),
+                            VariantFields::Tuple(ts) => {
+                                if !named.is_empty() || *rest {
+                                    return Err(terr(
+                                        format!(
+                                            "variant `{variant}` has tuple-style fields; use `{}(..)`",
+                                            shown
+                                        ),
+                                        pat.span,
+                                    ));
+                                }
+                                if args.len() != ts.len() {
+                                    return Err(terr(
+                                        format!(
+                                            "variant `{variant}` has {} field(s); its pattern has {}",
+                                            ts.len(),
+                                            args.len()
+                                        ),
+                                        pat.span,
+                                    ));
+                                }
+                                for (p, t) in args.iter().zip(ts.iter()) {
+                                    self.check_pat(p, t, binds)?;
+                                }
+                                Ok(())
+                            }
+                            VariantFields::Named(fs) => {
+                                if !args.is_empty() {
+                                    return Err(terr(
+                                        format!(
+                                            "variant `{variant}` has named-style fields; use `{} {{ .. }}`",
+                                            shown
+                                        ),
+                                        pat.span,
+                                    ));
+                                }
+                                let mut seen: Vec<&str> = Vec::new();
+                                for (fname, rename) in named {
+                                    let Some(fty) =
+                                        fs.iter().find(|(n, _)| n == fname).map(|(_, t)| t.clone())
+                                    else {
+                                        return Err(terr(
+                                            format!("variant `{variant}` has no field `{fname}`"),
+                                            pat.span,
+                                        ));
+                                    };
+                                    if seen.contains(&fname.as_str()) {
+                                        return Err(terr(
+                                            format!(
+                                                "duplicate field `{fname}` in the pattern for `{variant}`"
+                                            ),
+                                            pat.span,
+                                        ));
+                                    }
+                                    seen.push(fname);
+                                    let bname = rename.clone().unwrap_or_else(|| fname.clone());
+                                    binds.push((bname, fty));
+                                }
+                                if !*rest && seen.len() != fs.len() {
+                                    let missing: Vec<String> = fs
+                                        .iter()
+                                        .map(|(n, _)| n.as_str())
+                                        .filter(|n| !seen.contains(n))
+                                        .map(|n| format!("`{n}`"))
+                                        .collect();
+                                    return Err(terr(
+                                        format!(
+                                            "pattern for `{variant}` is missing field(s) {} (add `..` to ignore the rest)",
+                                            missing.join(", ")
+                                        ),
+                                        pat.span,
+                                    ));
+                                }
+                                Ok(())
+                            }
                         }
                     }
                     _ => Err(mismatch(&format!("`{shown}`"))),
@@ -3122,7 +3567,7 @@ impl<'a> Checker<'a> {
                 let covered: HashSet<&str> = pats
                     .iter()
                     .filter_map(|p| match &p.kind {
-                        PatKind::Variant { segments } => segments.last().map(|s| s.as_str()),
+                        PatKind::Variant { segments, .. } => segments.last().map(|s| s.as_str()),
                         PatKind::Ident(name)
                             if self
                                 .info
@@ -3137,8 +3582,8 @@ impl<'a> Checker<'a> {
                 schema
                     .variants
                     .iter()
-                    .filter(|v| !covered.contains(v.as_str()))
-                    .map(|v| format!("`{en}::{v}`"))
+                    .filter(|v| !covered.contains(v.name.as_str()))
+                    .map(|v| format!("`{en}::{}`", v.name))
                     .collect()
             }
             Type::Bool => {
@@ -3470,6 +3915,9 @@ impl<'a> Checker<'a> {
         let (arg_types, result): (Vec<Type>, Type) = match name {
             "len" => (vec![], Type::Int),
             "is_empty" => (vec![], Type::Bool),
+            "is_digit" | "is_alphabet" | "is_alnum" | "is_whitespace" | "is_upper" | "is_lower" => {
+                (vec![], Type::Bool)
+            }
             "to_upper" | "to_lower" | "trim" | "trim_start" | "trim_end" => (vec![], Type::Str),
             "chars" => (vec![], Type::Vec(Box::new(Type::Str))),
             "to_int" => (vec![], Type::Option(Box::new(Type::Int))),

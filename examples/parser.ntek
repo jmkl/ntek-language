@@ -1,0 +1,28 @@
+enum TomlValue {
+  String(str),
+  Integer(int),
+  Boolean(bool),
+  Array(vec<TomlValue>),
+  Table(vec<tuple<str, TomlValue>>)
+}
+
+fn parser(text: str) {
+  let root: vec<tuple<str, TomlValue>> = [];
+  let cur_path: vec<str> = [];
+  let pos = 0;
+  let text = text.trim();
+  while pos < text.len() {
+    let c = text[pos];
+    print("{} : {}", c, chr(pos));
+    pos += 1;
+  }
+}
+
+const CONFIG = `
+@data
+name:"John Snow"
+age:69
+
+`;
+
+parser(CONFIG);

@@ -1,0 +1,15 @@
+// print("{:<5}", "Print something");
+print(f("\\{:_^20}/", "(^_^)"));
+
+for i in 0..100 {
+  if i % 2 == 0 {
+    write(":");
+  } else {
+    write(".");
+  }
+  sleep_ms(16);
+  flush();
+  // sleep_ms(10);
+}
+write("\n");
+// print("Hello ");

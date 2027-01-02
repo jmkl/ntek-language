@@ -1,0 +1,268 @@
+// A lexer for TOML, built with current ntek: data-carrying enum
+// tokens, character classification methods, str slicing, and format
+// specs for aligned output.
+
+enum Token {
+  String(str),
+  LiteralString(str),
+  Number(str),
+  Boolean(bool),
+  Ident(str),
+  LeftBracket,
+  RightBracket,
+  DoubleLeftBracket,
+  DoubleRightBracket,
+  LeftBrace,
+  RightBrace,
+  Equals,
+  Dot,
+  Comma,
+  Newline,
+  Eof,
+}
+
+fn is_bare_key_char(c: str): bool {
+  return c.is_alnum() || c == "_" || c == "-";
+}
+
+fn is_number_char(c: str): bool {
+  return c.is_digit() || c == "_" || c == "x" || c == "o" || c == "b" || c == "X" || c == "O" || c == "B" || (
+    c >= "a" && c <= "f"
+  ) || (c >= "A" && c <= "F");
+}
+
+fn lex(src: str): result<vec<Token>, str> {
+  let cs: vec<str> = src.chars();
+  let n: int = cs.len();
+  let out: vec<Token> = [];
+  let i: int = 0;
+
+  while i < n {
+    let c: str = cs[i];
+    if c == " " || c == "\t" || c == "\r" {
+      i += 1;
+    } else if c == "\n" {
+      out.push(Token::Newline);
+      i += 1;
+    } else if c == "#" {
+      // comment: skip to end of line
+      while i < n && cs[i] != "\n" {
+        i += 1;
+      }
+    } else if c == "[" {
+      if i + 1 < n && cs[i + 1] == "[" {
+        out.push(Token::DoubleLeftBracket);
+        i += 2;
+      } else {
+        out.push(Token::LeftBracket);
+        i += 1;
+      }
+    } else if c == "]" {
+      if i + 1 < n && cs[i + 1] == "]" {
+        out.push(Token::DoubleRightBracket);
+        i += 2;
+      } else {
+        out.push(Token::RightBracket);
+        i += 1;
+      }
+    } else if c == "{" {
+      out.push(Token::LeftBrace);
+      i += 1;
+    } else if c == "}" {
+      out.push(Token::RightBrace);
+      i += 1;
+    } else if c == "=" {
+      out.push(Token::Equals);
+      i += 1;
+    } else if c == "." {
+      out.push(Token::Dot);
+      i += 1;
+    } else if c == "," {
+      out.push(Token::Comma);
+      i += 1;
+    } else if c == "\"" {
+      // basic string ("...") or multiline basic string ("""...""")
+      let multi: bool = i + 2 < n && cs[i + 1] == "\"" && cs[i + 2] == "\"";
+      let text: str = "";
+      let closed: bool = false;
+      if multi {
+        i += 3;
+        while i < n {
+          if i + 2 < n && cs[i] == "\"" && cs[i + 1] == "\"" && cs[i + 2] == "\"" {
+            closed = true;
+            i += 3;
+            break;
+          }
+          if cs[i] == "\\" && i + 1 < n {
+            text += cs[i] + cs[i + 1];
+            i += 2;
+          } else {
+            text += cs[i];
+            i += 1;
+          }
+        }
+      } else {
+        i += 1;
+        while i < n {
+          let d: str = cs[i];
+          if d == "\\" {
+            text += d;
+            if i + 1 < n {
+              text += cs[i + 1];
+              i += 2;
+            } else {
+              i += 1;
+            }
+          } else if d == "\"" {
+            closed = true;
+            i += 1;
+            break;
+          } else if d == "\n" {
+            break;
+          } else {
+            text += d;
+            i += 1;
+          }
+        }
+      }
+      if !closed {
+        return err(f("unterminated string at offset {i}"));
+      }
+      out.push(Token::String(text));
+    } else if c == "'" {
+      // literal string ('...') or multiline literal string ('''...''')
+      let multi: bool = i + 2 < n && cs[i + 1] == "'" && cs[i + 2] == "'";
+      let text: str = "";
+      let closed: bool = false;
+      if multi {
+        i += 3;
+        while i < n {
+          if i + 2 < n && cs[i] == "'" && cs[i + 1] == "'" && cs[i + 2] == "'" {
+            closed = true;
+            i += 3;
+            break;
+          }
+          text += cs[i];
+          i += 1;
+        }
+      } else {
+        i += 1;
+        while i < n {
+          let d: str = cs[i];
+          if d == "'" {
+            closed = true;
+            i += 1;
+            break;
+          } else if d == "\n" {
+            break;
+          } else {
+            text += d;
+            i += 1;
+          }
+        }
+      }
+      if !closed {
+        return err(f("unterminated literal string at offset {i}"));
+      }
+      out.push(Token::LiteralString(text));
+    } else if c.is_digit() || ( (c == "+" || c == "-") && i + 1 < n && cs[i + 1].is_digit()) {
+      // integer (dec/hex/oct/bin) or float (with optional fraction and exponent)
+      let start: int = i;
+      i += 1;
+      while i < n && is_number_char(cs[i]) {
+        i += 1;
+      }
+      if i < n && cs[i] == "." && i + 1 < n && cs[i + 1].is_digit() {
+        i += 1;
+        while i < n && (cs[i].is_digit() || cs[i] == "_") {
+          i += 1;
+        }
+      }
+      if i < n && (cs[i] == "e" || cs[i] == "E") {
+        i += 1;
+        if i < n && (cs[i] == "+" || cs[i] == "-") {
+          i += 1;
+        }
+        while i < n && (cs[i].is_digit() || cs[i] == "_") {
+          i += 1;
+        }
+      }
+      out.push(Token::Number(src.slice(start, i)));
+    } else if is_bare_key_char(c) {
+      // bare key or boolean literal
+      let start: int = i;
+      while i < n && is_bare_key_char(cs[i]) {
+        i += 1;
+      }
+      let word: str = src.slice(start, i);
+      if word == "true" {
+        out.push(Token::Boolean(true));
+      } else if word == "false" {
+        out.push(Token::Boolean(false));
+      } else {
+        out.push(Token::Ident(word));
+      }
+    } else {
+      return err(f("unexpected `{c}` at offset {i}"));
+    }
+  }
+
+  out.push(Token::Eof);
+  return ok(out);
+}
+
+fn show(t: Token): str {
+  return match t {
+    Token::String(s) => format("{:<20}{:>20}", "String", s),
+    Token::LiteralString(s) => format("{:<20}{:>20}", "LiteralString", s),
+    Token::Number(s) => format("{:<20}{:>20}", "Number", s),
+    Token::Boolean(b) => format("{:<20}{:>20}", "Boolean", b),
+    Token::Ident(s) => format("{:<20}{:>20}", "Ident", s),
+    Token::LeftBracket => format("{:<20}{:>20}", "LeftBracket", "["),
+    Token::RightBracket => format("{:<20}{:>20}", "RightBracket", "]"),
+    Token::DoubleLeftBracket => format("{:<20}{:>20}", "DoubleLeftBracket", "[["),
+    Token::DoubleRightBracket => format("{:<20}{:>20}", "DoubleRightBracket", "]]"),
+    Token::LeftBrace => format("{:<20}{:>20}", "LeftBrace", "{"),
+    Token::RightBrace => format("{:<20}{:>20}", "RightBrace", "}"),
+    Token::Equals => format("{:<20}{:>20}", "Equals", "="),
+    Token::Dot => format("{:<20}{:>20}", "Dot", "."),
+    Token::Comma => format("{:<20}{:>20}", "Comma", ","),
+    Token::Newline => format("{:<20}{:>20}", "Newline", "\\n"),
+    Token::Eof => format("{:<20}{:>20}", "Eof", ""),
+  };
+}
+
+const SAMPLE = `
+# Sample TOML document
+title = "ntek config"
+
+[owner]
+name = 'Ada'
+age = 36
+score = 1_000.5
+hex = 0xdead_beef
+active = true
+
+[server]
+hosts = ["alpha", "beta"]
+point = { x = 1, y = -2 }
+
+[[products]]
+name = "Hammer"
+sku = 738594937
+`;
+
+// From disk instead of SAMPLE:
+//   if let ok(text) = read_file("Cargo.toml") { ... }
+
+// if let ok(cargo) = read_file("Cargo.toml"){
+//
+//   match lex(cargo) {
+//     ok(tokens) => {
+//       for t in tokens {
+//         print(show(t));
+//       }
+//     }
+//     err(e) => print("lex error: {e}"),
+//   }
+// }

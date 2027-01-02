@@ -33,6 +33,70 @@ fn print_uses_rust_style_placeholders() {
 }
 
 #[test]
+fn placeholder_specs_pad_align_and_truncate() {
+    let out = lines(
+        r#"
+        let s = "ab";
+        print("[{:>5}]", s);
+        print("[{:<5}]", s);
+        print("[{:^5}]", s);
+        print("[{:05}]", 42);
+        print("[{:+}]", 5);
+        print("[{:+}]", -5);
+        print("[{:.2}]", 3.14159);
+        print("[{:.3}]", "hello");
+        print("[{:6}|{:6}]", "ab", 42);
+        let user = { name: "ntek" };
+        print("[{:>8}]", user.name);
+        print("[{:*^8}]", "hi");
+        print(format("{:^7}", "x"));
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            "[   ab]",
+            "[ab   ]",
+            "[ ab  ]",
+            "[00042]",
+            "[+5]",
+            "[-5]",
+            "[3.14]",
+            "[hel]",
+            "[ab    |    42]",
+            "[    ntek]",
+            "[***hi***]",
+            "   x   ",
+        ]
+    );
+}
+
+#[test]
+fn placeholder_spec_errors() {
+    // Precision is for floats and strings only.
+    let e = run(r#"print("{:.2}", 42);"#).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Runtime);
+    assert!(
+        e.message.contains("precision applies to floats and strings"),
+        "{e}"
+    );
+    // Sign is for numbers only.
+    let e = run(r#"print("{:+}", "s");"#).unwrap_err();
+    assert!(e.message.contains("sign applies to numbers"), "{e}");
+    // Bad spec syntax is a parse error.
+    let e = run(r#"print("{:x}", 1);"#).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Parse);
+    assert!(e.message.contains("bad format spec"), "{e}");
+    // Padding is bounded.
+    let e = run(r#"print("{:999999999}", 1);"#).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Parse);
+    assert!(e.message.contains("too large"), "{e}");
+    // Text at least as wide as the spec is never touched.
+    let out = lines(r#"print("[{:>2}]", "toolong");"#);
+    assert_eq!(out, ["[toolong]"]);
+}
+
+#[test]
 fn placeholders_can_name_variables_and_field_paths() {
     let out = lines(
         r#"

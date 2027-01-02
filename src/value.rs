@@ -31,8 +31,11 @@ pub enum Value {
     Result(std::result::Result<Box<Value>, Box<Value>>),
     /// A type descriptor, produced by `typeof(x)` (spec §11.2).
     Type(Type),
-    /// A value of a user `enum`: (enum name, variant name).
-    Enum(String, String),
+    /// A value of a user `enum`: (enum name, variant name, payload).
+    /// The payload is boxed to keep `Value` within its size budget
+    /// (tests/adversarial.rs `value_stays_small`); unit variants pay
+    /// one small allocation.
+    Enum(String, String, Box<EnumPayload>),
     /// A lambda closure: code plus the bindings it captured by value.
     Function(Arc<Closure>),
     /// Handle to a spawned thread (`spawn` / `thread::spawn`): the
@@ -55,6 +58,16 @@ pub enum Value {
         name: String,
         args: Vec<Value>,
     },
+}
+
+/// The payload of a [`Value::Enum`]: tuple-style fields in
+/// declaration order (empty for a unit variant), or named-style
+/// fields. Keeps JSON encoding self-describing without the
+/// declaration.
+#[derive(Debug, Clone)]
+pub enum EnumPayload {
+    Tuple(Vec<Value>),
+    Named(Vec<(String, Value)>),
 }
 
 /// Shared completion slot behind a `Value::Task`: written once by
@@ -268,7 +281,21 @@ impl PartialEq for Value {
             (Value::Option(a), Value::Option(b)) => a == b,
             (Value::Result(a), Value::Result(b)) => a == b,
             (Value::Type(a), Value::Type(b)) => a == b,
-            (Value::Enum(an, av), Value::Enum(bn, bv)) => an == bn && av == bv,
+            (Value::Enum(an, av, ap), Value::Enum(bn, bv, bp)) => {
+                an == bn
+                    && av == bv
+                    && match (&**ap, &**bp) {
+                        (EnumPayload::Tuple(x), EnumPayload::Tuple(y)) => x == y,
+                        // Named fields compare as a set (order-free).
+                        (EnumPayload::Named(x), EnumPayload::Named(y)) => {
+                            x.len() == y.len()
+                                && x.iter().all(|(n, v)| {
+                                    y.iter().any(|(n2, v2)| n == n2 && v == v2)
+                                })
+                        }
+                        _ => false,
+                    }
+            }
             // Identity: comparing captures structurally is exponential.
             (Value::Function(a), Value::Function(b)) => Arc::ptr_eq(a, b),
             (Value::Task(a), Value::Task(b)) => Arc::ptr_eq(a, b),
@@ -386,7 +413,16 @@ impl Value {
             Value::Option(Some(b)) | Value::Result(Ok(b)) | Value::Result(Err(b)) => {
                 SLOT.saturating_add(b.heap_bytes())
             }
-            Value::Enum(name, variant) => name.len() + variant.len(),
+            Value::Enum(name, variant, payload) => {
+                name.len() + variant.len() + match &**payload {
+                    EnumPayload::Tuple(items) => {
+                        items.iter().map(|v| v.heap_bytes()).sum::<usize>()
+                    }
+                    EnumPayload::Named(fs) => {
+                        fs.iter().map(|(_, v)| v.heap_bytes()).sum::<usize>()
+                    }
+                }
+            }
             Value::Deferred { name, args } => name.len().saturating_add(sum(args)),
             Value::Js(js) => {
                 (js.name.len() + js.body.len()).saturating_add(js.args.as_deref().map_or(0, sum))
@@ -453,7 +489,7 @@ impl Value {
             Value::Result(Ok(v)) => Type::Result(Box::new(v.type_of()), Box::new(Type::Json)),
             Value::Result(Err(e)) => Type::Result(Box::new(Type::Json), Box::new(e.type_of())),
             Value::Type(_) => Type::Descriptor,
-            Value::Enum(name, _) => Type::Enum(name.clone()),
+            Value::Enum(name, _, _) => Type::Enum(name.clone()),
             Value::Function(c) => Type::Function(
                 c.params.iter().map(|(_, t)| t.clone()).collect(),
                 Box::new(c.ret.clone()),
@@ -556,7 +592,7 @@ impl fmt::Display for Value {
             Value::Result(Ok(v)) => write!(f, "ok({v})"),
             Value::Result(Err(e)) => write!(f, "err({e})"),
             Value::Type(t) => write!(f, "{t}"),
-            Value::Enum(_, variant) => f.write_str(variant),
+            Value::Enum(_, variant, _) => f.write_str(variant),
             Value::Function(_) => f.write_str("<fn>"),
             Value::Task(t) => write!(f, "<task<{}>>", t.elem),
             Value::Host(h) => write!(f, "<{}>", h.type_name()),

@@ -48,6 +48,39 @@ fn string_methods() {
 }
 
 #[test]
+fn char_classification_methods() {
+    let out = lines(
+        r####"
+        print("{} {} {} {}", '5'.is_digit(), 'a'.is_alphabet(), '7'.is_alnum(), ' '.is_whitespace());
+        print("{} {}", 'A'.is_upper(), 'a'.is_lower());
+        print("{} {} {} {}", "".is_digit(), "ab".is_digit(), "55".is_digit(), "٣".is_digit());
+        print("{} {}", 'é'.is_alphabet(), '²'.is_alnum());
+        let word: str = "Gr0up 7";
+        let letters: int = 0;
+        let digits: int = 0;
+        let spaces: int = 0;
+        for i in 0..word.len() {
+            let c: str = word[i];
+            if c.is_alphabet() { letters += 1; }
+            if c.is_digit() { digits += 1; }
+            if c.is_whitespace() { spaces += 1; }
+        }
+        print("{} {} {}", letters, digits, spaces);
+        "####,
+    );
+    assert_eq!(
+        out,
+        [
+            "true true true true",
+            "true true",
+            "false false false false",
+            "true true",
+            "4 2 1",
+        ]
+    );
+}
+
+#[test]
 fn vec_methods() {
     let out = lines(
         r####"

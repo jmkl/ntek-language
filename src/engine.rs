@@ -134,6 +134,7 @@ pub struct Engine {
     host: HostRegistry,
     print: Arc<dyn Fn(&str) + Send + Sync>,
     write: Arc<dyn Fn(&str) + Send + Sync>,
+    flush: Arc<dyn Fn() + Send + Sync>,
     limits: Limits,
     loader: Option<ModuleLoader>,
     abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -161,9 +162,10 @@ impl Engine {
             host: HostRegistry::default(),
             print: Arc::new(|line: &str| println!("{line}")),
             write: Arc::new(|line: &str| {
-                print!("\r\x1B[2K{line}");
-                _ = std::io::stdout().flush();
+                // \r\x1B[2K
+                print!("{line}");
             }),
+            flush: Arc::new(|| _ = std::io::stdout().flush()),
             limits: Limits::default(),
             loader: None,
             abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -226,6 +228,15 @@ impl Engine {
     /// Redirect `print(...)` output (defaults to stdout).
     pub fn on_print(&mut self, f: impl Fn(&str) + Send + Sync + 'static) -> &mut Self {
         self.print = Arc::new(f);
+        self
+    }
+
+    /// Replace the output `flush()` hook (defaults to flushing
+    /// stdout). Hosts whose `write`/`print` output goes somewhere
+    /// other than stdout — a GUI log, a socket — should flush that
+    /// sink here so script `flush()` calls push it.
+    pub fn on_flush(&mut self, f: impl Fn() + Send + Sync + 'static) -> &mut Self {
+        self.flush = Arc::new(f);
         self
     }
 
@@ -977,6 +988,7 @@ impl Engine {
             &self.host,
             self.print.clone(),
             self.write.clone(),
+            self.flush.clone(),
             script.inner.clone(),
             self.limits,
         )
@@ -1002,6 +1014,7 @@ impl Engine {
             &self.host,
             self.print.clone(),
             self.write.clone(),
+            self.flush.clone(),
             script.inner.clone(),
             self.limits,
         )
@@ -1026,6 +1039,7 @@ impl Engine {
             &self.host,
             self.print.clone(),
             self.write.clone(),
+            self.flush.clone(),
             script.inner.clone(),
             self.limits,
         )

@@ -48,6 +48,8 @@ Prints `action: print`, `true`, `false`.
 | `_` | anything, binds nothing |
 | `name` | anything, binds it (a bare enum variant instead when the value's type has that variant) |
 | `Color::Red` | one enum variant (also `mod::Color::Red`) |
+| `Circle(p)` / `Circle(p, q)` | a data variant, payload matched against the patterns (also `Shape::Circle(p)`) |
+| `Rect { w }` / `Rect { w: x }` / `Rect { .. }` | a named-style data variant: bind, rename, or ignore the rest |
 | `1`, `"text"`, `true` | that exact int, string or bool |
 | `none` | the missing option |
 | `some(p)` | a present option, inner value matched against `p` |
@@ -55,6 +57,10 @@ Prints `action: print`, `true`, `false`.
 | `A \| B` | either alternative (alternatives cannot bind variables) |
 | `(p)` | grouping |
 | `(p, q)` | a tuple, element-wise (also `(p,)` for a 1-tuple; against dynamic `json`, an array) |
+
+Matching a data variant by its bare name (`Value::Int => ...`, with
+or without qualification) is allowed and ignores the payload; see
+Enums for the full data-variant story.
 
 ```ntek
 fn describe(v: option<int>): str {

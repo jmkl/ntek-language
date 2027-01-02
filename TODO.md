@@ -74,6 +74,20 @@ features implicitly.
 
 ## Recently completed
 
+- [x] Data-carrying enum variants, Rust-style: tuple fields
+      (`Circle(int)`), named fields (`Rect { w: int }`), recursive
+      enums, payload patterns (`Circle(p)`, `Rect { w }`, `Rect { w:
+      x }`, `Rect { .. }`), tagged-object JSON (`{"Circle": 1}`,
+      `{"Rect": {"w": 1}}`; unit variants stay bare strings), and
+      fixed a latent checker bug (pattern bindings were invisible in
+      block arms of value `match`es) — §6.6, §9.4, §9.5
+- [x] Lexer conveniences: string indexing `s[i]` (read-only, character
+      indexes), `v[a..b]` slice syntax for vec/json (bounds checked,
+      not clamped), `ord`/`chr` character-code builtins, and the
+      single-character class methods `is_digit`/`is_alphabet`/
+      `is_alnum`/`is_whitespace`/`is_upper`/`is_lower` — the
+      script-realm lexing toolkit (§5.2, §8.3, §11.3; tree-sitter +
+      formatter + book verified)
 - [x] Tuple patterns in `match` / `if let` (nested, `(p,)`, against
       `json` arrays), `else if let` chains, and bare `none` as a
       type-directed constructor expression (§9.4, §9.5, §10.6)

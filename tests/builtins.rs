@@ -1,4 +1,4 @@
-use ntek::Value;
+use ntek::{EnumPayload, Value};
 
 #[test]
 fn value_display() {
@@ -8,5 +8,13 @@ fn value_display() {
         "[1, 2]"
     );
     assert_eq!(Value::Option(None).to_string(), "none");
-    assert_eq!(Value::Enum("Color".into(), "Red".into()).to_string(), "Red");
+    assert_eq!(
+        Value::Enum(
+            "Color".into(),
+            "Red".into(),
+            Box::new(EnumPayload::Tuple(Vec::new())),
+        )
+        .to_string(),
+        "Red"
+    );
 }

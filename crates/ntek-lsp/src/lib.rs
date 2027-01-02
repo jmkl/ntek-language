@@ -2002,7 +2002,7 @@ impl DefSearch<'_> {
             }
             ExprKind::Template(pieces) => {
                 for piece in pieces {
-                    if let TemplatePiece::Expr(inner) = piece {
+                    if let TemplatePiece::Expr(inner, _) = piece {
                         self.visit_expr(inner);
                     }
                 }

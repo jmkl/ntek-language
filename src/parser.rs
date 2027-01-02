@@ -425,16 +425,17 @@ impl Parser {
         self.advance(); // enum
         let name = self.expect_ident()?;
         self.expect(&TokenKind::LBrace)?;
-        let mut variants: Vec<Ident> = Vec::new();
+        let mut variants: Vec<EnumVariant> = Vec::new();
         while !self.check(&TokenKind::RBrace) {
             let v = self.expect_ident()?;
-            if variants.iter().any(|x| x.name == v.name) {
+            if variants.iter().any(|x| x.name.name == v.name) {
                 return Err(Error::parse(
                     format!("duplicate variant `{}` in enum `{}`", v.name, name.name),
                     v.span,
                 ));
             }
-            variants.push(v);
+            let fields = self.parse_variant_fields(&v)?;
+            variants.push(EnumVariant { name: v, fields });
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -447,6 +448,54 @@ impl Parser {
             ));
         }
         Ok(EnumDecl { name, variants })
+    }
+
+    /// The optional payload of an enum variant: tuple-style
+    /// `(f64, str)` or named-style `{ w: f64, h: f64 }`. The two
+    /// cannot mix in one variant; an empty tuple is a unit variant.
+    fn parse_variant_fields(&mut self, v: &Ident) -> Result<Vec<VariantField>> {
+        if self.check(&TokenKind::LParen) {
+            self.advance();
+            let mut fields = Vec::new();
+            while !self.check(&TokenKind::RParen) {
+                let ty = self.parse_type()?;
+                fields.push(VariantField { name: None, ty });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+            return Ok(fields);
+        }
+        if self.check(&TokenKind::LBrace) {
+            self.advance();
+            let mut fields: Vec<VariantField> = Vec::new();
+            while !self.check(&TokenKind::RBrace) {
+                let fname = self.expect_ident()?;
+                let duplicate = fields.iter().any(|f| match &f.name {
+                    Some(n) => n.name == fname.name,
+                    None => false,
+                });
+                if duplicate {
+                    return Err(Error::parse(
+                        format!("duplicate field `{}` in variant `{}`", fname.name, v.name),
+                        fname.span,
+                    ));
+                }
+                self.expect(&TokenKind::Colon)?;
+                let ty = self.parse_type()?;
+                fields.push(VariantField {
+                    name: Some(fname),
+                    ty,
+                });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace)?;
+            return Ok(fields);
+        }
+        Ok(Vec::new())
     }
 
     /// `import a;`, `import a::b::c;`, or a selective
@@ -613,27 +662,91 @@ impl Parser {
                 self.advance();
                 if name == "_" {
                     PatKind::Wildcard
-                } else if self.check(&TokenKind::ColonColon) {
-                    let mut segments = vec![name];
+                } else if name == "none"
+                    && !self.check(&TokenKind::ColonColon)
+                    && !self.check(&TokenKind::LParen)
+                    && !self.check(&TokenKind::LBrace)
+                {
+                    PatKind::None
+                } else {
+                    let mut segments = vec![name.clone()];
                     while self.eat(&TokenKind::ColonColon) {
                         segments.push(self.expect_ident()?.name);
                     }
-                    PatKind::Variant { segments }
-                } else if self.check(&TokenKind::LParen)
-                    && matches!(name.as_str(), "some" | "ok" | "err")
-                {
-                    self.advance();
-                    let inner = Box::new(self.parse_pat()?);
-                    self.expect(&TokenKind::RParen)?;
-                    match name.as_str() {
-                        "some" => PatKind::Some(inner),
-                        "ok" => PatKind::Ok(inner),
-                        _ => PatKind::Err(inner),
+                    if self.check(&TokenKind::LParen)
+                        && !matches!(name.as_str(), "some" | "ok" | "err" | "none")
+                    {
+                        // Tuple-style payload: `Circle(a, b)` (bare or
+                        // qualified). `some/ok/err` keep their meaning
+                        // as option/result constructors.
+                        self.advance();
+                        let mut args = Vec::new();
+                        while !self.check(&TokenKind::RParen) {
+                            args.push(self.parse_pat()?);
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&TokenKind::RParen)?;
+                        PatKind::Variant {
+                            segments,
+                            args,
+                            named: Vec::new(),
+                            rest: false,
+                        }
+                    } else if self.check(&TokenKind::LBrace) {
+                        // Named-style payload: `Rect { w }` (shorthand),
+                        // `Rect { w: x }` (rename), `Rect { .. }` (rest).
+                        self.advance();
+                        let mut named = Vec::new();
+                        let mut rest = false;
+                        while !self.check(&TokenKind::RBrace) {
+                            if self.eat(&TokenKind::DotDot) {
+                                rest = true;
+                                break;
+                            }
+                            let fname = self.expect_ident()?;
+                            let rename = if self.eat(&TokenKind::Colon) {
+                                Some(self.expect_ident()?.name)
+                            } else {
+                                None
+                            };
+                            named.push((fname.name, rename));
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&TokenKind::RBrace)?;
+                        PatKind::Variant {
+                            segments,
+                            args: Vec::new(),
+                            named,
+                            rest,
+                        }
+                    } else if segments.len() == 1
+                        && self.check(&TokenKind::LParen)
+                        && matches!(name.as_str(), "some" | "ok" | "err")
+                    {
+                        // `some(p)` / `ok(p)` / `err(p)` constructors take
+                        // exactly one pattern.
+                        self.advance();
+                        let inner = Box::new(self.parse_pat()?);
+                        self.expect(&TokenKind::RParen)?;
+                        match name.as_str() {
+                            "some" => PatKind::Some(inner),
+                            "ok" => PatKind::Ok(inner),
+                            _ => PatKind::Err(inner),
+                        }
+                    } else if segments.len() == 1 {
+                        PatKind::Ident(name)
+                    } else {
+                        PatKind::Variant {
+                            segments,
+                            args: Vec::new(),
+                            named: Vec::new(),
+                            rest: false,
+                        }
                     }
-                } else if name == "none" {
-                    PatKind::None
-                } else {
-                    PatKind::Ident(name)
                 }
             }
             other => {
@@ -1027,16 +1140,27 @@ impl Parser {
         self.parse_postfix()
     }
 
-    /// `postfix = primary { "(" [ arguments ] ")" | "[" expression "]" | "." identifier }`
+    /// `postfix = primary { "(" [ arguments ] ")" | "[" index "]" | "["
+    /// slice "]" | "." identifier }` where `slice` is
+    /// `[start? ".." end?]`.
     fn parse_postfix(&mut self) -> Result<Expr> {
         // `a.b.c(...)[0]...` also builds a left-nested tree.
         let base_depth = self.depth;
         let outer_peak = std::mem::replace(&mut self.peak, base_depth);
         let mut expr = self.parse_primary()?;
         loop {
+            // `Shape::Rect { w: 2 }` — named-style variant construction:
+            // only after a qualified path, and only when the braces hold
+            // a field list (`ident :`), so `for x in mod::v { .. }` and
+            // block bodies are never swallowed.
+            let ctor = self.check(&TokenKind::LBrace)
+                && matches!(expr.kind, ExprKind::Path { ref segments } if segments.len() >= 2)
+                && matches!(self.kind_at(1), TokenKind::Ident(_))
+                && matches!(self.kind_at(2), TokenKind::Colon);
             if self.check(&TokenKind::LParen)
                 || self.check(&TokenKind::LBracket)
                 || self.check(&TokenKind::Dot)
+                || ctor
             {
                 let span = self.peek().span;
                 self.link(span)?;
@@ -1082,18 +1206,74 @@ impl Parser {
                 let close = self.expect(&TokenKind::RParen)?;
                 let span = expr.span.to(close.span);
                 expr = make_call(expr, args, span)?;
-            } else if self.check(&TokenKind::LBracket) {
-                self.advance();
-                let index = self.parse_expr()?;
-                let close = self.expect(&TokenKind::RBracket)?;
+            } else if ctor {
+                self.advance(); // {
+                let mut fields = Vec::new();
+                while !self.check(&TokenKind::RBrace) {
+                    if self.check(&TokenKind::DotDot) {
+                        return Err(Error::parse(
+                            "variant construction does not take `..base`",
+                            self.peek().span,
+                        ));
+                    }
+                    let fname = self.expect_ident()?;
+                    self.expect(&TokenKind::Colon)?;
+                    let value = self.parse_expr()?;
+                    fields.push(ObjectField::Field { name: fname, value });
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                let close = self.expect(&TokenKind::RBrace)?;
                 let span = expr.span.to(close.span);
+                let ExprKind::Path { segments } = &expr.kind else {
+                    unreachable!("`ctor` is only true after a qualified path");
+                };
                 expr = Expr {
-                    kind: ExprKind::Index {
-                        target: Box::new(expr),
-                        index: Box::new(index),
+                    kind: ExprKind::StructCtor {
+                        path: segments.clone(),
+                        fields,
                     },
                     span,
                 };
+            } else if self.check(&TokenKind::LBracket) {
+                self.advance();
+                // Slice: `v[a..b]`, `v[a..]`, `v[..b]`, `v[..]`. `..` is
+                // not a binary operator, so an index expression stops
+                // before it and the two forms never collide.
+                let start = if self.check(&TokenKind::DotDot) {
+                    None
+                } else {
+                    Some(Box::new(self.parse_expr()?))
+                };
+                if self.eat(&TokenKind::DotDot) {
+                    let end = if self.check(&TokenKind::RBracket) {
+                        None
+                    } else {
+                        Some(Box::new(self.parse_expr()?))
+                    };
+                    let close = self.expect(&TokenKind::RBracket)?;
+                    let span = expr.span.to(close.span);
+                    expr = Expr {
+                        kind: ExprKind::Slice {
+                            target: Box::new(expr),
+                            start,
+                            end,
+                        },
+                        span,
+                    };
+                } else {
+                    let index = start.expect("an index expression precedes `]`");
+                    let close = self.expect(&TokenKind::RBracket)?;
+                    let span = expr.span.to(close.span);
+                    expr = Expr {
+                        kind: ExprKind::Index {
+                            target: Box::new(expr),
+                            index,
+                        },
+                        span,
+                    };
+                }
             } else if self.check(&TokenKind::Question) && self.question_is_postfix() {
                 let q = self.advance();
                 let span = expr.span.to(q.span);
@@ -1639,12 +1819,41 @@ fn binary_op(kind: &TokenKind) -> Option<(u8, BinaryOp)> {
     })
 }
 
+/// Does this string literal contain a `{}`/`{name}` placeholder?
+/// (`{{`/`}}` are escaped braces, not placeholders.) The `f` format
+/// shorthand applies only to literals that actually interpolate.
+fn literal_has_placeholder(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '{' {
+            continue;
+        }
+        match chars.peek() {
+            // `{{` is an escaped literal brace.
+            Some('{') => {
+                chars.next();
+            }
+            // `{}` or `{name}` — a placeholder.
+            Some(_) => return true,
+            None => {}
+        }
+    }
+    false
+}
+
 /// Build a call. `print("..{x}..", a)` and `format("..{x}..", a)` are
 /// desugared here: the string literal and its arguments become one template
 /// expression, so everything after parsing only deals with plain strings.
 fn make_call(callee: Expr, mut args: Vec<Expr>, span: Span) -> Result<Expr> {
     let name = match &callee.kind {
-        ExprKind::Ident(n) if n == "print" || n == "write" || n == "format" || n == "fmt" => {
+        ExprKind::Ident(n)
+            if n == "print"
+                || n == "write"
+                || n == "flush"
+                || n == "format"
+                || n == "fmt"
+                || n == "f" =>
+        {
             Some(n.clone())
         }
         _ => None,
@@ -1659,7 +1868,19 @@ fn make_call(callee: Expr, mut args: Vec<Expr>, span: Span) -> Result<Expr> {
         });
     };
 
-    if matches!(args.first().map(|a| &a.kind), Some(ExprKind::Str(_))) {
+    // `f` is the format shorthand only when its first argument is a
+    // string literal that actually interpolates (`{}`/`{name}`);
+    // otherwise `f(...)` is an ordinary call — scripts commonly use
+    // `f` as a variable, function, or `@js` function name, and a
+    // silent reformat would be a correctness trap.
+    let use_literal = match args.first() {
+        Some(a) if matches!(a.kind, ExprKind::Str(_)) => {
+            name != "f"
+                || matches!(&a.kind, ExprKind::Str(t) if literal_has_placeholder(t))
+        }
+        _ => false,
+    };
+    if use_literal {
         let Expr {
             kind,
             span: literal,
@@ -1675,7 +1896,7 @@ fn make_call(callee: Expr, mut args: Vec<Expr>, span: Span) -> Result<Expr> {
             kind: ExprKind::Template(pieces),
             span,
         };
-        if name == "format" || name == "fmt" {
+        if name == "format" || name == "fmt" || name == "f" {
             return Ok(template);
         }
         return Ok(Expr {
@@ -1689,6 +1910,8 @@ fn make_call(callee: Expr, mut args: Vec<Expr>, span: Span) -> Result<Expr> {
 
     // `format(`...{x}...`)`: a backtick template already interpolates, so
     // `format` just returns it (extra arguments would be unused).
+    // `f` is excluded: a backtick first argument is an ordinary call
+    // there (see the literal-branch gate above).
     if (name == "format" || name == "fmt")
         && matches!(args.first().map(|a| &a.kind), Some(ExprKind::Template(_)))
     {
@@ -1706,6 +1929,19 @@ fn make_call(callee: Expr, mut args: Vec<Expr>, span: Span) -> Result<Expr> {
             "`format`/`fmt` needs a string literal as its first argument, e.g. format(\"{x}\")",
             span,
         ));
+    }
+    if name == "f" {
+        // `f` is the format shorthand only when its first argument is
+        // a string literal or template (handled above); otherwise it
+        // is an ordinary call — scripts commonly use `f` as a variable
+        // or closure name, and that must keep working.
+        return Ok(Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(callee),
+                args,
+            },
+            span,
+        });
     }
     if args.len() > 1 {
         return Err(Error::parse(
@@ -1809,7 +2045,8 @@ fn template_pieces(text: &str, literal: Span) -> Result<Vec<TemplatePiece>> {
                     pieces.push(TemplatePiece::Text(std::mem::take(&mut buf)));
                 }
                 let expr = parse_template_expr(inner, text, literal, start)?;
-                pieces.push(TemplatePiece::Expr(expr));
+                // Backtick interpolations carry no `:spec`.
+                pieces.push(TemplatePiece::Expr(expr, None));
                 i = close + 1;
             }
             _ => {
@@ -1832,7 +2069,7 @@ fn static_template_text(text: &str, literal: Span) -> Result<String> {
     for piece in pieces {
         match piece {
             TemplatePiece::Text(t) => out.push_str(&t),
-            TemplatePiece::Expr(e) => {
+            TemplatePiece::Expr(e, _) => {
                 return Err(Error::parse(
                     "interpolation is not allowed here (a static string is needed)",
                     e.span,
@@ -1917,6 +2154,78 @@ fn span_in_template(text: &str, literal: Span, from: usize, to: usize) -> Span {
 /// - `{}` takes the next argument
 /// - `{name}` / `{user.address.city}` embed a variable or a field path
 /// - `{{` and `}}` are literal braces
+/// Parse the `:spec` of a format placeholder: `[fill][align][sign]
+/// [width][.precision]` (Rust-style, minus type specifiers). `{:05}`
+/// is the zero-pad flag; any other fill character must be followed by
+/// an alignment (`{:0>5}`, `{:*^8}`).
+fn parse_format_spec(spec: &str, span: Span) -> Result<FormatSpec> {
+    let bad = |msg: &str| {
+        Error::parse(format!("bad format spec `:{spec}`: {msg}"), span)
+    };
+    let cs: Vec<char> = spec.chars().collect();
+    let is_align = |c: Option<&char>| matches!(c, Some('<' | '>' | '^'));
+    let is_directive = |c: char| matches!(c, '<' | '>' | '^' | '+' | '-' | '.');
+    let mut i = 0;
+    let mut fill = ' ';
+    // `{:05}`: a leading `0` followed by a digit is the zero-pad flag.
+    if cs.first() == Some(&'0') && cs.get(1).is_some_and(|c| c.is_ascii_digit()) {
+        fill = '0';
+        i = 1;
+    } else if !cs.is_empty() && !is_directive(cs[0]) && is_align(cs.get(1)) {
+        // A fill character (anything that is not a directive), which
+        // must be followed by an alignment.
+        fill = cs[0];
+        i = 1;
+    }
+    let mut align = None;
+    if matches!(cs.get(i), Some('<' | '>' | '^')) {
+        align = cs.get(i).copied();
+        i += 1;
+    }
+    let mut sign = None;
+    if matches!(cs.get(i), Some('+') | Some('-')) {
+        sign = cs.get(i).copied();
+        i += 1;
+    }
+    let mut width = None;
+    if cs.get(i).is_some_and(|c| c.is_ascii_digit()) {
+        let start = i;
+        while cs.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+        }
+        let text: String = cs[start..i].iter().collect();
+        width = Some(text.parse().map_err(|_| bad("width is too large"))?);
+    }
+    let mut precision = None;
+    if cs.get(i) == Some(&'.') {
+        i += 1;
+        if !cs.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            return Err(bad("precision needs digits after `.`"));
+        }
+        let start = i;
+        while cs.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+        }
+        let text: String = cs[start..i].iter().collect();
+        precision = Some(text.parse().map_err(|_| bad("precision is too large"))?);
+    }
+    if i != cs.len() {
+        return Err(bad("unexpected character after the spec"));
+    }
+    // Padding is built before the output limits apply, so bound it here.
+    const MAX: usize = 100_000;
+    if width.is_some_and(|w| w > MAX) || precision.is_some_and(|p| p > MAX) {
+        return Err(bad("width/precision is too large (max 100000)"));
+    }
+    Ok(FormatSpec {
+        fill,
+        align,
+        sign,
+        width,
+        precision,
+    })
+}
+
 fn format_pieces(text: &str, literal: Span, args: Vec<Expr>) -> Result<Vec<TemplatePiece>> {
     let mut args: Vec<Option<Expr>> = args.into_iter().map(Some).collect();
     let total = args.len();
@@ -1968,7 +2277,13 @@ fn format_pieces(text: &str, literal: Span, args: Vec<Expr>) -> Result<Vec<Templ
                 if !buf.is_empty() {
                     pieces.push(TemplatePiece::Text(std::mem::take(&mut buf)));
                 }
-                let expr = if inner.is_empty() {
+                // An optional `:spec` after the name (or right after
+                // `{` for an argument): `{:>5}`, `{name:.2}`.
+                let (name, spec) = match inner.split_once(':') {
+                    Some((n, s)) => (n.trim(), Some(parse_format_spec(s, here)?)),
+                    None => (inner, None),
+                };
+                let expr = if name.is_empty() {
                     let index = next;
                     next += 1;
                     match args.get_mut(index).and_then(|slot| slot.take()) {
@@ -1983,9 +2298,9 @@ fn format_pieces(text: &str, literal: Span, args: Vec<Expr>) -> Result<Vec<Templ
                         }
                     }
                 } else {
-                    path_expr(inner, here)?
+                    path_expr(name, here)?
                 };
-                pieces.push(TemplatePiece::Expr(expr));
+                pieces.push(TemplatePiece::Expr(expr, spec));
                 i = close + 1;
             }
             _ => {

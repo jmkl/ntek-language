@@ -1,0 +1,154 @@
+// A lexer for the JSON-ish config format (unquoted keys allowed),
+// built with current ntek: data-carrying enum tokens, character
+// classification methods, str slicing, and format specs for output.
+
+enum Token {
+  String(str),
+  Number(str),
+  Boolean(bool),
+  Null,
+  Ident(str),
+  LeftBrace,
+  RightBrace,
+  LeftBracket,
+  RightBracket,
+  Colon,
+  Comma,
+  Eof,
+}
+
+fn lex(src: str): result<vec<Token>, str> {
+  let cs: vec<str> = src.chars();
+  let n: int = cs.len();
+  let out: vec<Token> = [];
+  let i: int = 0;
+  while i < n {
+    let c: str = cs[i];
+    if c.is_whitespace() {
+      i += 1;
+    } else if c.is_alphabet() || c == "_" {
+      // identifier or keyword: consume while alnum/_
+      let start: int = i;
+      while i < n && (cs[i].is_alnum() || cs[i] == "_") {
+        i += 1;
+      }
+      let word: str = src.slice(start, i);
+      if word == "true" {
+        out.push(Token::Boolean(true));
+      } else if word == "false" {
+        out.push(Token::Boolean(false));
+      } else if word == "null" {
+        out.push(Token::Null);
+      } else {
+        out.push(Token::Ident(word));
+      }
+    } else if c.is_digit() {
+      // number: digits, optional fraction (exponent: extend here)
+      let start: int = i;
+      while i < n && cs[i].is_digit() {
+        i += 1;
+      }
+      if i < n && cs[i] == "." {
+        i += 1;
+        while i < n && cs[i].is_digit() {
+          i += 1;
+        }
+      }
+      out.push(Token::Number(src.slice(start, i)));
+    } else if c == "\"" {
+      // string: to the closing quote; `\x` pairs stay intact in
+      // the token text (escape decoding belongs to the parser)
+      let text: str = "";
+      i += 1;
+      let closed: bool = false;
+      while i < n {
+        let d: str = cs[i];
+        if d == "\\" {
+          text += d;
+          if i + 1 < n {
+            text += cs[i + 1];
+            i += 2;
+          } else {
+            i += 1;
+          }
+        } else if d == "\"" {
+          closed = true;
+          i += 1;
+          break;
+        } else {
+          text += d;
+          i += 1;
+        }
+      }
+      if !closed {
+        return err("unterminated string");
+      }
+      out.push(Token::String(text));
+    } else if c == "{" {
+      out.push(Token::LeftBrace);
+      i += 1;
+    } else if c == "}" {
+      out.push(Token::RightBrace);
+      i += 1;
+    } else if c == "[" {
+      out.push(Token::LeftBracket);
+      i += 1;
+    } else if c == "]" {
+      out.push(Token::RightBracket);
+      i += 1;
+    } else if c == ":" {
+      out.push(Token::Colon);
+      i += 1;
+    } else if c == "," {
+      out.push(Token::Comma);
+      i += 1;
+    } else {
+      return err(f("unexpected `{c}` at offset {i}"));
+    }
+  }
+  out.push(Token::Eof);
+  return ok(out);
+}
+
+// Pretty one-line-per-token rendering (format specs do the alignment).
+fn show(t: Token): str {
+  return match t {
+    Token::String(s) => format("{:<12}{:>16}", "String", s),
+    Token::Number(s) => format("{:<12}{:>16}", "Number", s),
+    Token::Boolean(b) => format("{:<12}{:>16}", "Boolean", b),
+    Token::Null => format("{:<12}{:>16}", "Null", "-"),
+    Token::Ident(s) => format("{:<12}{:>16}", "Ident", s),
+    Token::LeftBrace => format("{:<12}{:>16}", "LeftBrace", "{"),
+    Token::RightBrace => format("{:<12}{:>16}", "RightBrace", "}"),
+    Token::LeftBracket => format("{:<12}{:>16}", "LeftBracket", "["),
+    Token::RightBracket => format("{:<12}{:>16}", "RightBracket", "]"),
+    Token::Colon => format("{:<12}{:>16}", "Colon", ":"),
+    Token::Comma => format("{:<12}{:>16}", "Comma", ","),
+    Token::Eof => format("{:<12}{:>16}", "Eof", ""),
+  };
+}
+
+const SAMPLE = `
+string: "Hello World"
+number: 123
+float: 3.14
+boolean: true
+null: null
+array: ["hello",123,true,null],
+object: {
+    name: "John",
+    age: 30
+  }
+`;
+
+// From disk instead of SAMPLE:
+//   if let ok(text) = read_file("parse_me") { ... }
+
+match lex(SAMPLE) {
+  ok(tokens) => {
+    for t in tokens {
+      print(show(t));
+    }
+  }
+  err(e) => print("lex error: {e}"),
+}

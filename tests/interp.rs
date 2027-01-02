@@ -1457,3 +1457,72 @@ fn lambda_break_is_not_the_enclosing_loop() {
         "{e}"
     );
 }
+
+#[test]
+fn string_indexing() {
+    let out = lines(
+        r#"
+        let s: str = "hello";
+        print("{}-{}", s[0], s[4]);
+        let rows: vec<str> = ["ab", "cd"];
+        print("{}", rows[0][1]);
+        print("{}", "é"[0]);
+        "#,
+    );
+    assert_eq!(out, ["h-o", "b", "é"]);
+}
+
+#[test]
+fn string_index_errors() {
+    let e = run(r#"let s: str = "ab"; print("{}", s[5]);"#).unwrap_err();
+    assert!(e.message.contains("out of range"), "{e}");
+    let e = run(r#"let s: str = "ab"; print("{}", s[-1]);"#).unwrap_err();
+    assert!(e.message.contains("out of range"), "{e}");
+}
+
+#[test]
+fn vec_and_json_slices() {
+    let out = lines(
+        r#"
+        let v: vec<int> = [0, 1, 2, 3, 4];
+        print("{}", v[1..3]);
+        print("{}", v[3..]);
+        print("{}", v[..2]);
+        print("{}", v[..]);
+        let w: vec<int> = v[1..4];
+        print("{}", w.len());
+        let j: json = [1, 2, 3, 4];
+        let part: json = j[1..3];
+        print("{}", part);
+        "#,
+    );
+    assert_eq!(
+        out,
+        ["[1, 2]", "[3, 4]", "[0, 1]", "[0, 1, 2, 3, 4]", "3", "[2, 3]"]
+    );
+}
+
+#[test]
+fn slice_bound_errors() {
+    let e = run(r#"let v: vec<int> = [1, 2]; print("{}", v[0..5]);"#).unwrap_err();
+    assert!(e.message.contains("slice bounds out of range"), "{e}");
+    let e = run(r#"let v: vec<int> = [1, 2]; print("{}", v[1..0]);"#).unwrap_err();
+    assert!(e.message.contains("greater than end"), "{e}");
+    let e = run(r#"let v: vec<int> = [1, 2]; print("{}", v[-1..]);"#).unwrap_err();
+    assert!(e.message.contains("out of range"), "{e}");
+}
+
+#[test]
+fn ord_and_chr_builtins() {
+    let out = lines(
+        r#"
+        print("{} {}", ord('A'), ord('é'));
+        print("{} {}", chr(65), chr(128512));
+        if let none = chr(-1) { print("none"); }
+        if let none = chr(55296) { print("surrogate none"); }
+        "#,
+    );
+    assert_eq!(out, ["65 233", "some(A) some(😀)", "none", "surrogate none"]);
+    let e = run(r#"print("{}", ord("AB"));"#).unwrap_err();
+    assert!(e.message.contains("exactly one character"), "{e}");
+}

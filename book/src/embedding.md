@@ -26,6 +26,8 @@ println!("{}", response.to_json()?);
   top-level `let`/`const` declarations are initialised first.
 - `check_all(source)` returns every type error instead of the first.
 - `on_print(f)` replaces the stdout sink for `print(...)`.
+  `on_flush(f)` replaces the `flush()` hook (stdout by default) —
+  hosts whose output goes elsewhere flush that sink there.
 - `Value` is the boundary type: `Value::from_json(text)`,
   `value.to_json()`, plus serde-style accessors (`get`, `as_str`,
   `as_i64`, `as_array`, ...). `FromJsonValue` / `ToJsonValue` (and

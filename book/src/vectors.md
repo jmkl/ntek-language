@@ -40,6 +40,23 @@ These need a `let` variable (not a `const`):
 | `first()` / `last()` / `get(i)` | `option<T>` (safe, never errors) |
 | `slice(start, end)` | a sub-vector, indexes clamped |
 
+## Slices
+
+`v[a..b]` is a sub-vector from `a` (inclusive) to `b` (exclusive);
+either bound may be omitted (`v[a..]`, `v[..b]`, `v[..]` for a copy).
+Unlike `.slice()`, out-of-range or reversed bounds are errors, not
+clamped:
+
+```ntek
+let v: vec<int> = [0, 1, 2, 3, 4];
+print(v[1..3]);    // [1, 2]
+print(v[3..]);     // [3, 4]
+print(v[..2]);     // [0, 1]
+```
+
+Slices work on `vec<T>` (the result keeps the element type) and on
+dynamic `json` arrays; strings use `.slice(a, b)` instead.
+
 ## List helpers
 
 `map(v, f)`, `filter(v, f)`, `fold(v, start, f)` and `sort_by(v, f)`

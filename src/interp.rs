@@ -30,7 +30,7 @@ use std::time::Instant;
 use crate::engine::ScriptInner;
 use crate::span::Span;
 use crate::types::Type;
-use crate::value::{Closure, JsValue, Object, TaskInner, Value};
+use crate::value::{Closure, EnumPayload, JsValue, Object, TaskInner, Value};
 
 /// Control-flow signal from executing a statement.
 #[derive(Debug)]
@@ -138,6 +138,7 @@ pub struct RunCtx {
     host: std::sync::Arc<HostRegistry>,
     print: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
     write: std::sync::Arc<dyn Fn(&str) + Send + Sync>,
+    flush: std::sync::Arc<dyn Fn() + Send + Sync>,
     active_threads: std::sync::atomic::AtomicUsize,
     /// Application state (`Engine::set_state`), handed to host functions.
     state: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
@@ -147,6 +148,7 @@ pub struct Interpreter<'a> {
     host: &'a HostRegistry,
     print: Arc<dyn Fn(&str) + Send + Sync>,
     write: Arc<dyn Fn(&str) + Send + Sync>,
+    flush: Arc<dyn Fn() + Send + Sync>,
     script_arc: Arc<ScriptInner>,
     /// Script functions by canonical module-qualified key.
     fns: Arc<crate::check::FastMap<String, Arc<FnDecl>>>,
@@ -180,6 +182,7 @@ impl<'a> Interpreter<'a> {
         host: &'a HostRegistry,
         print: Arc<dyn Fn(&str) + Send + Sync>,
         write: Arc<dyn Fn(&str) + Send + Sync>,
+        flush: Arc<dyn Fn() + Send + Sync>,
         script: Arc<ScriptInner>,
         limits: Limits,
     ) -> Self {
@@ -199,6 +202,7 @@ impl<'a> Interpreter<'a> {
             host: Arc::new(host.clone()),
             print: print.clone(),
             write: write.clone(),
+            flush: flush.clone(),
             active_threads: std::sync::atomic::AtomicUsize::new(0),
             state: None,
         });
@@ -206,6 +210,7 @@ impl<'a> Interpreter<'a> {
             host,
             print,
             write,
+            flush,
             script_arc: script,
             fns,
             env: Env::new(),
@@ -1487,7 +1492,14 @@ impl<'a> Interpreter<'a> {
             ExprKind::Path { segments } => {
                 let variant = segments.last().map(|s| s.name.clone()).unwrap_or_default();
                 if let Some(enum_key) = self.script().info.paths.get(&expr_key(e)) {
-                    return Ok(Value::Enum(enum_key.clone(), variant));
+                    // Unit variant as a value. A data variant used bare
+                    // is a type error (the checker rejects it), so the
+                    // empty tuple payload is all this can ever see.
+                    return Ok(Value::Enum(
+                        enum_key.clone(),
+                        variant,
+                        Box::new(EnumPayload::Tuple(Vec::new())),
+                    ));
                 }
                 if let Some(key) = self.script().info.item_paths.get(&expr_key(e)) {
                     let key = key.clone();
@@ -1518,10 +1530,95 @@ impl<'a> Interpreter<'a> {
                 for piece in pieces {
                     match piece {
                         TemplatePiece::Text(t) => out.push_str(t),
-                        TemplatePiece::Expr(inner) => match self.eval_expr(inner)? {
-                            Value::Str(s) => out.push_str(&s),
-                            other => out.push_str(&other.to_string()),
-                        },
+                        TemplatePiece::Expr(inner, spec) => {
+                            let v = self.eval_expr(inner)?;
+                            match spec {
+                                None => match &v {
+                                    Value::Str(s) => out.push_str(s),
+                                    other => out.push_str(&other.to_string()),
+                                },
+                                Some(spec) => {
+                                    let text = match &v {
+                                        Value::Str(s) => s.clone(),
+                                        other => other.to_string(),
+                                    };
+                                    // precision: floats get decimal places,
+                                    // strings truncate to a character count
+                                    let mut text = match spec.precision {
+                                        Some(p) => match &v {
+                                            Value::Float(x) => format!("{:.*}", p, x),
+                                            Value::Str(_) => {
+                                                text.chars().take(p).collect::<String>()
+                                            }
+                                            other => {
+                                                return Err(Error::runtime(
+                                                    format!(
+                                                        "format precision applies to floats and strings, found `{}`",
+                                                        other.type_of()
+                                                    ),
+                                                    Some(e.span),
+                                                )
+                                                .into());
+                                            }
+                                        },
+                                        None => text,
+                                    };
+                                    // sign: numbers only; `+` forces the
+                                    // sign on positives
+                                    if let Some(sign) = spec.sign {
+                                        if !matches!(v, Value::Int(_) | Value::Float(_)) {
+                                            return Err(Error::runtime(
+                                                format!(
+                                                    "format sign applies to numbers, found `{}`",
+                                                    v.type_of()
+                                                ),
+                                                Some(e.span),
+                                            )
+                                            .into());
+                                        }
+                                        if sign == '+'
+                                            && !text.starts_with('-')
+                                            && !text.starts_with('+')
+                                        {
+                                            text = format!("+{text}");
+                                        }
+                                    }
+                                    // padding to `width`, per `align`/`fill`
+                                    // (default: left for strings, right for
+                                    // everything else, like Rust)
+                                    if let Some(width) = spec.width {
+                                        let len = text.chars().count();
+                                        if len < width {
+                                            let pad = width - len;
+                                            let align = spec.align.unwrap_or(if matches!(
+                                                v,
+                                                Value::Str(_)
+                                            ) {
+                                                '<'
+                                            } else {
+                                                '>'
+                                            });
+                                            let left = match align {
+                                                '<' => 0,
+                                                '^' => pad / 2,
+                                                _ => pad,
+                                            };
+                                            out.extend(
+                                                std::iter::repeat(spec.fill).take(left),
+                                            );
+                                            out.push_str(&text);
+                                            out.extend(
+                                                std::iter::repeat(spec.fill).take(pad - left),
+                                            );
+                                        } else {
+                                            out.push_str(&text);
+                                        }
+                                    } else {
+                                        out.push_str(&text);
+                                    }
+                                }
+                            }
+                        }
                     }
                     self.check_str_len(out.len(), e.span)?;
                 }
@@ -1717,12 +1814,122 @@ impl<'a> Interpreter<'a> {
                 }
             }
             ExprKind::Index { target, index } => {
-                if is_place(e) {
-                    return Ok(self.place_ref(e)?.clone());
+                // A place chain resolves its base by reference (no
+                // container clone). String bases index by value: `s[i]`
+                // is a fresh one-character string and is never a place.
+                // Place chains are pure reads, so when the base chain
+                // ends in a string index (`s[i][j]`) falling through to
+                // the value path re-evaluating is safe.
+                if is_place(target) {
+                    let i = self.eval_expr(index)?;
+                    if let Ok(base) = self.place_ref(target) {
+                        return Ok(if matches!(base, Value::Str(_)) {
+                            str_char_at(base, &i, e.span)?
+                        } else {
+                            index_ref(base, &i, e.span)?.clone()
+                        });
+                    }
+                    // The base chain may end in a string index
+                    // (`s[i][j]`); the value path below handles that.
+                    // Place chains are pure reads, so re-evaluating the
+                    // target is safe — and the index is reused, never
+                    // evaluated twice.
+                    let t = self.eval_expr(target)?;
+                    if matches!(t, Value::Str(_)) {
+                        return Ok(str_char_at(&t, &i, e.span)?);
+                    }
+                    return Ok(index_ref(&t, &i, e.span)?.clone());
                 }
                 let t = self.eval_expr(target)?;
                 let i = self.eval_expr(index)?;
+                if matches!(t, Value::Str(_)) {
+                    return Ok(str_char_at(&t, &i, e.span)?);
+                }
                 Ok(index_ref(&t, &i, e.span)?.clone())
+            }
+            ExprKind::Slice { target, start, end } => {
+                let t = self.eval_expr(target)?;
+                let Value::Vec(items) = &t else {
+                    return Err(Error::runtime(
+                        format!("type `{}` cannot be sliced", t.type_of()),
+                        Some(e.span),
+                    )
+                    .into());
+                };
+                let len = items.len() as i64;
+                let bound = |v: &Option<Box<Expr>>,
+                             default: i64,
+                             s: &mut Self|
+                 -> std::result::Result<i64, EvalError> {
+                    match v {
+                        None => Ok(default),
+                        Some(x) => match s.eval_expr(x)? {
+                            Value::Int(n) => Ok(n),
+                            other => Err(Error::runtime(
+                                format!("a slice bound must be `int`, found `{}`", other.type_of()),
+                                Some(x.span),
+                            )
+                            .into()),
+                        },
+                    }
+                };
+                let a = bound(start, 0, self)?;
+                let b = bound(end, len, self)?;
+                if a < 0 || b < 0 || a > len || b > len {
+                    return Err(Error::runtime(
+                        format!("slice bounds out of range (length {len})"),
+                        Some(e.span),
+                    )
+                    .into());
+                }
+                if a > b {
+                    return Err(Error::runtime(
+                        format!("slice start {a} is greater than end {b}"),
+                        Some(e.span),
+                    )
+                    .into());
+                }
+                Ok(Value::Vec(items[a as usize..b as usize].to_vec()))
+            }
+            ExprKind::StructCtor { path, fields } => {
+                // `Shape::Rect { w: 2, h: 3 }` — named-style variant
+                // construction. The checker recorded the canonical enum
+                // key for this span.
+                let enum_key = self
+                    .script()
+                    .info
+                    .paths
+                    .get(&expr_key(e))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        path[..path.len().saturating_sub(1)]
+                            .iter()
+                            .map(|s| s.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("::")
+                    });
+                let variant = path.last().map(|s| s.name.clone()).unwrap_or_default();
+                let mut named = Vec::with_capacity(fields.len());
+                for f in fields {
+                    match f {
+                        ObjectField::Field { name, value } => {
+                            let v = self.eval_expr(&value)?;
+                            named.push((name.name.clone(), v));
+                        }
+                        ObjectField::Spread(_) => {
+                            return Err(Error::runtime(
+                                "variant construction does not take `..base`",
+                                Some(e.span),
+                            )
+                            .into());
+                        }
+                    }
+                }
+                Ok(Value::Enum(
+                    enum_key,
+                    variant,
+                    Box::new(EnumPayload::Named(named)),
+                ))
             }
             ExprKind::Field { target, name } => {
                 if is_place(e) {
@@ -1836,6 +2043,11 @@ impl<'a> Interpreter<'a> {
                             Ok(&mut items[i as usize])
                         }
                     }
+                    (Value::Str(_), _) => Err(Error::runtime(
+                        "cannot assign through a string index (strings are immutable)",
+                        Some(span),
+                    )
+                    .into()),
                     _ => Err(Error::runtime("invalid index operation", Some(span)).into()),
                 }
             }
@@ -1856,6 +2068,16 @@ impl<'a> Interpreter<'a> {
         let mut values = Vec::with_capacity(args.len());
         for a in args {
             values.push(self.eval_expr(a)?);
+        }
+        // Enum variant constructor (`Shape::Circle(1.5)`): the checker
+        // recorded the canonical enum key for this call's span.
+        if let Some(enum_key) = self.script().info.paths.get(&expr_key(e)).cloned() {
+            let variant = segments.last().map(|s| s.name.clone()).unwrap_or_default();
+            return Ok(Value::Enum(
+                enum_key,
+                variant,
+                Box::new(EnumPayload::Tuple(values)),
+            ));
         }
         if segments.len() == 2 && segments[0].name == "thread" {
             return match segments[1].name.as_str() {
@@ -1970,6 +2192,7 @@ impl<'a> Interpreter<'a> {
         let script = ctx.script.clone();
         let print = ctx.print.clone();
         let write = ctx.write.clone();
+        let flush = ctx.flush.clone();
         let task_inner = inner.clone();
         let spawned = std::thread::Builder::new()
             .name("ntek-task".to_string())
@@ -1979,8 +2202,14 @@ impl<'a> Interpreter<'a> {
                     task: task_inner.clone(),
                     ctx: ctx.clone(),
                 };
-                let mut child =
-                    Interpreter::new(&host, print.clone(), write.clone(), script, limits);
+                let mut child = Interpreter::new(
+                    &host,
+                    print.clone(),
+                    write.clone(),
+                    flush.clone(),
+                    script,
+                    limits,
+                );
                 child.ctx = ctx.clone();
                 child.task = Some(task_inner.clone());
                 let body_result = child.call_closure_task(&closure, Vec::new(), span);
@@ -2274,6 +2503,15 @@ impl<'a> Interpreter<'a> {
                 (self.write)(&line);
                 return Ok(Value::Void);
             }
+            "flush" => {
+                // Call the engine's flush closure (default: flush
+                // stdout) so buffered `write` text appears now. The
+                // clone keeps the borrow short; `_ = ..clone()` alone
+                // would drop it uncalled.
+                let f = self.flush.clone();
+                f();
+                return Ok(Value::Void);
+            }
             "print" => {
                 // String literals with `{}` placeholders were already turned
                 // into one template string by the parser.
@@ -2307,6 +2545,35 @@ impl<'a> Interpreter<'a> {
                 return match values.first() {
                     Some(v) => Ok(Value::Type(v.type_of())),
                     None => Err(Error::runtime("typeof expects an argument", Some(e.span)).into()),
+                };
+            }
+            "ord" => {
+                return match values.first() {
+                    Some(Value::Str(s)) => {
+                        let mut it = s.chars();
+                        match (it.next(), it.next()) {
+                            (Some(c), None) => Ok(Value::Int(c as i64)),
+                            _ => Err(Error::runtime(
+                                "`ord` expects exactly one character",
+                                Some(e.span),
+                            )
+                            .into()),
+                        }
+                    }
+                    _ => Err(Error::runtime("`ord` expects a string", Some(e.span)).into()),
+                };
+            }
+            "chr" => {
+                return match values.first() {
+                    Some(Value::Int(n)) => {
+                        Ok(match u32::try_from(*n).ok().and_then(char::from_u32) {
+                            Some(c) => {
+                                Value::Option(Some(Box::new(Value::Str(c.to_string().into()))))
+                            }
+                            None => Value::Option(None),
+                        })
+                    }
+                    _ => Err(Error::runtime("`chr` expects an int", Some(e.span)).into()),
                 };
             }
             "json_parse" => {
@@ -2488,13 +2755,21 @@ impl<'a> Interpreter<'a> {
                     .variant_patterns
                     .contains(&(pat.span.start, pat.span.end))
                 {
-                    matches!(v, Value::Enum(_, variant) if variant == name)
+                    matches!(v, Value::Enum(_, variant, _) if variant == name)
                 } else {
                     binds.push((name.clone(), v.clone()));
                     true
                 }
             }
-            (PatKind::Variant { segments }, Value::Enum(en, vn)) => {
+            (
+                PatKind::Variant {
+                    segments,
+                    args,
+                    named,
+                    rest,
+                },
+                Value::Enum(en, vn, payload),
+            ) => {
                 let variant = segments.last().map(|s| s.as_str()).unwrap_or("");
                 let canonical = self
                     .script()
@@ -2503,7 +2778,36 @@ impl<'a> Interpreter<'a> {
                     .get(&(pat.span.start, pat.span.end))
                     .cloned()
                     .unwrap_or_else(|| segments.join("::"));
-                en == &canonical && vn == variant
+                if en != &canonical || vn != variant {
+                    return false;
+                }
+                if args.is_empty() && named.is_empty() && !rest {
+                    // Bare variant pattern: a data variant's payload is
+                    // ignored (the checker allows it).
+                    return true;
+                }
+                if !named.is_empty() || *rest {
+                    let EnumPayload::Named(fields) = &**payload else {
+                        return false;
+                    };
+                    for (fname, rename) in named {
+                        let Some(v) = fields.iter().find(|(n, _)| n == fname).map(|(_, v)| v)
+                        else {
+                            return false;
+                        };
+                        let bname = rename.clone().unwrap_or_else(|| fname.clone());
+                        binds.push((bname, v.clone()));
+                    }
+                    return true;
+                }
+                let EnumPayload::Tuple(items) = &**payload else {
+                    return false;
+                };
+                items.len() == args.len()
+                    && args
+                        .iter()
+                        .zip(items.iter())
+                        .all(|(p, v)| self.match_pat(p, v, binds))
             }
             (PatKind::Int(a), Value::Int(b)) => a == b,
             (PatKind::Str(a), Value::Str(b)) => a == b,
@@ -3014,6 +3318,28 @@ fn field_ref<'v>(base: &'v Value, name: &str, span: Span) -> Result<&'v Value> {
     }
 }
 
+/// `s[i]` on a string: the i-th character as a fresh one-char string
+/// (character indexes, like `len`/`slice`, count characters).
+fn str_char_at(base: &Value, idx: &Value, span: Span) -> Result<Value> {
+    let Value::Str(s) = base else {
+        return Err(Error::runtime("invalid index operation", Some(span)).into());
+    };
+    let Value::Int(i) = idx else {
+        return Err(Error::runtime("a string index must be `int`", Some(span)).into());
+    };
+    let n = s.chars().count() as i64;
+    if *i < 0 || *i >= n {
+        return Err(Error::runtime(
+            format!("index {i} out of range (string has {n} character(s))"),
+            Some(span),
+        )
+        .into());
+    }
+    Ok(Value::Str(
+        s.chars().nth(*i as usize).unwrap().to_string().into(),
+    ))
+}
+
 fn index_ref<'v>(base: &'v Value, idx: &Value, span: Span) -> Result<&'v Value> {
     match (base, idx) {
         (Value::Object(obj), Value::Str(key)) => obj
@@ -3176,7 +3502,7 @@ pub fn value_conforms(v: &Value, t: &Type) -> bool {
         (Value::Result(Ok(x)), Type::Result(ok, _)) => value_conforms(x, ok),
         (Value::Result(Err(x)), Type::Result(_, err)) => value_conforms(x, err),
         (Value::Type(_), Type::Descriptor) => true,
-        (Value::Enum(e, _), Type::Enum(n)) => e == n,
+        (Value::Enum(e, _, _), Type::Enum(n)) => e == n,
         (Value::Js(_), Type::Js) => true,
         _ => false,
     }

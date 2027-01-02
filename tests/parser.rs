@@ -414,9 +414,9 @@ fn print_and_format_literals_become_one_template() {
                     ExprKind::Template(pieces) => {
                         assert_eq!(pieces.len(), 4);
                         assert!(matches!(&pieces[0], TemplatePiece::Text(t) if t == "a "));
-                        assert!(matches!(&pieces[1], TemplatePiece::Expr(_)));
+                        assert!(matches!(&pieces[1], TemplatePiece::Expr(_, _)));
                         assert!(matches!(&pieces[2], TemplatePiece::Text(t) if t == " "));
-                        assert!(matches!(&pieces[3], TemplatePiece::Expr(_)));
+                        assert!(matches!(&pieces[3], TemplatePiece::Expr(_, _)));
                     }
                     other => panic!("{other:?}"),
                 }
@@ -465,7 +465,7 @@ fn enum_declarations() {
     match &p.items[0].kind {
         StmtKind::Enum(e) => {
             assert_eq!(e.name.name, "Color");
-            let names: Vec<&str> = e.variants.iter().map(|v| v.name.as_str()).collect();
+            let names: Vec<&str> = e.variants.iter().map(|v| v.name.name.as_str()).collect();
             assert_eq!(names, ["Red", "Green", "Blue"]);
         }
         other => panic!("{other:?}"),
@@ -528,7 +528,7 @@ fn patterns() {
     assert!(matches!(&k[9], PatKind::Or(alts) if alts.len() == 2));
     assert!(matches!(&k[10], PatKind::Ident(n) if n == "name"));
     assert!(
-        matches!(&k[11], PatKind::Variant { segments } if segments == &["Color".to_string(), "Blue".to_string()])
+        matches!(&k[11], PatKind::Variant { segments, .. } if segments == &["Color".to_string(), "Blue".to_string()])
     );
 }
 

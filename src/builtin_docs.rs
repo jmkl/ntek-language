@@ -8,6 +8,10 @@ pub const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
         "`print(\"text {x} {}\", value)` prints a line. `{x}` / `{user.name}` embed variables, `{}` takes the next argument, `{{` and `}}` are literal braces. `print(value)` prints any single value as is.",
     ),
     (
+        "flush",
+        "`flush()` flushes the output stream, so text written with `write(..)` (no newline) appears immediately instead of waiting for a newline or exit.",
+    ),
+    (
         "write",
         "`write(\"text {x} {}\", value)` writes a line. `{x}` / `{user.name}` embed variables, `{}` takes the next argument, `{{` and `}}` are literal braces. `write(value)` writes any single value as is.",
     ),
@@ -82,6 +86,14 @@ pub const BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
     (
         "utf8_from_bytes",
         "`utf8_from_bytes(bytes): result<str, str>` text from UTF-8 bytes (each 0-255).",
+    ),
+    (
+        "ord",
+        "`ord(c): int` the Unicode code point of a one-character string.",
+    ),
+    (
+        "chr",
+        "`chr(n): option<str>` the character for a code point (`none` when not a valid scalar value).",
     ),
     (
         "map",
@@ -341,6 +353,30 @@ pub const METHODS: &[(&str, &str)] = &[
     ),
     ("split", "`split(sep: str): vec<str>`"),
     ("chars", "`chars(): vec<str>` one string per character."),
+    (
+        "is_digit",
+        "`is_digit(): bool` true when the string is exactly one ASCII digit (0-9, matching the `%d` pattern class; false for empty or multi-character strings).",
+    ),
+    (
+        "is_alphabet",
+        "`is_alphabet(): bool` true when the string is exactly one alphabetic character (Unicode-aware).",
+    ),
+    (
+        "is_alnum",
+        "`is_alnum(): bool` true when the string is exactly one alphanumeric character.",
+    ),
+    (
+        "is_whitespace",
+        "`is_whitespace(): bool` true when the string is exactly one whitespace character.",
+    ),
+    (
+        "is_upper",
+        "`is_upper(): bool` true when the string is exactly one uppercase letter.",
+    ),
+    (
+        "is_lower",
+        "`is_lower(): bool` true when the string is exactly one lowercase letter.",
+    ),
     ("repeat", "`repeat(n: int): str`"),
     ("to_int", "`to_int(): option<int>` parses a str."),
     ("to_float", "`to_float(): option<float>` parses a str."),

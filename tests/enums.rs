@@ -166,7 +166,7 @@ fn enums_are_json_strings() {
             r#"{"color":"Red","x":1}"#,
             "ok(Blue)",
             "err($: `Pink` is not a variant of `Color` (expected one of: Red, Green, Blue))",
-            "err($: expected a string naming a variant of `Color`, found int)",
+            "err($: expected a variant name of `Color`, or a tagged object, found int)",
         ]
     );
 }
@@ -275,4 +275,180 @@ fn match_works_with_host_values() {
     .unwrap()
     .1;
     assert_eq!(out, ["found 10", "nothing"]);
+}
+
+// ---- data-carrying variants --------------------------------------------------
+
+#[test]
+fn data_variants_construct_and_match() {
+    let out = lines(
+        r#"
+        enum Value {
+            Int(int),
+            Named { key: str, value: Value },
+            Unit,
+        }
+        let a: Value = Value::Int(42);
+        let b: Value = Value::Named { key: "x", value: Value::Int(1) };
+        fn describe(v: Value): str {
+            return match v {
+                Value::Int(n) => format("int {n}"),
+                Value::Named { key, .. } => format("named {key}"),
+                Value::Unit => "unit",
+            };
+        }
+        print(describe(a));
+        print(describe(b));
+        if let Value::Int(n) = a { print("is {n}"); }
+        "#,
+    );
+    assert_eq!(out, ["int 42", "named x", "is 42"]);
+}
+
+#[test]
+fn bare_variant_pattern_ignores_payload() {
+    let out = lines(
+        r#"
+        enum Value { Int(int), Unit }
+        let v: Value = Value::Int(5);
+        match v {
+            Value::Int => print("some int"),
+            Value::Unit => print("unit"),
+        }
+        "#,
+    );
+    assert_eq!(out, ["some int"]);
+}
+
+#[test]
+fn data_variants_json_round_trip() {
+    let out = lines(
+        r#"
+        enum Value {
+            Int(int),
+            Pair(int, str),
+            Named { key: str, value: Value },
+            Unit,
+        }
+        print(serialize(Value::Int(42)));
+        print(serialize(Value::Unit));
+        print(serialize(Value::Pair(1, "x")));
+        print(serialize(Value::Named { key: "k", value: Value::Int(9) }));
+        if let ok(v) = deserialize<Value>(`{"Int":7}`) { print(v == Value::Int(7)); }
+        if let ok(v) = deserialize<Value>(`{"Int":[7]}`) { print(v == Value::Int(7)); }
+        if let ok(v) = deserialize<Value>(`{"Pair":[1,"x"]}`) { print(v == Value::Pair(1, "x")); }
+        if let ok(v) = deserialize<Value>(`{"Named":{"key":"k","value":{"Int":9}}}`) {
+            print(v == Value::Named { key: "k", value: Value::Int(9) });
+        }
+        if let ok(v) = deserialize<Value>(`"Unit"`) { print(v == Value::Unit); }
+        "#,
+    );
+    assert_eq!(
+        out,
+        [
+            r#"{"Int":42}"#,
+            r#""Unit""#,
+            r#"{"Pair":[1,"x"]}"#,
+            r#"{"Named":{"key":"k","value":{"Int":9}}}"#,
+            "true",
+            "true",
+            "true",
+            "true",
+            "true",
+        ]
+    );
+}
+
+#[test]
+fn recursive_enum_trees() {
+    let out = lines(
+        r#"
+        enum Tree { Leaf, Node { left: Tree, right: Tree } }
+        fn size(t: Tree): int {
+            return match t {
+                Tree::Leaf => 1,
+                Tree::Node { left, right } => 1 + size(left) + size(right),
+            };
+        }
+        fn depth(t: Tree): int {
+            return match t {
+                Tree::Leaf => 0,
+                Tree::Node { left, right } => {
+                    let dl = depth(left);
+                    let dr = depth(right);
+                    1 + (dl > dr ? dl : dr)
+                }
+            };
+        }
+        let t: Tree = Tree::Node {
+            left: Tree::Leaf,
+            right: Tree::Node { left: Tree::Leaf, right: Tree::Leaf },
+        };
+        print("{}", size(t));
+        print("{}", depth(t));
+        "#,
+    );
+    assert_eq!(out, ["5", "2"]);
+}
+
+#[test]
+fn data_variant_type_errors() {
+    let enums = "enum Value { Int(int), Named { key: str, value: int }, Unit }\n";
+    for (body, needle) in [
+        // constructor arity and field types
+        ("let v: Value = Value::Int();", "expects 1 argument(s), got 0"),
+        ("let v: Value = Value::Int(1, 2);", "expects 1 argument(s), got 2"),
+        ("let v: Value = Value::Int(\"x\");", "expected `int`"),
+        ("let v: Value = Value::Unit(1);", "carries no data"),
+        ("let v: Value = Value::Named(1);", "has named fields"),
+        // a data variant used as a bare value
+        ("let v: Value = Value::Int;", "carries data"),
+        // named construction: exact field set
+        (
+            "let v: Value = Value::Named { key: \"k\" };",
+            "missing field(s) `value`",
+        ),
+        (
+            "let v: Value = Value::Named { key: \"k\", value: 1, extra: 2 };",
+            "has no field `extra`",
+        ),
+        // patterns: arity and shape must match the variant
+        (
+            "match Value::Int(1) { Value::Int(a, b) => {} }",
+            "its pattern has 2",
+        ),
+        (
+            "match Value::Int(1) { Value::Int { x } => {} _ => {} }",
+            "tuple-style",
+        ),
+        (
+            r#"let v: Value = Value::Named { key: "k", value: 1 };
+            match v { Value::Named { key } => {} _ => {} }"#,
+            "missing field(s) `value`",
+        ),
+        (
+            "match Value::Unit { Value::Unit(x) => {} _ => {} }",
+            "carries no data",
+        ),
+    ] {
+        let msg = type_err(&format!("{enums}{body}"));
+        assert!(
+            msg.contains(needle),
+            "{body}\n  wanted `{needle}`\n  got    `{msg}`"
+        );
+    }
+}
+
+#[test]
+fn data_variant_json_errors() {
+    // A data variant cannot be decoded from its bare name.
+    let out = lines(
+        r#"
+        enum E { D(int) }
+        if let err(m) = deserialize<E>(`"D"`) { print("{}", m); }
+        if let err(m) = deserialize<E>(`{"D":1,"extra":2}`) { print("{}", m); }
+        "#,
+    );
+    assert!(out[0].contains("carries data"), "{out:?}");
+    assert!(out[1].contains("exactly one key"), "{out:?}");
 }

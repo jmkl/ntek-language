@@ -251,6 +251,11 @@ let length: int = numbers.len();
 - `contains(x)`, `index_of(x)`, `first()`, `last()`, and `get(index)`
   query the vector; `slice(start, end)` returns a sub-vector with
   clamped indexes, and `join(sep)` joins the elements into a string.
+- The slice syntax `v[a..b]` (bounds optional: `v[a..]`, `v[..b]`,
+  `v[..]`) is a half-open sub-vector; unlike `.slice()` the bounds
+  MUST be in range and `a <= b`, otherwise it is a runtime error. It
+  applies to `vec<T>` (the result keeps the element type) and to
+  dynamic `json` arrays; strings use `.slice(a, b)` instead.
 - `choice()` returns a random element as `option<T>` (none when
   empty), and `shuffle()` reorders the vector in place (a random
   helper, see Section 11.3).
@@ -382,8 +387,40 @@ let c = Color::Green;
 ```
 
 Variants are written `Color::Green`. Enum values compare with `==`,
-print as their variant name, and are represented in JSON as their
-variant-name string. See Section 9.5 for `match`.
+print as their variant name, and unit variants are represented in
+JSON as their variant-name string. See Section 9.5 for `match`.
+
+A variant MAY carry data, either tuple-style or with named fields:
+
+```rust
+enum Value {
+    Int(int),
+    Pair(int, str),
+    Named { key: str, value: Value },
+    Unit,
+}
+```
+
+Tuple-style and named-style fields MUST NOT mix in one variant, and
+named fields MUST have distinct names. A variant MAY reference its
+own enum (values nest to any depth; the payload is heap-allocated).
+
+Data variants are constructed Rust-style: tuple-style with a call
+(`Value::Int(42)`), named-style with braces (`Shape::Rect { w: 1 }`);
+the enum name is required (a bare `Value::Int` without arguments is a
+type error for a data variant). Construction arguments are checked
+against the declared field types; named construction MUST supply
+exactly the declared fields. Patterns take the payload apart
+(Section 9.5); matching a data variant by its bare name ignores its
+payload.
+
+In JSON a data variant is a tagged object: one tuple field is the
+value itself (`{"Int": 42}`), several are an array
+(`{"Pair": [1, "x"]}`), named fields are an object
+(`{"Named": {"key": "k"}}`). `deserialize`/`decode` read all these
+forms back (a one-field tuple also accepts the `[value]` array form)
+and reject a bare variant-name string for a variant that carries
+data; unit variants keep the bare-string form.
 
 ### 6.7 Serialize and deserialize
 
@@ -516,12 +553,20 @@ let message: str = "Hello " + "World";
 
 The `+` operator concatenates strings when both operands are `str`
 (`+=` is also allowed). String lengths and indexes count characters.
+Indexing a string, `s[i]`, yields the i-th character as a
+one-character `str`; a negative or out-of-range index is a runtime
+error. Indexing is read-only: assigning through a string index
+(`s[i] = ..`, including `+=`) is a type error.
 The methods available on `str` values are `len`, `is_empty`,
 `to_upper`, `to_lower`, `trim`, `trim_start`, `trim_end`, `contains`,
 `starts_with`, `ends_with`, `find` (returns `option<int>`),
 `replace`, `split`, `chars`, `slice` (indexes clamped), `repeat`,
-`to_int`, and `to_float` (the last two return `option<..>`). Nothing
-mutates a string.
+`to_int`, and `to_float` (the last two return `option<..>`). The
+single-character class methods `is_digit`, `is_alphabet`, `is_alnum`,
+`is_whitespace`, `is_upper`, and `is_lower` return `bool`; each is
+`false` unless the receiver is exactly one character of that class
+(`is_digit` is ASCII-only, matching the `%d` pattern class; the rest
+are Unicode-aware). Nothing mutates a string.
 
 Four more methods match [Lua-style patterns](https://www.lua.org/pil/20.1.html)
 against the string — a small backtracking matcher, not regular
@@ -656,8 +701,12 @@ Pattern Matches
 `err(error)` Failed `result<T, E>`
 `name` Any value; binds it to `name`
 `(p, q)` A tuple, element-wise (also `(p,)` for a 1-tuple; against a
-dynamic `json` value, an array) — patterns nest, so
+dynamic `json` value, an array) - patterns nest, so
 `if let (some(a), ok(b)) = ..` works
+`Circle(p)` / `Circle(p, q)` A data variant; the payload is matched
+against the patterns (Section 6.6)
+`Rect { w }` / `Rect { w: x }` / `Rect { .. }` A named-style data
+variant: bind, rename, or ignore the remaining fields
 
 The binding introduced by a successful pattern is scoped to its
 corresponding block. An `if let` may be followed by `else if ..`,
@@ -698,11 +747,14 @@ fn run_label(label: str): bool {
 
 Patterns are `_` (matches anything), a name (binds the value),
 `Enum::Variant` (a bare variant name also works when the value's enum
-type is known), integer/string/bool literals, `none`, `some(p)`,
-`ok(p)`, `err(p)`, tuple patterns `(p, q)` (also `(p,)` for a
-1-tuple; against a dynamic `json` value a tuple pattern matches an
-array element-wise), and alternatives `A | B`. Alternatives MUST NOT
-bind variables, including inside a tuple alternative. A `match` MUST be exhaustive: every variant of an enum MUST
+type is known), data-variant payloads `Circle(p, q)` and named-style
+`Rect { w }` / `Rect { w: x }` / `Rect { .. }` (Section 6.6; matching
+a data variant by its bare name ignores its payload),
+integer/string/bool literals, `none`, `some(p)`, `ok(p)`, `err(p)`,
+tuple patterns `(p, q)` (also `(p,)` for a 1-tuple; against a dynamic
+`json` value a tuple pattern matches an array element-wise), and
+alternatives `A | B`. Alternatives MUST NOT bind variables, including
+inside a tuple alternative. A `match` MUST be exhaustive: every variant of an enum MUST
 be covered, or a catch-all (`_` or a binding name) MUST be present;
 matching a `json` value therefore needs a catch-all. Exhaustiveness
 is checked statically.
@@ -955,7 +1007,20 @@ let s = format("{name} is {n}");   // like print, but returns the string
 
 - `{}` takes the next argument (any expression); `{name}` and
   `{a.b.c}` embed a variable or field path. Anything else (`{1 + 2}`,
-  `{0}`, `{:?}`) is an error: pass the expression as an argument.
+  `{0}`, type characters like `{:?}`) is an error: pass the
+  expression as an argument. A padding/precision spec is allowed.
+- A placeholder MAY carry a Rust-style spec — `{}`, `{name}`,
+  `{name:spec}`, `{:spec}` — with
+  `spec = [fill][align][sign][width] [ "." precision ]` (no type
+  characters). `align` is `<`, `>` or `^`; the default is left for
+  strings and right for other values. A leading `0` before `width`
+  zero-pads; any other `fill` MUST be followed by an `align`.
+  `sign` (`+`/`-`) applies to numbers only (`+` forces the sign on
+  positives). `precision` applies to floats (decimal places) and
+  strings (truncate to that many characters); on any other value it
+  is a runtime error. `width`/`precision` are bounded (100000); a
+  malformed spec is a compile error. Text at least as wide as
+  `width` is emitted unchanged.
 - `{{` and `}}` are literal braces. The number of placeholders MUST
   match the number of supplied arguments exactly; unused or missing
   arguments are compile errors.
@@ -1010,6 +1075,12 @@ return encoded text, `base64_decode(text)` / `hex_decode(text)` return
 `result<str, str>` (decoded bytes must be valid UTF-8),
 `utf8_bytes(text)` returns the UTF-8 bytes as `vec<int>`, and
 `utf8_from_bytes(bytes)` returns `result<str, str>`.
+
+Character helpers for hand-written lexers and parsers: `ord(c)` returns
+the Unicode code point of a one-character string (any other string is
+a runtime error), and `chr(n)` returns the character for a code point
+as `option<str>` (`none` when `n` is not a valid scalar value,
+including surrogates and negatives).
 
 The higher-order functions `map`, `filter`, `fold`,
 and `sort_by` (Section 10.6) are likewise soft built-ins. The math,
@@ -1396,7 +1467,13 @@ object_decl      = "json" identifier "="
 field_decl       = identifier ":" type ;
 
 enum_decl        = "enum" identifier "{"
-                   [ identifier { "," identifier } [ "," ] ] "}" ;
+                   [ enum_variant { "," enum_variant } [ "," ] ] "}" ;
+
+enum_variant     = identifier
+                   [ "(" type { "," type } [ "," ] ")"          (* tuple-style *)
+                   | "{" identifier ":" type
+                        { "," identifier ":" type } [ "," ] "}" ] ;
+                   (* named-style; the two forms MUST NOT mix *)
 
 import_stmt      = "import" identifier { "::" identifier }
                      [ "::" "{" identifier { "," identifier } "}" ] ";" ;
@@ -1461,9 +1538,18 @@ pattern_alt      = identifier
                  | string_literal
                  | boolean_literal
                  | "none"
-                 | identifier "(" pattern ")"
+                 | identifier { "::" identifier }
+                     "(" pattern { "," pattern } ")"   (* some/ok/err,
+                                                          data-variant payloads *)
+                 | identifier { "::" identifier }
+                     "{" [ pattern_binding
+                           { "," pattern_binding } [ "," ] ] "}"
                  | "(" pattern ")"                    (* grouping *)
                  | "(" pattern { "," pattern } [ "," ] ")" ;
+
+pattern_binding  = identifier                         (* shorthand: { w } *)
+                 | identifier ":" identifier          (* rename:   { w: x } *)
+                 | ".." ;                             (* rest:     { .. } *)
 
 while_stmt       = "while" expression block ;
 
@@ -1516,8 +1602,13 @@ unary            = ( "!" | "-" | "try" ) unary
 postfix          = primary
                    { "(" [ arguments ] ")"
                    | "[" expression "]"
+                   | "[" [ expression ] ".." [ expression ] "]"
                    | "." identifier
-                   | "?" } ;
+                   | "?"
+                   | identifier { "::" identifier } "{"   (* named variant
+                       identifier ":" expression            construction;
+                       { "," identifier ":" expression }    the enum name is
+                       [ "," ] "}" } ;                      required *)
 
 arguments        = expression { "," expression } ;
 

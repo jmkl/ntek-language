@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::check::TypeInfo;
 use crate::error::{Error, Result};
-use crate::types::Type;
-use crate::value::{Object, Value};
+use crate::types::{Type, VariantFields};
+use crate::value::{EnumPayload, Object, Value};
 
 const MAX_DEPTH: usize = 128;
 
@@ -762,8 +762,78 @@ fn write_value(v: &Value, out: &mut String, depth: usize, layout: Layout) -> Res
             }
         }
         Value::Str(s) => write_string(s, out),
-        // an enum value is written as the name of its variant
-        Value::Enum(_, variant) => write_string(variant, out),
+        // A unit variant is written as the bare variant name; a data
+        // variant as a tagged object: `{"Circle": 1.5}` (one tuple
+        // field), `{"Circle": [1, 2]}` (several), or
+        // `{"Circle": {"w": 1}}` (named fields).
+        Value::Enum(_, variant, payload) => {
+            let unit = matches!(&**payload, EnumPayload::Tuple(items) if items.is_empty());
+            if unit {
+                write_string(variant, out);
+            } else {
+                out.push('{');
+                if layout == Layout::Pretty {
+                    newline(out, depth + 1);
+                }
+                write_string(variant, out);
+                out.push(':');
+                if layout != Layout::Compact {
+                    out.push(' ');
+                }
+                match &**payload {
+                    EnumPayload::Tuple(items) if items.len() == 1 => {
+                        write_value(&items[0], out, depth + 1, layout)?;
+                    }
+                    EnumPayload::Tuple(items) => {
+                        out.push('[');
+                        for (i, item) in items.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                                if layout == Layout::Spaced {
+                                    out.push(' ');
+                                }
+                            }
+                            if layout == Layout::Pretty {
+                                newline(out, depth + 2);
+                            }
+                            write_value(item, out, depth + 2, layout)?;
+                        }
+                        if layout == Layout::Pretty && !items.is_empty() {
+                            newline(out, depth + 1);
+                        }
+                        out.push(']');
+                    }
+                    EnumPayload::Named(fs) => {
+                        out.push('{');
+                        for (i, (k, val)) in fs.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                                if layout == Layout::Spaced {
+                                    out.push(' ');
+                                }
+                            }
+                            if layout == Layout::Pretty {
+                                newline(out, depth + 2);
+                            }
+                            write_string(k, out);
+                            out.push(':');
+                            if layout != Layout::Compact {
+                                out.push(' ');
+                            }
+                            write_value(val, out, depth + 2, layout)?;
+                        }
+                        if layout == Layout::Pretty && !fs.is_empty() {
+                            newline(out, depth + 1);
+                        }
+                        out.push('}');
+                    }
+                }
+                if layout == Layout::Pretty {
+                    newline(out, depth);
+                }
+                out.push('}');
+            }
+        }
         Value::Host(h) => {
             return Err(Error::runtime(
                 format!(
@@ -991,16 +1061,121 @@ fn decode_at(
             let Some(schema) = info.enums.get(name) else {
                 return Err(format!("{path}: unknown enum `{name}`"));
             };
+            let variant_list = || {
+                schema
+                    .variants
+                    .iter()
+                    .map(|x| x.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             match v {
-                Value::Str(s) if schema.variants.iter().any(|x| x == s) => {
-                    Ok(Value::Enum(name.clone(), s.to_string()))
+                Value::Str(s) => {
+                    let Some(vs) = schema.variants.iter().find(|x| x.name == *s) else {
+                        return Err(format!(
+                            "{path}: `{s}` is not a variant of `{name}` (expected one of: {})",
+                            variant_list()
+                        ));
+                    };
+                    if !vs.is_unit() {
+                        return Err(format!(
+                            "{path}: variant `{s}` of `{name}` carries data; expected a tagged object"
+                        ));
+                    }
+                    Ok(Value::Enum(
+                        name.clone(),
+                        s.to_string(),
+                        Box::new(EnumPayload::Tuple(Vec::new())),
+                    ))
                 }
-                Value::Enum(en, _) if en == name => Ok(v.clone()),
-                Value::Str(s) => Err(format!(
-                    "{path}: `{s}` is not a variant of `{name}` (expected one of: {})",
-                    schema.variants.join(", ")
-                )),
-                _ => Err(mismatch(&format!("a string naming a variant of `{name}`"))),
+                Value::Enum(en, _, _) if en == name => Ok(v.clone()),
+                Value::Object(obj) => {
+                    // Tagged object: exactly one key naming the variant.
+                    let mut it = obj.fields.iter();
+                    let Some((variant_name, inner)) = it.next() else {
+                        return Err(format!("{path}: an empty object is not a `{name}` value"));
+                    };
+                    if it.next().is_some() {
+                        return Err(format!(
+                            "{path}: a tagged enum object has exactly one key"
+                        ));
+                    }
+                    let Some(vs) = schema.variants.iter().find(|x| &x.name == variant_name)
+                    else {
+                        return Err(format!(
+                            "{path}: `{variant_name}` is not a variant of `{name}` (expected one of: {})",
+                            variant_list()
+                        ));
+                    };
+                    match (&vs.fields, inner) {
+                        // Array form: `{"Pair": [1, "x"]}`. A JSON array
+                        // is a `Value::Vec`; a script-built tuple also
+                        // decodes. Covers the single-field form too.
+                        (VariantFields::Tuple(ts), Value::Vec(items) | Value::Tuple(items))
+                            if ts.len() == items.len() =>
+                        {
+                            let mut out = Vec::with_capacity(items.len());
+                            for (item, t) in items.iter().zip(ts.iter()) {
+                                out.push(decode_at(item, t, info, path, depth + 1)?);
+                            }
+                            Ok(Value::Enum(
+                                name.clone(),
+                                variant_name.clone(),
+                                Box::new(EnumPayload::Tuple(out)),
+                            ))
+                        }
+                        (VariantFields::Tuple(ts), _) if ts.len() == 1 => {
+                            // Newtype form: the bare value.
+                            let d = decode_at(inner, &ts[0], info, path, depth + 1)?;
+                            Ok(Value::Enum(
+                                name.clone(),
+                                variant_name.clone(),
+                                Box::new(EnumPayload::Tuple(vec![d])),
+                            ))
+                        }
+                        (VariantFields::Tuple(ts), _) => Err(format!(
+                            "{path}: variant `{variant_name}` of `{name}` expects {} value(s)",
+                            ts.len()
+                        )),
+                        (VariantFields::Named(fs), Value::Object(fobj)) => {
+                            let mut out = Vec::with_capacity(fs.len());
+                            for (fname, fty) in fs {
+                                let Some(fv) = fobj
+                                    .fields
+                                    .iter()
+                                    .find(|(k, _)| **k == *fname)
+                                    .map(|(_, v)| v)
+                                else {
+                                    return Err(format!(
+                                        "{path}: variant `{variant_name}` is missing field `{fname}`"
+                                    ));
+                                };
+                                out.push((
+                                    fname.clone(),
+                                    decode_at(fv, fty, info, path, depth + 1)?,
+                                ));
+                            }
+                            Ok(Value::Enum(
+                                name.clone(),
+                                variant_name.clone(),
+                                Box::new(EnumPayload::Named(out)),
+                            ))
+                        }
+                        (VariantFields::Named(fs), _) => Err(format!(
+                            "{path}: variant `{variant_name}` of `{name}` expects an object with fields {}",
+                            fs.iter()
+                                .map(|(n, _)| n.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )),
+                        (VariantFields::Unit, _) => Err(format!(
+                            "{path}: variant `{variant_name}` carries no data"
+                        )),
+                    }
+                }
+                _ => Err(mismatch(&format!(
+                    "a variant name of `{name}`, or a tagged object"
+                ))),
             }
         }
         Type::Result(..)

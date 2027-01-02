@@ -33,11 +33,48 @@ Useful string methods: `len`, `is_empty`, `to_upper`, `to_lower`,
 `trim` (cut spaces at the edges), `trim_start`, `trim_end`,
 `contains`, `starts_with`, `ends_with`, `find` (where a piece starts,
 or “nothing”), `replace`, `split`, `chars`, `slice`, `repeat`,
-`to_int`, `to_float`.
+`to_int`, `to_float`, and the one-character class checks
+`is_digit`, `is_alphabet`, `is_alnum`, `is_whitespace`, `is_upper`,
+`is_lower` (see below).
 
 `slice(start, end)` clamps its indexes instead of erroring, and
 `to_int()` / `to_float()` give an `option` because the text may not
 be a number.
+
+## One character at a time
+
+`s[i]` is the i-th character as a string (indexes count characters,
+like `len` and `slice`); out of range is an error. Strings are
+immutable, so `s[i] = ..` is a type error — build new text with `+`.
+
+For character checks there are single-character class methods:
+`is_digit` (ASCII 0–9, the same range as the `%d` pattern class),
+`is_alphabet`, `is_alnum`, `is_whitespace`, `is_upper`, `is_lower`.
+All are Unicode-aware except `is_digit`, and all answer `false`
+unless the string is exactly one character of the class:
+
+```ntek
+let word: str = "Gr0up 7";
+let digits: str = "";
+for i in 0..word.len() {
+    let c: str = word[i];
+    if c.is_digit() {
+        digits += c;
+    }
+}
+print(digits);                          // 07
+```
+
+`ord(c)` gives a character's Unicode code point; `chr(n)` goes back
+and gives an `option`, because not every number is a character —
+handy when you need code-point ranges or to build characters:
+
+```ntek
+print("A={} {}", ord('A'), chr(65));    // A=65 some(A)
+```
+
+The class methods plus `ord`/`chr` are the whole toolkit for
+hand-written lexers and parsers.
 
 ## Filling in values
 

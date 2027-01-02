@@ -166,7 +166,23 @@ pub struct JsDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumDecl {
     pub name: Ident,
-    pub variants: Vec<Ident>,
+    pub variants: Vec<EnumVariant>,
+}
+
+/// One variant of an `enum` declaration: a name plus optional fields,
+/// either tuple-style (`Circle(f64)`) or named-style
+/// (`Rect { w: f64, h: f64 }`). No fields is a unit variant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariant {
+    pub name: Ident,
+    pub fields: Vec<VariantField>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantField {
+    /// `None` for a tuple-style field, `Some` for a named-style one.
+    pub name: Option<Ident>,
+    pub ty: TypeExpr,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -196,10 +212,21 @@ pub enum PatKind {
     /// A name: a bare enum variant if the matched value is an enum with that
     /// variant, otherwise a variable that binds the value.
     Ident(String),
-    /// `Color::Red` or `mod::Color::Red` (segments in source order;
-    /// the last segment is the variant)
+    /// `Color::Red`, `mod::Color::Red` (segments in source order; the
+    /// last segment is the variant), optionally with payload patterns:
+    /// tuple-style `Circle(a, b)` or named-style `Rect { w }`,
+    /// `Rect { w: x }` (rename), `Rect { .. }` (ignore the rest).
+    /// A data variant matched without a payload pattern ignores its
+    /// fields.
     Variant {
         segments: Vec<String>,
+        /// Tuple-style payload patterns, in source order.
+        args: Vec<Pat>,
+        /// Named-style bindings: (field name, rename or `None` for
+        /// shorthand binding of the field's own name).
+        named: Vec<(String, Option<String>)>,
+        /// `..` in a named-style payload (remaining fields ignored).
+        rest: bool,
     },
     Int(i64),
     Str(String),
@@ -367,6 +394,21 @@ pub enum ExprKind {
         target: Box<Expr>,
         index: Box<Expr>,
     },
+    /// `Shape::Rect { w: 2, h: 3 }` — named-style variant construction.
+    /// Tuple-style variants are ordinary calls (`Shape::Circle(1.5)`),
+    /// which parse as `Call { callee: Path { .. }, .. }`.
+    StructCtor {
+        path: Vec<Ident>,
+        fields: Vec<ObjectField>,
+    },
+    /// `v[a..b]`, `v[a..]`, `v[..b]`, `v[..]`: a contiguous slice of a
+    /// vec (or a dynamic `json` array). Bounds are half-open and
+    /// optional; checked at check time (vec/json) and at runtime.
+    Slice {
+        target: Box<Expr>,
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+    },
     Field {
         target: Box<Expr>,
         name: Ident,
@@ -443,7 +485,26 @@ pub enum CtorKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TemplatePiece {
     Text(String),
-    Expr(Expr),
+    /// An interpolated expression, with the optional `:spec` padding
+    /// (`{}`, `{name}`, `{:>5}`, `{name:.2}`, ...). Backtick
+    /// `${expr}` interpolations carry no spec.
+    Expr(Expr, Option<FormatSpec>),
+}
+
+/// The `:spec` of a `{}`/`{name}` format placeholder (Rust-style,
+/// minus type specifiers): `[fill][align][sign][width][.precision]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FormatSpec {
+    /// Padding character (space by default; `0` for zero-padding).
+    pub fill: char,
+    /// `<` left, `>` right, `^` center; `None` = the value's default
+    /// (left for strings, right for everything else).
+    pub align: Option<char>,
+    /// `+` or `-` for numbers (`+` forces the sign on positives).
+    pub sign: Option<char>,
+    pub width: Option<usize>,
+    /// Float: decimal places. String: maximum characters (truncated).
+    pub precision: Option<usize>,
 }
 
 /// One entry of an object literal: `name: value`, or a spread

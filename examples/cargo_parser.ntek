@@ -1,0 +1,262 @@
+import toml;
+
+json Parser = {
+  tokens: vec<toml::Token>,
+  pos: int,
+};
+
+fn Parser::peek(p: Parser): toml::Token {
+  match p.tokens.get(p.pos) {
+    some(t) => t,
+    none => toml::Token::Eof,
+  }
+}
+
+fn skip_newlines(p: Parser): Parser {
+  while p.peek() == toml::Token::Newline {
+    p.pos += 1;
+  }
+  p
+}
+
+fn parse_key_path(p: Parser): result<tuple<vec<str>, Parser>, str> {
+  let path: vec<str> = [];
+  while true {
+    let seg = match p.peek() {
+      toml::Token::Ident(k) => k,
+      toml::Token::String(k) => k,
+      toml::Token::LiteralString(k) => k,
+      toml::Token::Number(k) => k,
+      toml::Token::Boolean(b) => format("{}", b),
+      other => { return err(format("expected key, got {}", other)); }
+    };
+    path.push(seg);
+    p.pos += 1;
+    if p.peek() == toml::Token::Dot {
+      p.pos += 1;
+    } else {
+      break;
+    }
+  }
+  ok( (path, p))
+}
+
+fn parse_number(raw: str): result<json, str> {
+  let clean = raw.replace("_", "");
+  if clean.contains(".") {
+    match clean.to_float() {
+      some(f) => { let v: json = f; return ok(v); }
+      none => { return err(format("invalid float '{}'", raw)); }
+    }
+  }
+  match clean.to_int() {
+    some(i) => { let v: json = i; return ok(v); }
+    none => {
+      // Keep hex/oct/bin literals as strings if to_int rejects the prefix
+      let v: json = raw;
+      return ok(v);
+    }
+  }
+}
+
+fn parse_value(p: Parser): result<tuple<json, Parser>, str> {
+  match p.peek() {
+    toml::Token::String(s) => { p.pos += 1; let v: json = s; return ok( (v, p)); }
+    toml::Token::LiteralString(s) => { p.pos += 1; let v: json = s; return ok( (v, p)); }
+    toml::Token::Number(n) => { p.pos += 1; let v = parse_number(n)?; return ok( (v, p)); }
+    toml::Token::Boolean(b) => { p.pos += 1; let v: json = b; return ok( (v, p)); }
+    toml::Token::LeftBracket => { return parse_array(p); }
+    toml::Token::LeftBrace => { return parse_inline_table(p); }
+    other => { return err(format("unexpected value token: {}", other)); }
+  }
+}
+
+fn parse_array(p: Parser): result<tuple<json, Parser>, str> {
+  p.pos += 1;  // skip '['
+  let arr: json = [];
+  while true {
+    p = skip_newlines(p);
+    if p.peek() == toml::Token::RightBracket {
+      p.pos += 1;
+      break;
+    }
+    let (val, p2) = parse_value(p)?;
+    p = skip_newlines(p2);
+    arr.push(val);
+    if p.peek() == toml::Token::Comma {
+      p.pos += 1;
+    } else if p.peek() == toml::Token::RightBracket {
+      p.pos += 1;
+      break;
+    } else {
+      return err(format("expected ',' or ']' in array, got {}", p.peek()));
+    }
+  }
+  ok( (arr, p))
+}
+
+fn set_path(root: json, path: vec<str>, val: json): json {
+  if path.len() == 1 {
+    root[path[0]] = val;
+    return root;
+  }
+  let head = path[0];
+  let child: json = match root.get(head) {
+    some(existing) => existing,
+    none => ({}),
+  };
+  root[head] = set_path(child, path[1..], val);
+  root
+}
+
+fn parse_inline_table(p: Parser): result<tuple<json, Parser>, str> {
+  p.pos += 1;  // skip '{'
+  let tbl: json = {};
+  while true {
+    if p.peek() == toml::Token::RightBrace {
+      p.pos += 1;
+      break;
+    }
+    let (path, p2) = parse_key_path(p)?;
+    p = p2;
+    if p.peek() != toml::Token::Equals {
+      return err(format("expected '=' in inline table, got {}", p.peek()));
+    }
+    p.pos += 1;
+    let (val, p3) = parse_value(p)?;
+    p = p3;
+    tbl = set_path(tbl, path, val);
+    if p.peek() == toml::Token::Comma {
+      p.pos += 1;
+    } else if p.peek() == toml::Token::RightBrace {
+      p.pos += 1;
+      break;
+    } else {
+      return err(format("expected ',' or '}}' in inline table, got {}", p.peek()));
+    }
+  }
+  ok( (tbl, p))
+}
+
+fn ensure_table(root: json, table_path: vec<str>, push_new: bool): json {
+  if table_path.len() == 0 {
+    return root;
+  }
+  let head = table_path[0];
+  if table_path.len() == 1 && push_new {
+    let arr: json = match root.get(head) {
+      some(existing) => existing,
+      none => [],
+    };
+    arr.push({});
+    root[head] = arr;
+    return root;
+  }
+  let child: json = match root.get(head) {
+    some(existing) => existing,
+    none => ({}),
+  };
+  if let some(items) = child.as_vec() {
+    let arr = items;  // copy so we can mutate
+    let last_idx = arr.len() - 1;
+    arr[last_idx] = ensure_table(arr[last_idx], table_path[1..], push_new);
+    root[head] = arr;
+  } else {
+    root[head] = ensure_table(child, table_path[1..], push_new);
+  }
+  root
+}
+
+fn set_in_table(root: json, table_path: vec<str>, key_path: vec<str>, val: json): json {
+  if table_path.len() == 0 {
+    return set_path(root, key_path, val);
+  }
+  let head = table_path[0];
+  let child: json = match root.get(head) {
+    some(existing) => existing,
+    none => ({}),
+  };
+  if let some(items) = child.as_vec() {
+    let arr = items;  // copy so we can mutate
+    let last_idx = arr.len() - 1;
+    arr[last_idx] = set_in_table(arr[last_idx], table_path[1..], key_path, val);
+    root[head] = arr;
+  } else {
+    root[head] = set_in_table(child, table_path[1..], key_path, val);
+  }
+  root
+}
+
+fn parse_toml(src: str): result<json, str> {
+  let tokens = toml::lex(src)?;
+  let p: Parser = { tokens: tokens, pos: 0 };
+  let root: json = {};
+  let section: vec<str> = [];
+
+  while true {
+    p = skip_newlines(p);
+    let tok = p.peek();
+    if tok == toml::Token::Eof {
+      break;
+    }
+    if tok == toml::Token::LeftBracket {
+      p.pos += 1;
+      let (path, p2) = parse_key_path(p)?;
+      p = p2;
+      if p.peek() != toml::Token::RightBracket {
+        return err(format("expected ']', got {}", p.peek()));
+      }
+      p.pos += 1;
+      section = path;
+      root = ensure_table(root, section, false);
+    } else if tok == toml::Token::DoubleLeftBracket {
+      p.pos += 1;
+      let (path, p2) = parse_key_path(p)?;
+      p = p2;
+      if p.peek() != toml::Token::DoubleRightBracket {
+        return err(format("expected ']]', got {}", p.peek()));
+      }
+      p.pos += 1;
+      section = path;
+      root = ensure_table(root, section, true);
+    } else {
+      let (key_path, p2) = parse_key_path(p)?;
+      p = p2;
+      if p.peek() != toml::Token::Equals {
+        return err(format("expected '=', got {}", p.peek()));
+      }
+      p.pos += 1;
+      let (val, p3) = parse_value(p)?;
+      p = p3;
+      root = set_in_table(root, section, key_path, val);
+    }
+  }
+  ok(root)
+}
+json Package = {
+  // rust-version: str,
+  name: str,
+  version: str,
+  edition: str,
+  description: str,
+  rust_version: str,
+  license: str,
+  readme: str,
+  keywords: vec<str>,
+  categories: vec<str>,
+};
+
+json Cargo = {
+  package: Package
+};
+
+if let ok(text) = read_file("Cargo.toml") {
+  match parse_toml(text) {
+    ok(data) => {
+      if let ok(c) = decode<Cargo>(data) {
+        print(c);
+      }
+    },
+    err(e) => print("parse error: {}", e),
+  }
+}

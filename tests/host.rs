@@ -34,6 +34,23 @@ fn int_is_accepted_where_float_is_expected() {
 }
 
 #[test]
+fn flush_calls_the_engine_hook() {
+    // Regression: `flush()` used to clone the engine's flush closure
+    // and drop it without calling it, so buffered `write` output only
+    // appeared at the next newline or exit.
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let mut engine = Engine::new();
+    engine.on_flush(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    engine.run(r#"write("x"); flush(); flush(); write("y");"#).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn bad_host_arguments_are_errors_not_panics() {
     let mut engine = Engine::new();
     engine.register_fn("add", |a: i64, b: i64| a + b);

@@ -250,3 +250,30 @@ fn clean_program_has_no_collected_errors() {
             .is_empty()
     );
 }
+
+#[test]
+fn string_index_and_slice_rules() {
+    ok(r#"let s: str = "ab"; let c: str = s[0];"#);
+    ok("let v: vec<int> = [1, 2]; let w: vec<int> = v[0..1];");
+    ok("let j: json = [1]; let p: json = j[0..1];");
+    expect(
+        r#"let s: str = "ab"; s[0] = "x";"#,
+        "cannot assign through a string index",
+    );
+    expect(
+        r#"let s: str = "ab"; s[0] += "x";"#,
+        "cannot assign through a string index",
+    );
+    expect(
+        r#"let s: str = "ab"; print("{}", s[0..1]);"#,
+        "cannot be sliced",
+    );
+    expect(
+        r#"let t: tuple<int, int> = (1, 2); print("{}", t[0..1]);"#,
+        "cannot be sliced",
+    );
+    expect(
+        r#"let s: str = "ab"; print("{}", s["a"]);"#,
+        "string index must be `int`",
+    );
+}

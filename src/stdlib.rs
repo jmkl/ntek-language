@@ -698,6 +698,17 @@ pub fn hex_decode(text: &str) -> std::result::Result<String, String> {
     String::from_utf8(out).map_err(|_| "hex: bytes are not valid UTF-8".to_string())
 }
 
+/// The one character of `s`, when it is exactly one character; the
+/// character-classification methods are `false` for empty or
+/// multi-character strings.
+fn single_char(s: &str) -> Option<char> {
+    let mut it = s.chars();
+    match (it.next(), it.next()) {
+        (Some(c), None) => Some(c),
+        _ => None,
+    }
+}
+
 /// The text-encoding builtins: `base64_encode/decode`,
 /// `hex_encode/decode`, `utf8_bytes`, `utf8_from_bytes`.
 pub fn encoding(name: &str, args: &[Value], span: Span) -> Result<Value> {
@@ -862,6 +873,27 @@ pub fn call_method(
         // ---- str
         (Value::Str(s), "len") => Ok(Value::Int(s.chars().count() as i64)),
         (Value::Str(s), "is_empty") => Ok(Value::Bool(s.is_empty())),
+        // Character classification: true only for a string of exactly
+        // one character of the class. `is_digit` is ASCII-only (like
+        // the `%d` pattern class); the rest are Unicode-aware.
+        (Value::Str(s), "is_digit") => Ok(Value::Bool(
+            single_char(s).is_some_and(|c| c.is_ascii_digit()),
+        )),
+        (Value::Str(s), "is_alphabet") => Ok(Value::Bool(
+            single_char(s).is_some_and(|c| c.is_alphabetic()),
+        )),
+        (Value::Str(s), "is_alnum") => Ok(Value::Bool(
+            single_char(s).is_some_and(|c| c.is_alphanumeric()),
+        )),
+        (Value::Str(s), "is_whitespace") => Ok(Value::Bool(
+            single_char(s).is_some_and(|c| c.is_whitespace()),
+        )),
+        (Value::Str(s), "is_upper") => Ok(Value::Bool(
+            single_char(s).is_some_and(|c| c.is_uppercase()),
+        )),
+        (Value::Str(s), "is_lower") => Ok(Value::Bool(
+            single_char(s).is_some_and(|c| c.is_lowercase()),
+        )),
         (Value::Str(s), "to_upper") => Ok(Value::Str(s.to_uppercase().into())),
         (Value::Str(s), "to_lower") => Ok(Value::Str(s.to_lowercase().into())),
         (Value::Str(s), "trim") => Ok(Value::Str(s.trim().into())),
